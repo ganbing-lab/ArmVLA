@@ -1,0 +1,584 @@
+"""
+数据集查看 / 编辑 / 导出工具
+
+功能：
+  - 左侧列出所有已录制的 episode
+  - 中间显示 meta 信息，可编辑语言指令和任务标签，保存
+  - 右侧分两个 Tab：
+      Tab1  关节角度曲线（canvas 折线图）
+      Tab2  视频帧预览（chest / wrist，可拖进度条）
+  - 底部：删除选中 episode、导出选中/全部为 zip
+
+运行：
+    uv run python -m collect.ui.dataset_viewer
+"""
+
+import csv
+import json
+import os
+import shutil
+import sys
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+from typing import Optional, List, Dict
+import threading
+
+# 确保包路径可用
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+try:
+    import cv2
+    from PIL import Image, ImageTk
+    _HAS_PIL = True
+except ImportError:
+    _HAS_PIL = False
+
+# ---------------------------------------------------------------------------
+# 常量
+# ---------------------------------------------------------------------------
+
+JOINT_NAMES  = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6', '夹爪']
+JOINT_COLORS = ['#e74c3c', '#e67e22', '#f1c40f', '#2ecc71', '#3498db', '#9b59b6', '#1abc9c']
+
+DATASET_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    'dataset', 'raw'
+)
+
+
+# ---------------------------------------------------------------------------
+# 数据加载
+# ---------------------------------------------------------------------------
+
+def list_episodes(dataset_dir: str) -> List[str]:
+    """返回按时间倒序排列的 episode 目录名列表"""
+    if not os.path.isdir(dataset_dir):
+        return []
+    names = [
+        d for d in os.listdir(dataset_dir)
+        if os.path.isdir(os.path.join(dataset_dir, d))
+        and os.path.exists(os.path.join(dataset_dir, d, 'meta.json'))
+    ]
+    return sorted(names, reverse=True)
+
+
+def load_meta(ep_dir: str) -> dict:
+    path = os.path.join(ep_dir, 'meta.json')
+    with open(path, 'r', encoding='utf-8') as f:
+        return json.load(f)
+
+
+def save_meta(ep_dir: str, meta: dict):
+    path = os.path.join(ep_dir, 'meta.json')
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+
+
+def load_joints(ep_dir: str) -> Dict[str, List[float]]:
+    """返回 {列名: [值列表]}，第一列是 timestamp"""
+    path = os.path.join(ep_dir, 'joints.csv')
+    if not os.path.exists(path):
+        return {}
+    result: Dict[str, List[float]] = {}
+    with open(path, 'r', encoding='utf-8') as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            for k, v in row.items():
+                result.setdefault(k, []).append(float(v))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 关节曲线（Canvas 折线图，不依赖 matplotlib）
+# ---------------------------------------------------------------------------
+
+class JointPlot(tk.Canvas):
+    PAD_L = 50
+    PAD_R = 12
+    PAD_T = 12
+    PAD_B = 32
+
+    def __init__(self, master, **kw):
+        super().__init__(master, bg='#111111', **kw)
+        self._data: Dict[str, List[float]] = {}
+        self.bind('<Configure>', lambda _: self._redraw())
+
+    def set_data(self, joints: Dict[str, List[float]]):
+        self._data = joints
+        self._redraw()
+
+    def _redraw(self):
+        self.delete('all')
+        if not self._data or 'timestamp' not in self._data:
+            self.create_text(self.winfo_width() // 2, self.winfo_height() // 2,
+                             text='无数据', fill='#555555', font=('Consolas', 11))
+            return
+
+        W = self.winfo_width()
+        H = self.winfo_height()
+        if W < 50 or H < 50:
+            return
+
+        pl, pr, pt, pb = self.PAD_L, self.PAD_R, self.PAD_T, self.PAD_B
+        plot_w = W - pl - pr
+        plot_h = H - pt - pb
+
+        ts = self._data['timestamp']
+        t_min, t_max = ts[0], ts[-1]
+        t_range = max(t_max - t_min, 1e-6)
+
+        # 计算所有关节的值域
+        all_vals = []
+        for name in JOINT_NAMES:
+            key = name.lower().replace('夹', 'gripper').replace('爪', '')
+            # 匹配 CSV 列名
+            col = self._find_col(name)
+            if col:
+                all_vals.extend(self._data[col])
+        if not all_vals:
+            return
+        v_min = min(all_vals)
+        v_max = max(all_vals)
+        v_range = max(v_max - v_min, 0.01)
+
+        # 背景网格
+        for i in range(5):
+            y = pt + plot_h * i / 4
+            self.create_line(pl, y, W - pr, y, fill='#222222', dash=(2, 4))
+            v = v_max - v_range * i / 4
+            self.create_text(pl - 4, y, text=f'{v:.2f}', fill='#555555',
+                             font=('Consolas', 8), anchor='e')
+
+        # X 轴标签
+        for i in range(5):
+            x = pl + plot_w * i / 4
+            t = t_min + t_range * i / 4
+            self.create_text(x, H - pb + 10, text=f'{t:.1f}s',
+                             fill='#555555', font=('Consolas', 8))
+
+        # 折线
+        for idx, joint_name in enumerate(JOINT_NAMES):
+            col = self._find_col(joint_name)
+            if not col:
+                continue
+            vals = self._data[col]
+            if len(vals) != len(ts):
+                continue
+            color = JOINT_COLORS[idx]
+            pts = []
+            for t, v in zip(ts, vals):
+                x = pl + (t - t_min) / t_range * plot_w
+                y = pt + (1 - (v - v_min) / v_range) * plot_h
+                pts.extend([x, y])
+            if len(pts) >= 4:
+                self.create_line(*pts, fill=color, width=1.5, smooth=False)
+
+        # 图例
+        for idx, name in enumerate(JOINT_NAMES):
+            x0 = pl + idx * (plot_w / len(JOINT_NAMES))
+            self.create_rectangle(x0, H - pb + 20, x0 + 10, H - pb + 28,
+                                  fill=JOINT_COLORS[idx], outline='')
+            self.create_text(x0 + 13, H - pb + 24, text=name,
+                             fill=JOINT_COLORS[idx], font=('Consolas', 8), anchor='w')
+
+    def _find_col(self, joint_name: str) -> Optional[str]:
+        """模糊匹配 CSV 列名"""
+        mapping = {
+            'J1': 'j1', 'J2': 'j2', 'J3': 'j3',
+            'J4': 'j4', 'J5': 'j5', 'J6': 'j6', '夹爪': 'gripper'
+        }
+        target = mapping.get(joint_name, joint_name.lower())
+        for k in self._data:
+            if k.lower() == target:
+                return k
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 视频帧预览
+# ---------------------------------------------------------------------------
+
+class VideoPreview(tk.Frame):
+    PREVIEW_W = 480
+    PREVIEW_H = 270
+
+    def __init__(self, master, **kw):
+        super().__init__(master, bg='#111111', **kw)
+        self._ep_dir: Optional[str] = None
+        self._cap_chest: Optional['cv2.VideoCapture'] = None
+        self._cap_wrist: Optional['cv2.VideoCapture'] = None
+        self._total_frames = 0
+        self._cur_frame = 0
+        self._src = tk.StringVar(value='chest')
+
+        self._build()
+
+    def _build(self):
+        ctrl = tk.Frame(self, bg='#111111')
+        ctrl.pack(fill='x', padx=4, pady=4)
+        for src in ['chest', 'wrist']:
+            tk.Radiobutton(ctrl, text=src, variable=self._src, value=src,
+                           bg='#111111', fg='#cccccc', selectcolor='#2d2d2d',
+                           activebackground='#111111',
+                           font=('Consolas', 10),
+                           command=self._on_src_change).pack(side='left', padx=8)
+
+        self._img_label = tk.Label(self, bg='#1a1a1a',
+                                   width=self.PREVIEW_W, height=self.PREVIEW_H)
+        self._img_label.pack(padx=4, pady=4)
+        self._img_label.config(text='无视频', fg='#555555', font=('Consolas', 11))
+
+        # 进度条
+        self._slider_var = tk.IntVar(value=0)
+        self._slider = tk.Scale(
+            self, from_=0, to=100, orient='horizontal',
+            variable=self._slider_var, bg='#111111', fg='#cccccc',
+            troughcolor='#2d2d2d', highlightthickness=0,
+            command=self._on_seek
+        )
+        self._slider.pack(fill='x', padx=4)
+
+        self._frame_label = tk.Label(self, text='0 / 0',
+                                     bg='#111111', fg='#555555',
+                                     font=('Consolas', 9))
+        self._frame_label.pack(pady=(0, 4))
+
+    def load_episode(self, ep_dir: str):
+        self._close_caps()
+        self._ep_dir = ep_dir
+        self._on_src_change()
+
+    def _on_src_change(self):
+        self._close_caps()
+        if not self._ep_dir or not _HAS_PIL:
+            return
+        src = self._src.get()
+        path = os.path.join(self._ep_dir, f'{src}.mp4')
+        if not os.path.exists(path):
+            self._img_label.config(image='', text='无视频文件',
+                                   fg='#555555', font=('Consolas', 11))
+            return
+        cap = cv2.VideoCapture(path)
+        if not cap.isOpened():
+            return
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if src == 'chest':
+            self._cap_chest = cap
+        else:
+            self._cap_wrist = cap
+        self._total_frames = total
+        self._slider.config(to=max(1, total - 1))
+        self._slider_var.set(0)
+        self._show_frame(0)
+
+    def _on_seek(self, val):
+        frame_idx = int(val)
+        self._show_frame(frame_idx)
+
+    def _show_frame(self, idx: int):
+        cap = self._cap_chest if self._src.get() == 'chest' else self._cap_wrist
+        if cap is None or not _HAS_PIL:
+            return
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ret, img = cap.read()
+        if not ret:
+            return
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        img = cv2.resize(img, (self.PREVIEW_W, self.PREVIEW_H))
+        photo = ImageTk.PhotoImage(Image.fromarray(img))
+        self._img_label.config(image=photo, text='')
+        self._img_label._photo = photo
+        self._cur_frame = idx
+        self._frame_label.config(text=f'{idx + 1} / {self._total_frames}')
+
+    def _close_caps(self):
+        for cap in [self._cap_chest, self._cap_wrist]:
+            if cap:
+                cap.release()
+        self._cap_chest = None
+        self._cap_wrist = None
+
+    def destroy(self):
+        self._close_caps()
+        super().destroy()
+
+
+# ---------------------------------------------------------------------------
+# 主窗口
+# ---------------------------------------------------------------------------
+
+class DatasetViewer(tk.Tk):
+
+    def __init__(self):
+        super().__init__()
+        self.title('数据集查看器')
+        self.configure(bg='#1e1e1e')
+        self.geometry('1200x720')
+
+        self._episodes: List[str] = []
+        self._cur_ep_dir: Optional[str] = None
+        self._cur_meta: Optional[dict] = None
+
+        self._build_ui()
+        self._refresh_list()
+
+    # ------------------------------------------------------------------
+    # UI 构建
+    # ------------------------------------------------------------------
+
+    def _build_ui(self):
+        # --- 顶部工具栏 ---
+        toolbar = tk.Frame(self, bg='#2d2d2d', pady=5)
+        toolbar.pack(fill='x', side='top')
+
+        tk.Button(toolbar, text='刷新', command=self._refresh_list,
+                  bg='#444', fg='white', relief='flat', padx=10,
+                  font=('Consolas', 10), cursor='hand2').pack(side='left', padx=8)
+
+        tk.Button(toolbar, text='导出选中', command=self._export_selected,
+                  bg='#3a7bd5', fg='white', relief='flat', padx=10,
+                  font=('Consolas', 10), cursor='hand2').pack(side='left', padx=4)
+
+        tk.Button(toolbar, text='导出全部', command=self._export_all,
+                  bg='#2980b9', fg='white', relief='flat', padx=10,
+                  font=('Consolas', 10), cursor='hand2').pack(side='left', padx=4)
+
+        tk.Button(toolbar, text='删除选中', command=self._delete_selected,
+                  bg='#c0392b', fg='white', relief='flat', padx=10,
+                  font=('Consolas', 10), cursor='hand2').pack(side='right', padx=8)
+
+        self._status_var = tk.StringVar(value='')
+        tk.Label(toolbar, textvariable=self._status_var,
+                 bg='#2d2d2d', fg='#aaaaaa',
+                 font=('Consolas', 9)).pack(side='right', padx=12)
+
+        # --- 主体 ---
+        pane = tk.PanedWindow(self, orient='horizontal', bg='#1e1e1e',
+                              sashwidth=4, sashrelief='flat')
+        pane.pack(fill='both', expand=True, padx=6, pady=6)
+
+        # 左：episode 列表
+        left = tk.Frame(pane, bg='#1e1e1e')
+        pane.add(left, minsize=200, width=240)
+        self._build_list_panel(left)
+
+        # 右：详情
+        right = tk.Frame(pane, bg='#1e1e1e')
+        pane.add(right, minsize=600)
+        self._build_detail_panel(right)
+
+    def _build_list_panel(self, parent):
+        tk.Label(parent, text='Episode 列表', bg='#1e1e1e', fg='#888888',
+                 font=('Consolas', 10)).pack(anchor='w', padx=8, pady=(4, 2))
+
+        frame = tk.Frame(parent, bg='#1e1e1e')
+        frame.pack(fill='both', expand=True, padx=4)
+
+        sb = tk.Scrollbar(frame, orient='vertical', bg='#2d2d2d')
+        self._listbox = tk.Listbox(
+            frame, yscrollcommand=sb.set,
+            bg='#2d2d2d', fg='#cccccc',
+            selectbackground='#3a7bd5', selectforeground='white',
+            font=('Consolas', 9), relief='flat',
+            activestyle='none', cursor='hand2'
+        )
+        sb.config(command=self._listbox.yview)
+        sb.pack(side='right', fill='y')
+        self._listbox.pack(side='left', fill='both', expand=True)
+        self._listbox.bind('<<ListboxSelect>>', self._on_select)
+
+        # 统计
+        self._count_var = tk.StringVar(value='0 条')
+        tk.Label(parent, textvariable=self._count_var,
+                 bg='#1e1e1e', fg='#555555',
+                 font=('Consolas', 9)).pack(anchor='w', padx=8, pady=4)
+
+    def _build_detail_panel(self, parent):
+        # 上半：meta 编辑
+        meta_frm = tk.LabelFrame(parent, text=' Meta 信息 ', bg='#1e1e1e',
+                                 fg='#cccccc', font=('Consolas', 10),
+                                 bd=1, relief='solid')
+        meta_frm.pack(fill='x', padx=4, pady=(0, 4))
+
+        # 只读字段
+        self._meta_readonly_vars: Dict[str, tk.StringVar] = {}
+        readonly_keys = ['episode_id', 'date', 'duration_sec', 'num_frames', 'fps']
+        readonly_labels = ['ID', '日期', '时长(s)', '帧数', 'FPS']
+
+        for col, (key, label) in enumerate(zip(readonly_keys, readonly_labels)):
+            var = tk.StringVar(value='-')
+            self._meta_readonly_vars[key] = var
+            tk.Label(meta_frm, text=label + ':', bg='#1e1e1e', fg='#888888',
+                     font=('Consolas', 9)).grid(row=0, column=col*2, sticky='w', padx=(12, 2), pady=6)
+            tk.Label(meta_frm, textvariable=var, bg='#1e1e1e', fg='#cccccc',
+                     font=('Consolas', 9)).grid(row=0, column=col*2+1, sticky='w', padx=(0, 16), pady=6)
+
+        # 可编辑字段
+        edit_frm = tk.Frame(meta_frm, bg='#1e1e1e')
+        edit_frm.grid(row=1, column=0, columnspan=10, sticky='ew', padx=8, pady=(0, 8))
+
+        tk.Label(edit_frm, text='任务:', bg='#1e1e1e', fg='#888888',
+                 font=('Consolas', 10)).grid(row=0, column=0, sticky='w', padx=(0, 4))
+        self._task_var = tk.StringVar()
+        tk.Entry(edit_frm, textvariable=self._task_var, width=18,
+                 bg='#2d2d2d', fg='white', insertbackground='white',
+                 relief='flat', font=('Consolas', 10)).grid(row=0, column=1, padx=(0, 16))
+
+        tk.Label(edit_frm, text='语言指令:', bg='#1e1e1e', fg='#888888',
+                 font=('Consolas', 10)).grid(row=0, column=2, sticky='w', padx=(0, 4))
+        self._lang_var = tk.StringVar()
+        tk.Entry(edit_frm, textvariable=self._lang_var, width=50,
+                 bg='#2d2d2d', fg='white', insertbackground='white',
+                 relief='flat', font=('Consolas', 10)).grid(row=0, column=3, padx=(0, 12))
+
+        tk.Label(edit_frm, text='备注:', bg='#1e1e1e', fg='#888888',
+                 font=('Consolas', 10)).grid(row=0, column=4, sticky='w', padx=(0, 4))
+        self._notes_var = tk.StringVar()
+        tk.Entry(edit_frm, textvariable=self._notes_var, width=24,
+                 bg='#2d2d2d', fg='white', insertbackground='white',
+                 relief='flat', font=('Consolas', 10)).grid(row=0, column=5, padx=(0, 12))
+
+        tk.Button(edit_frm, text='保存', command=self._save_meta,
+                  bg='#27ae60', fg='white', relief='flat', padx=10,
+                  font=('Consolas', 10), cursor='hand2').grid(row=0, column=6, padx=4)
+
+        # 下半：图表 + 视频（Notebook）
+        nb = ttk.Notebook(parent)
+        nb.pack(fill='both', expand=True, padx=4, pady=4)
+
+        # Tab1：关节曲线
+        tab_joints = tk.Frame(nb, bg='#111111')
+        nb.add(tab_joints, text='  关节曲线  ')
+        self._plot = JointPlot(tab_joints)
+        self._plot.pack(fill='both', expand=True, padx=4, pady=4)
+
+        # Tab2：视频预览
+        tab_video = tk.Frame(nb, bg='#111111')
+        nb.add(tab_video, text='  视频预览  ')
+        self._video_preview = VideoPreview(tab_video)
+        self._video_preview.pack(fill='both', expand=True)
+
+    # ------------------------------------------------------------------
+    # 逻辑
+    # ------------------------------------------------------------------
+
+    def _refresh_list(self):
+        self._episodes = list_episodes(DATASET_DIR)
+        self._listbox.delete(0, 'end')
+        for name in self._episodes:
+            self._listbox.insert('end', name)
+        self._count_var.set(f'{len(self._episodes)} 条')
+        self._status_var.set(f'数据目录：{DATASET_DIR}')
+
+    def _on_select(self, _event=None):
+        sel = self._listbox.curselection()
+        if not sel:
+            return
+        name = self._episodes[sel[0]]
+        ep_dir = os.path.join(DATASET_DIR, name)
+        self._cur_ep_dir = ep_dir
+
+        # 加载 meta
+        try:
+            meta = load_meta(ep_dir)
+            self._cur_meta = meta
+            for key, var in self._meta_readonly_vars.items():
+                var.set(str(meta.get(key, '-')))
+            self._task_var.set(meta.get('task', ''))
+            self._lang_var.set(meta.get('language', ''))
+            self._notes_var.set(meta.get('notes', ''))
+        except Exception as e:
+            self._status_var.set(f'读取 meta 失败: {e}')
+
+        # 加载关节曲线（后台线程，避免卡 UI）
+        def _load_joints():
+            joints = load_joints(ep_dir)
+            self.after(0, lambda: self._plot.set_data(joints))
+
+        threading.Thread(target=_load_joints, daemon=True).start()
+
+        # 加载视频
+        self._video_preview.load_episode(ep_dir)
+
+    def _save_meta(self):
+        if not self._cur_ep_dir or not self._cur_meta:
+            return
+        self._cur_meta['task']     = self._task_var.get().strip()
+        self._cur_meta['language'] = self._lang_var.get().strip()
+        self._cur_meta['notes']    = self._notes_var.get().strip()
+        try:
+            save_meta(self._cur_ep_dir, self._cur_meta)
+            self._status_var.set('[OK] 已保存')
+        except Exception as e:
+            messagebox.showerror('保存失败', str(e))
+
+    def _delete_selected(self):
+        sel = self._listbox.curselection()
+        if not sel:
+            messagebox.showinfo('提示', '请先选择一个 episode')
+            return
+        name = self._episodes[sel[0]]
+        if not messagebox.askyesno('确认删除', f'删除 {name}？\n此操作不可恢复。'):
+            return
+        ep_dir = os.path.join(DATASET_DIR, name)
+        try:
+            shutil.rmtree(ep_dir)
+            self._status_var.set(f'已删除 {name}')
+            self._cur_ep_dir = None
+            self._cur_meta   = None
+            self._refresh_list()
+        except Exception as e:
+            messagebox.showerror('删除失败', str(e))
+
+    def _export_selected(self):
+        sel = self._listbox.curselection()
+        if not sel:
+            messagebox.showinfo('提示', '请先选择一个 episode')
+            return
+        names = [self._episodes[i] for i in sel]
+        self._do_export(names)
+
+    def _export_all(self):
+        if not self._episodes:
+            messagebox.showinfo('提示', '没有可导出的 episode')
+            return
+        self._do_export(self._episodes)
+
+    def _do_export(self, names: List[str]):
+        if not names:
+            return
+        dest = filedialog.asksaveasfilename(
+            title='导出为 zip',
+            defaultextension='.zip',
+            filetypes=[('ZIP 文件', '*.zip')],
+            initialfile=f'dataset_{len(names)}episodes'
+        )
+        if not dest:
+            return
+
+        def _run():
+            import tempfile, zipfile
+            self._status_var.set(f'导出中... ({len(names)} 条)')
+            try:
+                with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED) as zf:
+                    for name in names:
+                        ep_dir = os.path.join(DATASET_DIR, name)
+                        for root, _, files in os.walk(ep_dir):
+                            for fn in files:
+                                full = os.path.join(root, fn)
+                                arc  = os.path.relpath(full, DATASET_DIR)
+                                zf.write(full, arc)
+                self.after(0, lambda: self._status_var.set(f'[OK] 已导出 {len(names)} 条 -> {dest}'))
+            except Exception as e:
+                self.after(0, lambda: messagebox.showerror('导出失败', str(e)))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+if __name__ == '__main__':
+    app = DatasetViewer()
+    app.mainloop()

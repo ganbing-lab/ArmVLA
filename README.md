@@ -1,0 +1,190 @@
+# 背负式单臂机械臂 × Lingbot VLA 训练系统
+
+## 项目背景
+
+本项目开发一套背负式机械臂的示教采集与VLA训练流水线。硬件为单臂6DOF + 夹爪（共7个Feetech舵机），通过同构双臂示教方案收集训练数据，微调 [Lingbot VLA](https://github.com/Robbyant/lingbot-vla) 预训练模型实现自主操控。
+
+**示教方案：** 操控臂（舵机11-17）扭矩关闭，人手操控；执行臂（舵机1-7）实时镜像操控臂，负责与真实物体交互。摄像头安装在执行臂上，录制的是执行臂视角。
+
+**开发环境：** 数据采集在 Windows 端完成，数据转换和模型训练在 Linux 服务器完成。
+
+---
+
+## 目录结构
+
+```
+Arm/
+├── collect/                    # 【Windows】数据采集端
+│   ├── core/
+│   │   ├── servo.py            # Feetech舵机串口通信（读/写/SYNC）
+│   │   ├── mirror.py           # 操控臂→执行臂镜像控制逻辑
+│   │   ├── camera.py           # 双相机采集与同步
+│   │   └── recorder.py         # episode录制（关节+视频+时间戳）
+│   ├── ui/
+│   │   └── app.py              # 采集控制界面（启动/停止/标注语言指令）
+│   ├── tests/
+│   │   ├── test_servo.py       # 舵机通信测试
+│   │   └── test_mirror.py      # 镜像同步测试
+│   ├── config.yaml             # 串口、舵机映射、相机参数配置
+│   └── requirements.txt        # Windows端依赖
+│
+├── train/                      # 【Linux】训练端
+│   ├── convert/
+│   │   └── to_lerobot.py       # 原始数据 → LeRobot v3.0 格式转换脚本
+│   ├── configs/
+│   │   ├── robot_config.yaml   # Lingbot机器人配置（关节/相机映射）
+│   │   └── train_config.yaml   # 训练超参配置（基于real_load20000h.yaml修改）
+│   └── scripts/
+│       ├── compute_norm.sh     # 计算归一化统计量
+│       └── train.sh            # 启动训练
+│
+├── deploy/                     # 【Linux→Windows】部署与推理
+│   └── run_policy.py           # 加载checkpoint，推理→发送关节角度给执行臂
+│
+├── dataset/                    # 数据存储（不入git）
+│   ├── raw/                    # Windows采集的原始数据
+│   │   └── episode_YYYYMMDD_NNN/
+│   │       ├── joints.csv      # 执行臂关节角度时序（含时间戳）
+│   │       ├── chest.mp4       # 胸口全景视频
+│   │       ├── wrist.mp4       # 腕部视角视频
+│   │       └── meta.json       # episode元信息（任务标签、时长等）
+│   └── lerobot/                # 转换后的LeRobot v3.0数据集
+│
+├── docs/
+│   ├── hardware.md             # 硬件接线与舵机编号说明
+│   ├── data_format.md          # 数据格式详细说明
+│   └── training.md             # Linux端训练流程
+│
+└── README.md                   # 本文件
+```
+
+---
+
+## 硬件配置
+
+| 舵机编号 | 所属 | 关节 |
+|---------|------|------|
+| 1 | 执行臂 | 关节1（肩） |
+| 2 | 执行臂 | 关节2 |
+| 3 | 执行臂 | 关节3（肘） |
+| 4 | 执行臂 | 关节4 |
+| 5 | 执行臂 | 关节5（腕） |
+| 6 | 执行臂 | 关节6 |
+| 7 | 执行臂 | 夹爪 |
+| 11 | 操控臂 | 关节1（镜像1） |
+| 12 | 操控臂 | 关节2（镜像2） |
+| 13 | 操控臂 | 关节3（镜像3） |
+| 14 | 操控臂 | 关节4（镜像4） |
+| 15 | 操控臂 | 关节5（镜像5） |
+| 16 | 操控臂 | 关节6（镜像6） |
+| 17 | 操控臂 | 夹爪（镜像7） |
+
+**串口：** 双臂共用一个串口，1Mbps波特率。执行臂和操控臂通过舵机ID区分。
+
+**相机：** USB相机×2，均安装在执行臂上。
+- `camera_chest`：胸口位置，全景俯视视角
+- `camera_wrist`：腕部，第一人称操作视角
+
+---
+
+## 数据格式
+
+原始数据以 episode 为单位存储在 `dataset/raw/`，每个 episode 一个目录。
+
+`joints.csv` 每行一帧，30Hz采样：
+
+```
+timestamp, j1, j2, j3, j4, j5, j6, gripper
+0.000,     1.23, -0.45, 0.78, ...
+0.033,     ...
+```
+
+关节角度单位：**弧度**，由舵机编码器原始值（0-4095）线性映射到关节物理范围。
+
+`meta.json` 示例：
+
+```json
+{
+  "episode_id": "episode_20261128_001",
+  "task": "pick_place",
+  "language": "Pick the red cube and place it on the right",
+  "date": "2026-11-28",
+  "duration_sec": 8.5,
+  "num_frames": 255,
+  "fps": 30,
+  "cameras": ["chest", "wrist"]
+}
+```
+
+转换为 LeRobot v3.0 后的配置见 `train/configs/robot_config.yaml`。
+
+---
+
+## 开发路线图
+
+```
+Phase 1 ── 采集系统（当前）
+  [x] 项目结构与文档
+  [ ] servo.py：舵机读写封装
+  [ ] mirror.py：操控臂→执行臂实时镜像
+  [ ] camera.py：双相机同步采集
+  [ ] recorder.py：episode录制与存储
+  [ ] config.yaml：硬件配置文件
+  [ ] app.py：采集控制界面
+
+Phase 2 ── 数据转换
+  [ ] to_lerobot.py：raw → LeRobot v3.0
+  [ ] robot_config.yaml：Lingbot机器人配置
+  [ ] 验证数据格式可被Lingbot正确加载
+
+Phase 3 ── 模型训练
+  [ ] 计算归一化统计量
+  [ ] 微调Lingbot VLA-4B
+  [ ] 评估checkpoint质量
+
+Phase 4 ── 部署闭环
+  [ ] run_policy.py：推理→控制
+  [ ] 实机测试与迭代
+```
+
+---
+
+## 快速开始
+
+**安装依赖（uv）**
+
+```bash
+# 安装 uv（如果没有）
+pip install uv
+
+cd E:\ORCA\Arm
+uv sync          # 自动创建 .venv 并安装依赖
+```
+
+**采集端（Windows）**
+
+```bash
+cd E:\ORCA\Arm
+uv run python -m collect.ui.app
+```
+
+**转换数据（Linux）**
+
+```bash
+cd train
+python convert/to_lerobot.py --input ../../dataset/raw --output ../../dataset/lerobot
+```
+
+**训练（Linux）**
+
+```bash
+bash scripts/train.sh
+```
+
+---
+
+## 依赖
+
+采集端（Windows）：`pyserial`、`opencv-python`、`numpy`
+
+训练端（Linux）：参考 [Lingbot VLA 安装文档](https://github.com/Robbyant/lingbot-vla)，Python 3.12、PyTorch 2.8、CUDA 12.8

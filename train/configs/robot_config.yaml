@@ -1,0 +1,37 @@
+# Lingbot VLA 机器人配置
+# 单臂6DOF + 夹爪，2相机
+# 文件名必须与训练配置中的 data.data_name 一致
+
+states:
+  - observation.state.arm.position:
+      origin_keys:
+        - observation.state:
+            start: 0
+            end: 6          # j1–j6，6个关节角度
+
+  - observation.state.effector.position:
+      origin_keys:
+        - observation.state:
+            start: 6
+            end: 7          # gripper，1维
+
+actions:
+  - action.arm.position:
+      origin_keys:
+        - action:
+            start: 0
+            end: 6
+      subtract_state: True  # 真实机器人用delta动作（推荐）
+
+  - action.effector.position:
+      origin_keys:
+        - action:
+            start: 6
+            end: 7
+      subtract_state: False  # 夹爪用绝对值
+
+images:
+  - observation.images.camera_chest:
+      origin_keys: observation.images.camera_chest
+  - observation.images.camera_wrist:
+      origin_keys: observation.images.camera_wrist

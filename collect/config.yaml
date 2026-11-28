@@ -1,0 +1,75 @@
+# 采集端硬件配置
+# 修改此文件适配实际硬件，不需要改代码
+
+serial:
+  port: "COM7"          # 串口号，根据实际设备修改
+  baudrate: 1000000
+  timeout: 0.5
+
+# 执行臂舵机（实际执行动作，录制数据的臂）
+executor_servos:
+  ids: [1, 2, 3, 4, 5, 6, 7]   # 1-6为关节，7为夹爪
+  joint_names: ["j1", "j2", "j3", "j4", "j5", "j6", "gripper"]
+
+# 操控臂舵机（人手操控，扭矩关闭）
+controller_servos:
+  ids: [11, 12, 13, 14, 15, 16, 17]
+  # 映射关系：操控臂ID → 执行臂ID（一一对应）
+  mirror_map:
+    11: 1
+    12: 2
+    13: 3
+    14: 4
+    15: 5
+    16: 6
+    17: 7
+
+# 各关节的编码器→弧度换算参数
+# zero_pos: 中位编码器值
+# range_enc: 物理行程对应的编码器跨度（max - min）
+# range_rad: 物理行程（弧度）
+# 换算：angle = (enc - zero_pos) / range_enc * range_rad
+#
+# 舵机1、2（J1、J2）：90度行程，0-4095，中位2047
+#   range_enc = 4095，range_rad = pi/2 = 1.5708
+# 其余舵机：中位2047，待确认实际行程后填写
+servo_calibration:
+  1:  {zero_pos: 2047, range_enc: 4095, range_rad: 1.5708}  # 90deg,  0-4095
+  2:  {zero_pos: 2047, range_enc: 4095, range_rad: 1.5708}  # 90deg,  0-4095
+  3:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}  # 180deg, 1023-3071
+  4:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}  # 180deg, 1023-3071
+  5:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}  # 180deg, 1023-3071
+  6:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}  # 180deg, 1023-3071
+  7:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}  # 夹爪，待确认行程
+  # 操控臂（11/12为180度舵机，但超出+-45deg部分钳位，只用中间90度区域）
+  11: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
+  12: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
+  13: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
+  14: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
+  15: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
+  16: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
+  17: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
+
+cameras:
+  chest:
+    device_id: 0          # cv2.VideoCapture(0)，根据实际修改
+    width: 1280
+    height: 720
+    fps: 30
+  wrist:
+    device_id: 1
+    width: 640
+    height: 480
+    fps: 30
+
+recording:
+  output_dir: "../dataset/raw"
+  fps: 30                 # 录制帧率，与相机fps一致
+  mirror_hz: 50           # 镜像控制频率（Hz），高于录制帧率
+
+# 镜像时对操控臂角度的钳位范围（弧度）
+# 只对需要钳位的关节配置，键为操控臂舵机ID
+# 11/12为180度舵机但只用中间90度（+-45deg = +-pi/4 = +-0.7854）
+mirror_clamp:
+  11: {min: -0.7854, max: 0.7854}
+  12: {min: -0.7854, max: 0.7854}

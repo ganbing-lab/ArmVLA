@@ -1,0 +1,280 @@
+"""
+Feetech舵机串口通信封装
+支持：单个/批量位置读写、扭矩开关、编码器→弧度换算
+协议：STS系列（FF FF ID LEN INST ... CHK）
+"""
+
+import serial
+import time
+import yaml
+import os
+from typing import Dict, List, Optional
+
+
+# ---------------------------------------------------------------------------
+# 寄存器地址
+# ---------------------------------------------------------------------------
+REG_TORQUE_ENABLE   = 0x28   # 扭矩使能，1=开，0=关
+REG_GOAL_POSITION   = 0x2A   # 目标位置（2字节，小端）
+REG_PRESENT_POSITION = 0x38  # 当前位置（2字节，小端）
+
+# INST
+INST_WRITE      = 0x03
+INST_SYNC_WRITE = 0x83
+INST_SYNC_READ  = 0x82
+
+
+# ---------------------------------------------------------------------------
+# 低层通信
+# ---------------------------------------------------------------------------
+
+class FeetechBus:
+    """串口总线，所有舵机共用一个实例"""
+
+    def __init__(self, port: str, baudrate: int = 1_000_000, timeout: float = 0.5):
+        self.ser = serial.Serial(port, baudrate, timeout=timeout)
+        self._lock = __import__('threading').Lock()
+
+    def close(self):
+        self.ser.close()
+
+    # ------------------------------------------------------------------
+    # 底层包构造
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _checksum(packet: list) -> int:
+        return (~sum(packet[2:])) & 0xFF
+
+    def _write_packet(self, packet: list):
+        chk = self._checksum(packet)
+        packet.append(chk)
+        self.ser.write(bytes(packet))
+
+    # ------------------------------------------------------------------
+    # 单舵机写
+    # ------------------------------------------------------------------
+
+    def write_byte(self, servo_id: int, addr: int, value: int):
+        """写单字节寄存器"""
+        packet = [0xFF, 0xFF, servo_id, 0x04, INST_WRITE, addr, value & 0xFF]
+        with self._lock:
+            self._write_packet(packet)
+
+    def write_word(self, servo_id: int, addr: int, value: int):
+        """写双字节寄存器（小端）"""
+        lo = value & 0xFF
+        hi = (value >> 8) & 0xFF
+        packet = [0xFF, 0xFF, servo_id, 0x05, INST_WRITE, addr, lo, hi]
+        with self._lock:
+            self._write_packet(packet)
+
+    def set_torque(self, servo_id: int, enable: bool):
+        self.write_byte(servo_id, REG_TORQUE_ENABLE, 1 if enable else 0)
+
+    def set_position(self, servo_id: int, position: int, speed: int = 500):
+        """发送单个舵机目标位置（编码器值）"""
+        pos_l = position & 0xFF
+        pos_h = (position >> 8) & 0xFF
+        spd_l = speed & 0xFF
+        spd_h = (speed >> 8) & 0xFF
+        # WRITE to 0x2A: pos(2) + time(2) + speed(2) = 6字节
+        packet = [0xFF, 0xFF, servo_id, 0x09, INST_WRITE, REG_GOAL_POSITION,
+                  pos_l, pos_h, 0x00, 0x00, spd_l, spd_h]
+        with self._lock:
+            self._write_packet(packet)
+
+    # ------------------------------------------------------------------
+    # SYNC WRITE：一条命令批量设置多个舵机位置
+    # ------------------------------------------------------------------
+
+    def sync_write_positions(self, positions: Dict[int, int], speed: int = 500):
+        """
+        positions: {servo_id: encoder_value}
+        一次广播发送所有目标位置，延迟最低
+        """
+        if not positions:
+            return
+        ids = list(positions.keys())
+        data_per_servo = 6  # pos(2) + time(2) + speed(2)
+        # LEN = 1(inst) + 1(addr) + 1(data_len) + N*(1+data_per_servo) + 1(chk)
+        length = 4 + len(ids) * (1 + data_per_servo)
+        packet = [0xFF, 0xFF, 0xFE, length, INST_SYNC_WRITE,
+                  REG_GOAL_POSITION, data_per_servo]
+        spd_l = speed & 0xFF
+        spd_h = (speed >> 8) & 0xFF
+        for sid in ids:
+            pos = positions[sid]
+            pos_l = pos & 0xFF
+            pos_h = (pos >> 8) & 0xFF
+            packet += [sid, pos_l, pos_h, 0x00, 0x00, spd_l, spd_h]
+        with self._lock:
+            self._write_packet(packet)
+
+    # ------------------------------------------------------------------
+    # SYNC READ：批量读取当前位置
+    # ------------------------------------------------------------------
+
+    def sync_read_positions(self, servo_ids: List[int],
+                            timeout: float = 0.05) -> Dict[int, Optional[int]]:
+        """
+        返回 {servo_id: encoder_value}，读取失败的返回 None
+        """
+        ids = [int(i) for i in servo_ids]
+        results: Dict[int, Optional[int]] = {sid: None for sid in ids}
+        if not ids:
+            return results
+
+        # 构造 SYNC READ 包
+        packet = [0xFF, 0xFF, 0xFE, len(ids) + 4,
+                  INST_SYNC_READ, REG_PRESENT_POSITION, 0x02]
+        packet.extend(ids)
+
+        with self._lock:
+            self.ser.reset_input_buffer()
+            self._write_packet(packet)
+
+            # 收包：每个舵机响应 FF FF ID 04 00 D0 D1 CHK（8字节）
+            deadline = time.time() + timeout
+            got = set()
+            buf = b''
+            while time.time() < deadline and len(got) < len(ids):
+                try:
+                    buf += self.ser.read(max(1, self.ser.in_waiting or 1))
+                except Exception:
+                    break
+                while len(buf) >= 8:
+                    if buf[0] != 0xFF or buf[1] != 0xFF:
+                        buf = buf[1:]
+                        continue
+                    sid = buf[2]
+                    if buf[4] != 0x00:   # error byte
+                        buf = buf[8:]
+                        continue
+                    if sid in ids and sid not in got:
+                        raw = buf[5] | (buf[6] << 8)
+                        results[sid] = raw
+                        got.add(sid)
+                    buf = buf[8:]
+        return results
+
+
+# ---------------------------------------------------------------------------
+# 标定与换算
+# ---------------------------------------------------------------------------
+
+class ServoCalibration:
+    """编码器值 ↔ 弧度换算，参数来自 config.yaml"""
+
+    def __init__(self, calibration_dict: dict):
+        # calibration_dict: {servo_id: {zero_pos, range_enc, range_rad}}
+        self._cal: Dict[int, dict] = {int(k): v for k, v in calibration_dict.items()}
+
+    def enc_to_rad(self, servo_id: int, enc: int) -> float:
+        cal = self._cal[servo_id]
+        return (enc - cal['zero_pos']) / cal['range_enc'] * cal['range_rad']
+
+    def rad_to_enc(self, servo_id: int, rad: float) -> int:
+        cal = self._cal[servo_id]
+        enc = int(rad / cal['range_rad'] * cal['range_enc'] + cal['zero_pos'])
+        # 钳位到合法范围
+        return max(0, min(4095, enc))
+
+    def enc_dict_to_rad(self, enc_dict: Dict[int, Optional[int]]) -> Dict[int, Optional[float]]:
+        result = {}
+        for sid, enc in enc_dict.items():
+            if enc is None:
+                result[sid] = None
+            else:
+                result[sid] = self.enc_to_rad(sid, enc)
+        return result
+
+    def rad_dict_to_enc(self, rad_dict: Dict[int, float]) -> Dict[int, int]:
+        return {sid: self.rad_to_enc(sid, rad) for sid, rad in rad_dict.items()}
+
+
+# ---------------------------------------------------------------------------
+# 高层接口
+# ---------------------------------------------------------------------------
+
+class ArmServos:
+    """
+    单臂舵机的高层操作接口
+    ids: 该臂的舵机ID列表，顺序对应 j1..j6, gripper
+    """
+
+    def __init__(self, bus: FeetechBus, ids: List[int], calibration: ServoCalibration):
+        self.bus = bus
+        self.ids = ids
+        self.cal = calibration
+
+    def enable_torque(self):
+        for sid in self.ids:
+            self.bus.set_torque(sid, True)
+            time.sleep(0.005)
+
+    def disable_torque(self):
+        for sid in self.ids:
+            self.bus.set_torque(sid, False)
+            time.sleep(0.005)
+
+    def read_positions_rad(self) -> Dict[int, Optional[float]]:
+        """读取所有关节角度，返回 {servo_id: rad}"""
+        enc = self.bus.sync_read_positions(self.ids)
+        return self.cal.enc_dict_to_rad(enc)
+
+    def write_positions_rad(self, rad_dict: Dict[int, float], speed: int = 500):
+        """发送目标角度，rad_dict: {servo_id: rad}"""
+        enc_dict = self.cal.rad_dict_to_enc(rad_dict)
+        self.bus.sync_write_positions(enc_dict, speed=speed)
+
+    def read_as_list(self) -> Optional[List[float]]:
+        """
+        按 self.ids 顺序返回角度列表（弧度），供 recorder 使用
+        若任意关节读取失败则返回 None
+        """
+        pos = self.read_positions_rad()
+        values = [pos.get(sid) for sid in self.ids]
+        if any(v is None for v in values):
+            return None
+        return values  # type: ignore
+
+
+# ---------------------------------------------------------------------------
+# 工厂函数：从 config.yaml 创建实例
+# ---------------------------------------------------------------------------
+
+def load_from_config(config_path: Optional[str] = None) -> tuple:
+    """
+    返回 (bus, executor_arm, controller_arm, mirror_map, clamp)
+    executor_arm / controller_arm: ArmServos 实例
+    mirror_map: {controller_id: executor_id}
+    clamp: {controller_id: (min_rad, max_rad)}，可直接传给 MirrorController
+    """
+    if config_path is None:
+        config_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            'config.yaml'
+        )
+    with open(config_path, 'r', encoding='utf-8') as f:
+        cfg = yaml.safe_load(f)
+
+    serial_cfg = cfg['serial']
+    bus = FeetechBus(serial_cfg['port'], serial_cfg['baudrate'], serial_cfg['timeout'])
+
+    cal = ServoCalibration(cfg['servo_calibration'])
+
+    exec_ids = cfg['executor_servos']['ids']
+    ctrl_ids = cfg['controller_servos']['ids']
+
+    executor_arm   = ArmServos(bus, exec_ids, cal)
+    controller_arm = ArmServos(bus, ctrl_ids, cal)
+
+    mirror_map = {int(k): int(v) for k, v in cfg['controller_servos']['mirror_map'].items()}
+
+    # 钳位配置：{ctrl_id: (min_rad, max_rad)}
+    clamp = {}
+    for sid, limits in cfg.get('mirror_clamp', {}).items():
+        clamp[int(sid)] = (float(limits['min']), float(limits['max']))
+
+    return bus, executor_arm, controller_arm, mirror_map, clamp

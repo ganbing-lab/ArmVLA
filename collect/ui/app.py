@@ -1,0 +1,428 @@
+"""
+示教采集控制界面（tkinter）
+
+布局：
+  左栏  -- 系统状态 + 连接控制
+  中栏  -- 实时关节角度显示
+  右栏  -- 相机预览（chest / wrist 切换）
+  底栏  -- 语言指令输入 + 录制按钮 + episode 列表
+
+运行：python -m collect.ui.app
+"""
+
+import tkinter as tk
+from tkinter import ttk, scrolledtext, messagebox
+import threading
+import time
+import os
+import sys
+import yaml
+import json
+from typing import Optional
+import math
+
+# 确保可以 import collect.core
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+try:
+    import cv2
+    import numpy as np
+    from PIL import Image, ImageTk
+    _HAS_PIL = True
+except ImportError:
+    _HAS_PIL = False
+
+from collect.core.servo import load_from_config
+from collect.core.mirror import MirrorController
+from collect.core.camera import dual_camera_from_config
+from collect.core.recorder import EpisodeRecorder
+
+
+# ---------------------------------------------------------------------------
+# 配置加载
+# ---------------------------------------------------------------------------
+
+CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config.yaml')
+
+def _load_yaml(path):
+    with open(path, 'r', encoding='utf-8') as f:
+        return yaml.safe_load(f)
+
+
+# ---------------------------------------------------------------------------
+# 主窗口
+# ---------------------------------------------------------------------------
+
+class App(tk.Tk):
+
+    PREVIEW_W = 320
+    PREVIEW_H = 240
+    UPDATE_MS = 100   # UI 刷新间隔（ms）
+
+    def __init__(self):
+        super().__init__()
+        self.title('机械臂示教采集系统')
+        self.resizable(True, True)
+        self.configure(bg='#1e1e1e')
+
+        self.cfg = _load_yaml(CONFIG_PATH)
+
+        # 状态
+        self._connected   = False
+        self._bus         = None
+        self._executor    = None
+        self._controller  = None
+        self._mirror_map  = None
+        self._mirror: Optional[MirrorController]  = None
+        self._cameras                             = None
+        self._recorder: Optional[EpisodeRecorder] = None
+
+        self._status_msg  = tk.StringVar(value='未连接')
+        self._rec_state   = tk.StringVar(value='[ ] 未录制')
+        self._elapsed_var = tk.StringVar(value='00:00')
+        self._frame_var   = tk.StringVar(value='0 帧')
+        self._language    = tk.StringVar()
+        self._task        = tk.StringVar(value='pick_place')
+        self._preview_src = tk.StringVar(value='chest')  # 预览哪个相机
+
+        self._joint_vars  = [tk.StringVar(value='-') for _ in range(7)]
+        self._joint_names = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6', '夹爪']
+
+        self._build_ui()
+        self.protocol('WM_DELETE_WINDOW', self._on_close)
+        self._tick()   # 启动 UI 刷新循环
+
+    # ------------------------------------------------------------------
+    # 界面构建
+    # ------------------------------------------------------------------
+
+    def _build_ui(self):
+        # --- 顶部状态栏 ---
+        topbar = tk.Frame(self, bg='#2d2d2d', pady=4)
+        topbar.pack(fill='x', side='top')
+        tk.Label(topbar, textvariable=self._status_msg,
+                 bg='#2d2d2d', fg='#aaaaaa', font=('Consolas', 10)).pack(side='left', padx=12)
+        tk.Label(topbar, textvariable=self._rec_state,
+                 bg='#2d2d2d', fg='#ff5555', font=('Consolas', 10, 'bold')).pack(side='right', padx=12)
+
+        # --- 主体三栏 ---
+        body = tk.Frame(self, bg='#1e1e1e')
+        body.pack(fill='both', expand=True, padx=8, pady=8)
+
+        self._build_left_panel(body)
+        self._build_center_panel(body)
+        self._build_right_panel(body)
+
+        # --- 底部控制栏 ---
+        self._build_bottom_bar()
+
+    def _build_left_panel(self, parent):
+        frm = tk.LabelFrame(parent, text=' 连接 ', bg='#1e1e1e', fg='#cccccc',
+                            font=('Consolas', 10), bd=1, relief='solid')
+        frm.pack(side='left', fill='y', padx=(0, 6))
+
+        # 串口
+        tk.Label(frm, text='串口', bg='#1e1e1e', fg='#888888',
+                 font=('Consolas', 9)).grid(row=0, column=0, sticky='w', padx=8, pady=(8,2))
+        self._port_var = tk.StringVar(value=self.cfg['serial']['port'])
+        tk.Entry(frm, textvariable=self._port_var, width=10,
+                 bg='#2d2d2d', fg='white', insertbackground='white',
+                 relief='flat').grid(row=0, column=1, padx=8, pady=(8,2))
+
+        # 连接按钮
+        self._btn_connect = tk.Button(
+            frm, text='连接', width=12,
+            bg='#3a7bd5', fg='white', relief='flat', cursor='hand2',
+            font=('Consolas', 10, 'bold'),
+            command=self._on_connect
+        )
+        self._btn_connect.grid(row=1, column=0, columnspan=2, padx=8, pady=6)
+
+        # 相机
+        sep = ttk.Separator(frm, orient='horizontal')
+        sep.grid(row=2, column=0, columnspan=2, sticky='ew', padx=4, pady=4)
+
+        tk.Label(frm, text='相机', bg='#1e1e1e', fg='#888888',
+                 font=('Consolas', 9)).grid(row=3, column=0, sticky='w', padx=8)
+
+        self._btn_camera = tk.Button(
+            frm, text='开启相机', width=12,
+            bg='#444444', fg='white', relief='flat', cursor='hand2',
+            font=('Consolas', 10),
+            command=self._on_toggle_camera
+        )
+        self._btn_camera.grid(row=4, column=0, columnspan=2, padx=8, pady=4)
+
+        # 预览选择
+        tk.Label(frm, text='预览', bg='#1e1e1e', fg='#888888',
+                 font=('Consolas', 9)).grid(row=5, column=0, sticky='w', padx=8, pady=(4,0))
+        for i, src in enumerate(['chest', 'wrist']):
+            tk.Radiobutton(frm, text=src, variable=self._preview_src, value=src,
+                           bg='#1e1e1e', fg='#cccccc', selectcolor='#2d2d2d',
+                           font=('Consolas', 9),
+                           activebackground='#1e1e1e').grid(
+                               row=6+i, column=0, columnspan=2, sticky='w', padx=16)
+
+    def _build_center_panel(self, parent):
+        frm = tk.LabelFrame(parent, text=' 关节角度（执行臂，rad） ', bg='#1e1e1e',
+                            fg='#cccccc', font=('Consolas', 10), bd=1, relief='solid')
+        frm.pack(side='left', fill='y', padx=(0, 6))
+
+        for i, name in enumerate(self._joint_names):
+            tk.Label(frm, text=name, bg='#1e1e1e', fg='#888888',
+                     font=('Consolas', 10), width=5, anchor='e').grid(
+                         row=i, column=0, padx=(12, 4), pady=5)
+            tk.Label(frm, textvariable=self._joint_vars[i],
+                     bg='#2d2d2d', fg='#55ff55',
+                     font=('Consolas', 12, 'bold'), width=10,
+                     relief='flat', padx=6).grid(row=i, column=1, padx=(0, 12), pady=5)
+
+    def _build_right_panel(self, parent):
+        frm = tk.LabelFrame(parent, text=' 相机预览 ', bg='#1e1e1e',
+                            fg='#cccccc', font=('Consolas', 10), bd=1, relief='solid')
+        frm.pack(side='left', fill='both', expand=True)
+
+        self._preview_label = tk.Label(
+            frm, bg='#111111',
+            width=self.PREVIEW_W, height=self.PREVIEW_H
+        )
+        self._preview_label.pack(padx=8, pady=8)
+        # 占位文字
+        self._preview_label.config(text='相机未开启', fg='#555555',
+                                   font=('Consolas', 11))
+
+    def _build_bottom_bar(self):
+        bar = tk.Frame(self, bg='#2d2d2d', pady=6)
+        bar.pack(fill='x', side='bottom')
+
+        # --- 第一行：任务标签 + 语言指令（大输入框）---
+        row1 = tk.Frame(bar, bg='#2d2d2d')
+        row1.pack(fill='x', padx=12, pady=(4, 2))
+
+        tk.Label(row1, text='任务标签:', bg='#2d2d2d', fg='#888888',
+                 font=('Consolas', 10)).pack(side='left', padx=(0, 4))
+        tk.Entry(row1, textvariable=self._task, width=16,
+                 bg='#1e1e1e', fg='white', insertbackground='white',
+                 relief='flat', font=('Consolas', 10)).pack(side='left', padx=(0, 16))
+
+        tk.Label(row1, text='语言指令:', bg='#2d2d2d', fg='#f0a500',
+                 font=('Consolas', 10, 'bold')).pack(side='left', padx=(0, 4))
+        tk.Entry(row1, textvariable=self._language,
+                 bg='#1e1e1e', fg='#ffffff', insertbackground='white',
+                 relief='flat', font=('Consolas', 10)).pack(side='left', fill='x', expand=True, padx=(0, 12))
+
+        # --- 第二行：录制控制 + episode 列表 ---
+        row2 = tk.Frame(bar, bg='#2d2d2d')
+        row2.pack(fill='x', padx=12, pady=(2, 4))
+
+        # 录制按钮
+        self._btn_record = tk.Button(
+            row2, text='>> 开始录制', width=14,
+            bg='#27ae60', fg='white', relief='flat', cursor='hand2',
+            font=('Consolas', 11, 'bold'),
+            state='disabled',
+            command=self._on_toggle_record
+        )
+        self._btn_record.pack(side='left', padx=(0, 16))
+
+        # 时间 + 帧数
+        tk.Label(row2, textvariable=self._elapsed_var,
+                 bg='#2d2d2d', fg='#55ff55',
+                 font=('Consolas', 13, 'bold')).pack(side='left', padx=(0, 8))
+        tk.Label(row2, textvariable=self._frame_var,
+                 bg='#2d2d2d', fg='#aaaaaa',
+                 font=('Consolas', 10)).pack(side='left', padx=(0, 16))
+
+        # episode 列表（右侧）
+        tk.Label(row2, text='已录制:', bg='#2d2d2d', fg='#888888',
+                 font=('Consolas', 9)).pack(side='right', padx=(0, 4))
+        self._episode_list = tk.Listbox(
+            row2, bg='#1e1e1e', fg='#aaaaaa',
+            font=('Consolas', 9), width=36, height=3,
+            relief='flat', selectbackground='#3a7bd5'
+        )
+        self._episode_list.pack(side='right', padx=(0, 12))
+
+    # ------------------------------------------------------------------
+    # 事件处理
+    # ------------------------------------------------------------------
+
+    def _on_connect(self):
+        if self._connected:
+            self._disconnect()
+            return
+        self.cfg['serial']['port'] = self._port_var.get()
+        try:
+            bus, executor, controller, mirror_map, clamp = load_from_config(CONFIG_PATH)
+            self._bus          = bus
+            self._executor     = executor
+            self._controller   = controller
+            self._mirror_map   = mirror_map
+
+            # 操控臂关扭矩，执行臂开扭矩
+            controller.disable_torque()
+            executor.enable_torque()
+
+            # 启动镜像
+            self._mirror = MirrorController(
+                executor_arm=executor,
+                controller_arm=controller,
+                mirror_map=mirror_map,
+                clamp=clamp,
+                hz=self.cfg['recording']['mirror_hz'],
+                on_error=lambda e: self._set_status(f'镜像错误: {e}', error=True)
+            )
+            self._mirror.start()
+
+            self._connected = True
+            self._btn_connect.config(text='断开', bg='#c0392b')
+            self._btn_record.config(state='normal')
+            self._set_status(f'已连接 {self._port_var.get()}')
+        except Exception as e:
+            messagebox.showerror('连接失败', str(e))
+
+    def _disconnect(self):
+        if self._mirror:
+            self._mirror.stop()
+            self._mirror = None
+        if self._executor:
+            self._executor.disable_torque()
+        if self._bus:
+            self._bus.close()
+            self._bus = None
+        self._connected = False
+        self._btn_connect.config(text='连接', bg='#3a7bd5')
+        self._btn_record.config(state='disabled')
+        self._set_status('已断开')
+
+    def _on_toggle_camera(self):
+        if self._cameras is None:
+            try:
+                self._cameras = dual_camera_from_config(self.cfg['cameras'])
+                self._cameras.start()
+                self._btn_camera.config(text='关闭相机', bg='#c0392b')
+                self._set_status('相机已开启')
+            except Exception as e:
+                messagebox.showerror('相机错误', str(e))
+        else:
+            self._cameras.stop()
+            self._cameras = None
+            self._btn_camera.config(text='开启相机', bg='#444444')
+            self._preview_label.config(image='', text='相机未开启',
+                                       fg='#555555', font=('Consolas', 11))
+
+    def _on_toggle_record(self):
+        if self._recorder and self._recorder.is_recording:
+            self._stop_record()
+        else:
+            self._start_record()
+
+    def _start_record(self):
+        if not self._connected:
+            messagebox.showwarning('未连接', '请先连接串口')
+            return
+        if self._cameras is None:
+            messagebox.showwarning('相机未开', '请先开启相机')
+            return
+        lang = self._language.get().strip()
+        if not lang:
+            messagebox.showwarning('缺少指令', '请输入语言指令')
+            return
+
+        output_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            self.cfg['recording']['output_dir']
+        )
+        os.makedirs(output_dir, exist_ok=True)
+
+        self._recorder = EpisodeRecorder(
+            mirror=self._mirror,
+            cameras=self._cameras,
+            output_dir=output_dir,
+            fps=self.cfg['recording']['fps'],
+        )
+        self._recorder.start(language=lang, task=self._task.get().strip())
+        self._btn_record.config(text='[] 停止录制', bg='#c0392b')
+        self._rec_state.set('[*] 录制中')
+
+    def _stop_record(self):
+        if self._recorder:
+            self._recorder.stop()
+            ep_dir = self._recorder.last_episode_dir
+            if ep_dir:
+                self._episode_list.insert(0, os.path.basename(ep_dir))
+            self._recorder = None
+        self._btn_record.config(text='>> 开始录制', bg='#27ae60')
+        self._rec_state.set('[ ] 未录制')
+        self._elapsed_var.set('00:00')
+        self._frame_var.set('0 帧')
+
+    # ------------------------------------------------------------------
+    # 定时刷新
+    # ------------------------------------------------------------------
+
+    def _tick(self):
+        self._update_joints()
+        self._update_preview()
+        self._update_recording_stats()
+        self.after(self.UPDATE_MS, self._tick)
+
+    def _update_joints(self):
+        if not self._connected or self._mirror is None:
+            return
+        angles = self._mirror.last_executor_rad
+        if angles:
+            for i, v in enumerate(angles):
+                self._joint_vars[i].set(f'{v:+.3f}')
+        else:
+            for var in self._joint_vars:
+                var.set('-')
+
+    def _update_preview(self):
+        if not _HAS_PIL or self._cameras is None:
+            return
+        if self._preview_src.get() == 'chest':
+            frame = self._cameras.chest.grab()
+        else:
+            frame = self._cameras.wrist.grab()
+
+        if frame is None:
+            return
+        img = cv2.cvtColor(frame.image, cv2.COLOR_BGR2RGB)
+        img = cv2.resize(img, (self.PREVIEW_W, self.PREVIEW_H))
+        photo = ImageTk.PhotoImage(Image.fromarray(img))
+        self._preview_label.config(image=photo, text='')
+        self._preview_label._photo = photo  # 防止被 GC 回收
+
+    def _update_recording_stats(self):
+        if self._recorder and self._recorder.is_recording:
+            sec = self._recorder.elapsed
+            mm, ss = divmod(int(sec), 60)
+            self._elapsed_var.set(f'{mm:02d}:{ss:02d}')
+            self._frame_var.set(f'{self._recorder._frame_count} 帧')
+
+    # ------------------------------------------------------------------
+    # 工具
+    # ------------------------------------------------------------------
+
+    def _set_status(self, msg: str, error: bool = False):
+        self._status_msg.set(msg)
+
+    def _on_close(self):
+        if self._recorder and self._recorder.is_recording:
+            if not messagebox.askyesno('录制中', '正在录制，确定退出（将自动停止录制）？'):
+                return
+            self._stop_record()
+        self._disconnect()
+        if self._cameras:
+            self._cameras.stop()
+        self.destroy()
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+if __name__ == '__main__':
+    app = App()
+    app.mainloop()
