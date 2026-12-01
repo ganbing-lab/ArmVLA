@@ -32,7 +32,7 @@ timestamp,j1,j2,j3,j4,j5,j6,gripper
 | gripper | 夹爪开合（舵机 7） | 弧度（0=全闭，max=全开） |
 
 > **数据来源是执行臂编码器回读值**（present position），不是发出去的指令目标值。舵机跟随滞后、限位截断都如实反映在数据里。
-> 回读由 `collect/config.yaml` 的 `recording.read_executor_feedback` 控制，默认 `true`；设为 `false` 时退化为操控臂映射出的指令值，仅供无反馈调试。
+> `recording.read_executor_feedback` 默认为 `true`。设为 `false` 时，CSV 记录操控臂映射出的指令目标，仅供调试。`meta.json` 的 `joint_sample_source` 区分两种来源。
 
 时间戳取每个样本**实际回读完成的时刻**，因此相邻行间隔在 33ms 附近轻微抖动，并不严格等间隔——这是正常的，转换时按时间戳对齐即可。
 
@@ -63,6 +63,7 @@ frame_index,timestamp
   "operator": "operator",
   "duration_sec": 8.5,
   "num_frames": 255,
+  "joint_sample_source": "encoder",
   "fps": 30,
   "cameras": ["chest", "wrist"],
   "frame_counts": {"chest": 255, "wrist": 254},
@@ -72,8 +73,9 @@ frame_index,timestamp
 ```
 
 - `num_frames`：`joints.csv` 的样本行数
+- `joint_sample_source`：`encoder` 表示实际编码器回读，`command` 表示调试用指令目标
 - `duration_sec`：最后一个关节样本的时间戳（不是墙钟时长）
-- `frame_counts`：实际写进两个 mp4 的帧数，与 `num_frames` 一般不相等
+- `frame_counts`：两个 MP4 的帧数，与 `num_frames` 一般不相等。保存前会核对视频帧数与时间戳行数，再分别检查两路视频的关节样本覆盖率。最近邻容差为 1.5 个关节采样周期（30 Hz 时为 50 ms），两路覆盖率均须达到 95% 才会生成 `meta.json`。保存校验失败时会保留原始文件供排查，查看器仅列出具有 `meta.json` 的录制。
 
 ### 时间对齐（转换时必读）
 

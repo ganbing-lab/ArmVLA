@@ -24,7 +24,7 @@ class MirrorController:
         用于操控臂行程大于执行臂的情况（如11/12为180度但执行臂只有90度）。
 
     read_feedback: 是否在每个控制周期回读执行臂实际位置。
-        True 时 last_actual_rad / last_sample 可用（录制必须用实际值）。
+        开启时录制编码器数据，关闭时录制映射后的指令目标供调试。
 
     使用方式：
         mirror = MirrorController(executor_arm, controller_arm, mirror_map,
@@ -77,7 +77,7 @@ class MirrorController:
         """执行臂最新【指令目标】角度（rad），按 executor_arm.ids 顺序
 
         注意：这是“要求执行臂到达”的值，不是执行臂实际角度。
-        要实际角度请用 last_actual_rad / last_sample。
+        要实际角度请用 last_actual_rad。
         """
         with self._lock:
             return list(self._last_command_rad) if self._last_command_rad else None
@@ -108,12 +108,18 @@ class MirrorController:
             return self._last_actual_ts
 
     @property
+    def joint_sample_source(self) -> str:
+        return 'encoder' if self.read_feedback else 'command'
+
+    @property
     def last_sample(self) -> Optional[Tuple[float, List[float]]]:
-        """(采样时刻 monotonic, 实际角度列表)，供 recorder 使用"""
+        """原子读取录制用的 (采样时刻 monotonic, 关节角度)。"""
         with self._lock:
-            if self._last_actual_rad is None:
-                return None
-            return self._last_actual_ts, list(self._last_actual_rad)
+            if self.read_feedback:
+                timestamp, angles = self._last_actual_ts, self._last_actual_rad
+            else:
+                timestamp, angles = self._last_command_ts, self._last_command_rad
+            return (timestamp, list(angles)) if angles is not None else None
 
     # ------------------------------------------------------------------
     # 控制
@@ -130,10 +136,11 @@ class MirrorController:
 
     def stop(self):
         """停止镜像线程"""
+        self._paused = True
         self._running = False
-        if self._thread:
+        if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
-            self._thread = None
+        self._thread = None
 
     def pause(self):
         """暂停发送指令（线程继续运行，仍更新实际角度）"""
@@ -148,29 +155,33 @@ class MirrorController:
 
     def _loop(self):
         while self._running:
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             try:
-                self._tick()
+                self._tick(deadline=t0 + self.interval)
             except Exception as e:
                 if self.on_error:
                     self.on_error(e)
                 else:
                     print(f'[mirror] error: {e}')
             # 精确睡眠：剩余时间
-            elapsed = time.monotonic() - t0
+            elapsed = time.perf_counter() - t0
             sleep_t = self.interval - elapsed
             if sleep_t > 0:
                 time.sleep(sleep_t)
 
-    def _tick(self):
+    def _tick(self, deadline: Optional[float] = None):
+        if deadline is None:
+            deadline = time.perf_counter() + self.interval
         # 1. 读操控臂角度；失败时仍然尝试回读执行臂，避免录制中断
         ctrl_rad = self.controller_arm.read_positions_rad()
         if not any(v is None for v in ctrl_rad.values()):
             self._apply_mirror(ctrl_rad)
 
         # 2. 回读执行臂实际位置（录制/界面使用）
-        if self.read_feedback:
-            actual = self.executor_arm.read_as_list()
+        # 两臂共用串口，回读最多使用本周期剩余时间，且不会等待完整的串口超时。
+        remaining = deadline - time.perf_counter()
+        if self.read_feedback and remaining > 0:
+            actual = self.executor_arm.read_as_list(timeout=remaining)
             if actual is not None:
                 ts = time.monotonic()
                 with self._lock:

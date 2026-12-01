@@ -2,6 +2,7 @@
 
 import time
 import unittest
+from unittest.mock import patch
 
 from collect.core.mirror import MirrorController
 
@@ -12,6 +13,7 @@ class FakeArm:
         self.rad = dict(rad or {i: 0.0 for i in self.ids})
         self.written = []
         self.read_count = 0
+        self.feedback_timeouts = []
         self.fail = False
 
     def read_positions_rad(self):
@@ -20,8 +22,9 @@ class FakeArm:
             return {i: None for i in self.ids}
         return dict(self.rad)
 
-    def read_as_list(self):
+    def read_as_list(self, *, timeout):
         self.read_count += 1
+        self.feedback_timeouts.append(timeout)
         if self.fail:
             return None
         return [self.rad[i] for i in self.ids]
@@ -101,7 +104,37 @@ class TestFeedback(unittest.TestCase):
 
         self.assertEqual(len(executor.written), 1)
         self.assertIsNone(mirror.last_actual_rad)
+        self.assertEqual(mirror.last_sample, (mirror.last_command_timestamp, [0.1, 0.1]))
+        self.assertEqual(mirror.joint_sample_source, 'command')
+        self.assertEqual(executor.read_count, 0)
+
+    def test_feedback_failure_does_not_record_command(self):
+        mirror, _, executor = make_mirror()
+        executor.fail = True
+        mirror._tick()
+        self.assertEqual(len(executor.written), 1)
         self.assertIsNone(mirror.last_sample)
+        self.assertEqual(mirror.joint_sample_source, 'encoder')
+
+    def test_feedback_uses_only_remaining_cycle_budget(self):
+        mirror, _, executor = make_mirror()
+        with patch('collect.core.mirror.time.perf_counter', return_value=10.0):
+            mirror._tick(deadline=10.020)
+            mirror._tick(deadline=10.002)
+            mirror._tick(deadline=9.999)
+        self.assertEqual(len(executor.written), 3)
+        self.assertEqual(len(executor.feedback_timeouts), 2)
+        self.assertAlmostEqual(executor.feedback_timeouts[0], 0.020)
+        self.assertAlmostEqual(executor.feedback_timeouts[1], 0.002)
+
+    def test_feedback_after_eight_ms_is_accepted_if_it_fits_the_cycle(self):
+        mirror, _, executor = make_mirror()
+        with patch('collect.core.mirror.time.perf_counter', return_value=10.002):
+            with patch.object(executor, 'read_as_list', side_effect=lambda *, timeout: (
+                [0.3, 0.4] if timeout >= 0.012 else None
+            )):
+                mirror._tick(deadline=10.020)
+        self.assertEqual(mirror.last_actual_rad, [0.3, 0.4])
 
     def test_sample_timestamp_is_monotonic(self):
         mirror, controller, executor = make_mirror()

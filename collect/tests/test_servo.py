@@ -2,6 +2,7 @@
 
 import threading
 import unittest
+from unittest.mock import Mock, call, patch
 
 from collect.core.servo import (
     FeetechBus,
@@ -89,6 +90,19 @@ class TestSyncRead(unittest.TestCase):
         got = bus.sync_read_positions([1, 2], timeout=0.5)
         self.assertEqual(got, {1: 2048, 2: 1000})
 
+    def test_rejects_invalid_checksum_and_resynchronizes(self):
+        corrupted = bytearray(response(1, 3000))
+        corrupted[-1] ^= 1
+        bus = make_bus([bytes(corrupted) + b'\xff', response(2, 1800), response(1, 2000)])
+        self.assertEqual(bus.sync_read_positions([1, 2]), {1: 2000, 2: 1800})
+
+    def test_rejects_invalid_packet_length(self):
+        malformed = bytearray(response(1, 3000))
+        malformed[3] = 5
+        malformed[-1] = FeetechBus._checksum(malformed[:-1])
+        bus = make_bus([bytes(malformed)])
+        self.assertEqual(bus.sync_read_positions([1], timeout=0.01), {1: None})
+
     def test_missing_servo_is_none(self):
         bus = make_bus([response(1, 2048)])
         got = bus.sync_read_positions([1, 2], timeout=0.05)
@@ -129,6 +143,15 @@ class FakeArm:
 
 
 class TestArmServos(unittest.TestCase):
+    @patch('collect.core.servo.time.sleep')
+    def test_disable_torque_attempts_all_servos(self, _sleep):
+        bus = Mock()
+        bus.set_torque.side_effect = [OSError('write failed'), None, None]
+        arm = ArmServos(bus, [1, 2, 3], ServoCalibration({}))
+        with self.assertRaises(RuntimeError):
+            arm.disable_torque()
+        self.assertEqual(bus.set_torque.call_args_list, [call(1, False), call(2, False), call(3, False)])
+
     def test_read_as_list_returns_none_on_missing(self):
         arm = ArmServos(make_bus([response(1, 2047)]), [1, 2],
                         ServoCalibration({

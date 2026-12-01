@@ -61,7 +61,10 @@ def list_episodes(dataset_dir: str) -> List[str]:
 def load_meta(ep_dir: str) -> dict:
     path = os.path.join(ep_dir, 'meta.json')
     with open(path, 'r', encoding='utf-8') as f:
-        return json.load(f)
+        meta = json.load(f)
+    if not isinstance(meta, dict):
+        raise ValueError('元数据必须是 JSON 对象')
+    return meta
 
 
 def save_meta(ep_dir: str, meta: dict):
@@ -239,14 +242,21 @@ class VideoPreview(tk.Frame):
                                      font=('Consolas', 9))
         self._frame_label.pack(pady=(0, 4))
 
-    def load_episode(self, ep_dir: str):
+    def load_episode(self, ep_dir: Optional[str]):
         self._close_caps()
         self._ep_dir = ep_dir
         self._on_src_change()
 
     def _on_src_change(self):
         self._close_caps()
-        if not self._ep_dir or not _HAS_PIL:
+        if not self._ep_dir:
+            self._total_frames = self._cur_frame = 0
+            self._slider.config(to=0)
+            self._slider_var.set(0)
+            self._frame_label.config(text='0 / 0')
+            self._img_label.config(image='', text='未加载视频')
+            return
+        if not _HAS_PIL:
             return
         src = self._src.get()
         path = os.path.join(self._ep_dir, f'{src}.mp4')
@@ -435,9 +445,10 @@ class DatasetViewer(tk.Tk):
                  bg='#2d2d2d', fg='white', insertbackground='white',
                  relief='flat', font=('Consolas', 10)).grid(row=0, column=5, padx=(0, 12))
 
-        tk.Button(edit_frm, text='保存', command=self._save_meta,
-                  bg='#27ae60', fg='white', relief='flat', padx=10,
-                  font=('Consolas', 10), cursor='hand2').grid(row=0, column=6, padx=4)
+        self._save_button = tk.Button(edit_frm, text='保存', command=self._save_meta,
+                                      bg='#27ae60', fg='white', relief='flat', padx=10,
+                                      font=('Consolas', 10), cursor='hand2', state='disabled')
+        self._save_button.grid(row=0, column=6, padx=4)
 
         # 下半：图表 + 视频（Notebook）
         nb = ttk.Notebook(parent)
@@ -467,30 +478,48 @@ class DatasetViewer(tk.Tk):
         self._count_var.set(f'{len(self._episodes)} 条')
         self._status_var.set(f'数据目录：{self._dataset_dir}')
 
+    def _clear_selection_details(self):
+        self._cur_ep_dir = self._cur_meta = None
+        self._save_button.config(state='disabled')
+        for var in self._meta_readonly_vars.values():
+            var.set('-')
+        for var in (self._task_var, self._lang_var, self._notes_var):
+            var.set('')
+        self._plot.set_data({})
+        self._video_preview.load_episode(None)
+
     def _on_select(self, _event=None):
+        self._clear_selection_details()
         sel = self._listbox.curselection()
         if not sel:
             return
         name = self._episodes[sel[0]]
         ep_dir = os.path.join(self._dataset_dir, name)
-        self._cur_ep_dir = ep_dir
 
-        # 加载 meta
         try:
             meta = load_meta(ep_dir)
-            self._cur_meta = meta
-            for key, var in self._meta_readonly_vars.items():
-                var.set(str(meta.get(key, '-')))
-            self._task_var.set(meta.get('task', ''))
-            self._lang_var.set(meta.get('language', ''))
-            self._notes_var.set(meta.get('notes', ''))
-        except Exception as e:
-            self._status_var.set(f'读取 meta 失败: {e}')
+        except (OSError, ValueError) as error:
+            self._status_var.set(f'读取 meta 失败: {error}')
+            return
+
+        self._cur_ep_dir, self._cur_meta = ep_dir, meta
+        for key, var in self._meta_readonly_vars.items():
+            var.set(str(meta.get(key, '-')))
+        self._task_var.set(meta.get('task', ''))
+        self._lang_var.set(meta.get('language', ''))
+        self._notes_var.set(meta.get('notes', ''))
+        self._save_button.config(state='normal')
+        self._status_var.set(f'已加载 {name}')
 
         # 加载关节曲线（后台线程，避免卡 UI）
         def _load_joints():
             joints = load_joints(ep_dir)
-            self.after(0, lambda: self._plot.set_data(joints))
+
+            def show_joints():
+                if self._cur_meta is meta:
+                    self._plot.set_data(joints)
+
+            self.after(0, show_joints)
 
         threading.Thread(target=_load_joints, daemon=True).start()
 
@@ -498,13 +527,16 @@ class DatasetViewer(tk.Tk):
         self._video_preview.load_episode(ep_dir)
 
     def _save_meta(self):
-        if not self._cur_ep_dir or not self._cur_meta:
+        if self._cur_ep_dir is None or self._cur_meta is None:
             return
-        self._cur_meta['task']     = self._task_var.get().strip()
-        self._cur_meta['language'] = self._lang_var.get().strip()
-        self._cur_meta['notes']    = self._notes_var.get().strip()
+        updates = {
+            'task': self._task_var.get().strip(),
+            'language': self._lang_var.get().strip(),
+            'notes': self._notes_var.get().strip(),
+        }
         try:
-            save_meta(self._cur_ep_dir, self._cur_meta)
+            save_meta(self._cur_ep_dir, {**self._cur_meta, **updates})
+            self._cur_meta.update(updates)
             self._status_var.set('[OK] 已保存')
         except Exception as e:
             messagebox.showerror('保存失败', str(e))
@@ -521,8 +553,7 @@ class DatasetViewer(tk.Tk):
         try:
             shutil.rmtree(ep_dir)
             self._status_var.set(f'已删除 {name}')
-            self._cur_ep_dir = None
-            self._cur_meta   = None
+            self._clear_selection_details()
             self._refresh_list()
         except Exception as e:
             messagebox.showerror('删除失败', str(e))

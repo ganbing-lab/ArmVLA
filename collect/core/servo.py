@@ -130,17 +130,19 @@ class FeetechBus:
                   INST_SYNC_READ, REG_PRESENT_POSITION, 0x02]
         packet.extend(ids)
 
+        deadline = time.perf_counter() + timeout
         with self._lock:
+            if time.perf_counter() >= deadline:
+                return results
             self.ser.reset_input_buffer()
             self._write_packet(packet)
 
             # 收包：每个舵机响应 FF FF ID 04 00 D0 D1 CHK（8字节）
             # 只轮询 in_waiting，不做阻塞 read——串口 timeout=0.5s 时
             # 一次没数据的 read 会把 50Hz 控制循环卡住半秒。
-            deadline = time.time() + timeout
             got = set()
             buf = b''
-            while time.time() < deadline and len(got) < len(ids):
+            while time.perf_counter() < deadline and len(got) < len(ids):
                 waiting = self.ser.in_waiting
                 if waiting:
                     try:
@@ -148,20 +150,20 @@ class FeetechBus:
                     except Exception:
                         break
                 while len(buf) >= 8:
-                    if buf[0] != 0xFF or buf[1] != 0xFF:
+                    if (buf[:2] != b'\xff\xff' or buf[3] != 4
+                            or buf[7] != self._checksum(buf[:7])):
+                        # 错位或损坏的候选帧不能吞掉后面可能有效的帧头。
                         buf = buf[1:]
                         continue
                     sid = buf[2]
-                    if buf[4] != 0x00:   # error byte
-                        buf = buf[8:]
-                        continue
-                    if sid in ids and sid not in got:
-                        raw = buf[5] | (buf[6] << 8)
-                        results[sid] = raw
+                    if buf[4] == 0 and sid in results and sid not in got:
+                        results[sid] = buf[5] | (buf[6] << 8)
                         got.add(sid)
                     buf = buf[8:]
                 if not waiting:
-                    time.sleep(0.001)
+                    remaining = deadline - time.perf_counter()
+                    if remaining > 0:
+                        time.sleep(min(0.001, remaining))
         return results
 
 
@@ -220,13 +222,20 @@ class ArmServos:
             time.sleep(0.005)
 
     def disable_torque(self):
+        failures = []
         for sid in self.ids:
-            self.bus.set_torque(sid, False)
+            try:
+                self.bus.set_torque(sid, False)
+            except Exception as error:
+                failures.append((sid, error))
             time.sleep(0.005)
+        if failures:
+            failed_ids = ', '.join(str(sid) for sid, _ in failures)
+            raise RuntimeError(f'无法关闭舵机 {failed_ids} 的扭矩: {failures[0][1]}') from failures[0][1]
 
-    def read_positions_rad(self) -> Dict[int, Optional[float]]:
+    def read_positions_rad(self, *, timeout: float = 0.05) -> Dict[int, Optional[float]]:
         """读取所有关节角度，返回 {servo_id: rad}"""
-        enc = self.bus.sync_read_positions(self.ids)
+        enc = self.bus.sync_read_positions(self.ids, timeout=timeout)
         return self.cal.enc_dict_to_rad(enc)
 
     def write_positions_rad(self, rad_dict: Dict[int, float], speed: int = 500):
@@ -234,12 +243,12 @@ class ArmServos:
         enc_dict = self.cal.rad_dict_to_enc(rad_dict)
         self.bus.sync_write_positions(enc_dict, speed=speed)
 
-    def read_as_list(self) -> Optional[List[float]]:
+    def read_as_list(self, *, timeout: float = 0.05) -> Optional[List[float]]:
         """
         按 self.ids 顺序返回角度列表（弧度），供 recorder 使用
         若任意关节读取失败则返回 None
         """
-        pos = self.read_positions_rad()
+        pos = self.read_positions_rad(timeout=timeout)
         values = [pos.get(sid) for sid in self.ids]
         if any(v is None for v in values):
             return None
@@ -261,15 +270,10 @@ def load_from_config(config_path: Optional[str] = None, *, port: Optional[str] =
     cfg = load_config(CONFIG_PATH if config_path is None else config_path)
     serial_cfg = cfg['serial']
     selected_port = serial_cfg['port'] if port is None else port
-    bus = FeetechBus(selected_port, serial_cfg['baudrate'], serial_cfg['timeout'])
-
     cal = ServoCalibration(cfg['servo_calibration'])
 
     exec_ids = cfg['executor_servos']['ids']
     ctrl_ids = cfg['controller_servos']['ids']
-
-    executor_arm   = ArmServos(bus, exec_ids, cal)
-    controller_arm = ArmServos(bus, ctrl_ids, cal)
 
     mirror_map = {int(k): int(v) for k, v in cfg['controller_servos']['mirror_map'].items()}
 
@@ -278,4 +282,7 @@ def load_from_config(config_path: Optional[str] = None, *, port: Optional[str] =
     for sid, limits in cfg.get('mirror_clamp', {}).items():
         clamp[int(sid)] = (float(limits['min']), float(limits['max']))
 
+    bus = FeetechBus(selected_port, serial_cfg['baudrate'], serial_cfg['timeout'])
+    executor_arm = ArmServos(bus, exec_ids, cal)
+    controller_arm = ArmServos(bus, ctrl_ids, cal)
     return bus, executor_arm, controller_arm, mirror_map, clamp

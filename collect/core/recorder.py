@@ -1,7 +1,7 @@
 """
 Episode 录制器
 协调 MirrorController + DualCamera：
-- 约 30Hz 从 mirror 取【执行臂实际角度】及其采样时间戳，写入 joints.csv
+- 约 30Hz 从 mirror 取执行臂编码器角度（调试模式为指令目标）及其采样时间戳
 - 视频由相机线程写 mp4，同时写 *_frames.csv 逐帧时间戳
 - episode 命名：episode_YYYYMMDD_NNN（当天递增序号，与文档一致）
 - meta.json 记录帧数、sidecar 文件名，便于转换脚本按时间戳对齐
@@ -17,8 +17,12 @@ import time
 from datetime import datetime
 from typing import Optional
 
+from ..timestamps import coverage, load_frame_timestamps, load_joint_table
 from .mirror import MirrorController
 from .camera import DualCamera
+
+
+MIN_FRAME_COVERAGE = 0.95
 
 
 class EpisodeRecorder:
@@ -55,6 +59,7 @@ class EpisodeRecorder:
         self._frame_count: int = 0
         self._last_sample_ts: Optional[float] = None
         self._last_row_ts: float = 0.0
+        self._sample_error: Optional[Exception] = None
 
     # ------------------------------------------------------------------
     # 公开接口
@@ -126,17 +131,16 @@ class EpisodeRecorder:
         self._frame_count = 0
         self._last_sample_ts = None
         self._last_row_ts = 0.0
+        self._sample_error = None
         self._start_time  = time.monotonic()
 
-        # 打开 CSV（先于相机，保证两边用同一个起始时刻）
-        self._csv_path = os.path.join(ep_dir, 'joints.csv')
-        self._csv_file = open(self._csv_path, 'w', newline='', encoding='utf-8')
-        self._csv_writer = csv.writer(self._csv_file)
-        self._csv_writer.writerow(
-            ['timestamp', 'j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper']
-        )
-
+        self._csv_file = None
         try:
+            # 先创建关节 CSV，两路相机使用同一个起始时刻。
+            self._csv_file = open(os.path.join(ep_dir, 'joints.csv'), 'w', newline='', encoding='utf-8')
+            self._csv_writer = csv.writer(self._csv_file)
+            self._csv_writer.writerow(['timestamp', 'j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'])
+            self._csv_file.flush()
             # 开始视频录制（同时写 *_frames.csv 时间戳）
             self.cameras.start_recording(
                 chest_path=os.path.join(ep_dir, 'chest.mp4'),
@@ -144,7 +148,12 @@ class EpisodeRecorder:
                 start_epoch=self._start_time,
             )
         except Exception:
-            self._csv_file.close()
+            if self._csv_file is not None:
+                try:
+                    self._csv_file.close()
+                except OSError:
+                    pass
+            self._episode_dir = None
             # 清理半成品，避免留下无效 episode
             for name in ('joints.csv', 'chest.mp4', 'wrist.mp4',
                          'chest_frames.csv', 'wrist_frames.csv'):
@@ -177,19 +186,19 @@ class EpisodeRecorder:
             self._thread.join(timeout=3.0)
             self._thread = None
 
-        # 停止视频并拿到实际写出的帧数
-        self.cameras.stop_recording()
+        try:
+            self.cameras.stop_recording()
+        finally:
+            self._csv_file.close()
+
+        if self._sample_error is not None:
+            raise RuntimeError('关节数据写入失败，本次录制无效') from self._sample_error
+        if not self._frame_count:
+            raise RuntimeError('未录到关节样本，本次录制无效')
+
         frame_counts = self.cameras.frame_counts
-
-        # 关闭 CSV
-        self._csv_file.flush()
-        self._csv_file.close()
-
-        # 写 meta.json
-        if self._frame_count:
-            duration = self._last_row_ts
-        else:
-            duration = max(0.0, time.monotonic() - self._start_time)
+        timestamp_files = {'chest': 'chest_frames.csv', 'wrist': 'wrist_frames.csv'}
+        self._validate_joint_coverage(frame_counts, timestamp_files)
 
         meta = {
             'episode_id': os.path.basename(self._episode_dir),
@@ -197,19 +206,33 @@ class EpisodeRecorder:
             'language':   self._language,
             'date':       datetime.now().strftime('%Y-%m-%d'),
             'operator':   self.operator,
-            'duration_sec': round(duration, 3),
+            'duration_sec': round(self._last_row_ts, 3),
+            'joint_sample_source': self.mirror.joint_sample_source,
             'num_frames': self._frame_count,
             'fps':        self.fps,
-            'cameras':    ['chest', 'wrist'],
+            'cameras':    list(timestamp_files),
             'frame_counts': frame_counts,
-            'timestamp_files': {
-                'chest': 'chest_frames.csv',
-                'wrist': 'wrist_frames.csv',
-            },
+            'timestamp_files': timestamp_files,
             'notes':      '',
         }
         with open(os.path.join(self._episode_dir, 'meta.json'), 'w', encoding='utf-8') as f:
             json.dump(meta, f, indent=2, ensure_ascii=False)
+
+    def _validate_joint_coverage(self, frame_counts: dict[str, int], timestamp_files: dict[str, str]):
+        # 按实际落盘的精度检查，使用与后续转换相同的最近邻算法。
+        joint_ts, _ = load_joint_table(self._episode_dir)
+        tolerance = 1.5 / self.fps
+        failures = []
+        for camera, filename in timestamp_files.items():
+            frame_ts = load_frame_timestamps(os.path.join(self._episode_dir, filename))
+            if len(frame_ts) != frame_counts[camera]:
+                raise RuntimeError(f'{camera} 的时间戳行数与视频帧数不一致，本次录制无效')
+            matched, total, ratio = coverage(frame_ts, joint_ts, tolerance=tolerance)
+            if ratio < MIN_FRAME_COVERAGE:
+                failures.append(f'{camera} {matched}/{total} 帧（{ratio:.1%}）')
+        if failures:
+            details = '，'.join(failures)
+            raise RuntimeError(f'关节样本覆盖率低于 {MIN_FRAME_COVERAGE:.0%}：{details}。原始文件已保留。')
 
     # ------------------------------------------------------------------
     # 录制循环（约 30Hz）
@@ -225,14 +248,15 @@ class EpisodeRecorder:
                 if sample_ts != self._last_sample_ts:
                     rel = sample_ts - self._start_time
                     if rel >= 0.0:
-                        self._csv_writer.writerow(
-                            [f'{rel:.4f}'] + [f'{v:.6f}' for v in angles]
-                        )
+                        try:
+                            self._csv_writer.writerow([f'{rel:.4f}'] + [f'{v:.6f}' for v in angles])
+                            if (self._frame_count + 1) % 30 == 0:
+                                self._csv_file.flush()
+                        except (OSError, csv.Error) as error:
+                            self._sample_error = error
+                            return
                         self._frame_count += 1
                         self._last_row_ts = rel
-                        # 定期落盘，异常退出也保留大部分数据
-                        if self._frame_count % 30 == 0:
-                            self._csv_file.flush()
                     self._last_sample_ts = sample_ts
 
             elapsed = time.monotonic() - t0

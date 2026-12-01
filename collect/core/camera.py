@@ -18,6 +18,7 @@ import csv
 import os
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -59,6 +60,8 @@ class Camera:
         self._start_epoch: float = 0.0
         self._frame_count: int = 0
         self._frame_timestamps: List[float] = []
+        self._video_path: Optional[str] = None
+        self._recording_error: Optional[Exception] = None
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -86,10 +89,12 @@ class Camera:
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
-        self.stop_recording()
-        if self._cap:
-            self._cap.release()
-            self._cap = None
+        try:
+            self.stop_recording()
+        finally:
+            if self._cap is not None:
+                self._cap.release()
+                self._cap = None
 
     # ------------------------------------------------------------------
     # 采集线程
@@ -107,9 +112,21 @@ class Camera:
             frame = Frame(image=img, timestamp=ts)
             with self._lock:
                 self._latest = frame
-                if self._recording and self._writer is not None:
-                    self._writer.write(img)
-                    self._record_frame_timestamp(ts)
+                self._write_frame(frame)
+
+    def _write_frame(self, frame: Frame):
+        """调用方需持有 self._lock。"""
+        if not self._recording or frame.timestamp < self._start_epoch:
+            return
+        expected_shape = (self.cfg.height, self.cfg.width, 3)
+        if frame.image.shape != expected_shape or frame.image.dtype != np.uint8:
+            return
+        try:
+            self._writer.write(frame.image)
+            self._record_frame_timestamp(frame.timestamp)
+        except Exception as error:
+            self._recording_error = error
+            self._recording = False
 
     def _record_frame_timestamp(self, ts: float):
         """调用方需持有 self._lock"""
@@ -149,43 +166,80 @@ class Camera:
         start_epoch: Optional[float] = None,
     ):
         """开始录制到 mp4，可选写逐帧时间戳 sidecar"""
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        writer = cv2.VideoWriter(
-            path, fourcc, self.cfg.fps, (self.cfg.width, self.cfg.height)
-        )
-        if not writer.isOpened():
-            raise RuntimeError(
-                f'[camera:{self.cfg.name}] 无法创建视频文件 {path}'
-                f'（检查分辨率 {self.cfg.width}x{self.cfg.height} 与编码器）'
-            )
+        with self._lock, ExitStack() as cleanup:
+            if self._writer is not None:
+                raise RuntimeError(f'[camera:{self.cfg.name}] 请先结束本次录制')
+            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+            writer = cv2.VideoWriter(path, fourcc, self.cfg.fps, (self.cfg.width, self.cfg.height))
+            cleanup.callback(writer.release)
+            if not writer.isOpened():
+                raise RuntimeError(
+                    f'[camera:{self.cfg.name}] 无法创建视频文件 {path}'
+                    f'（检查分辨率 {self.cfg.width}x{self.cfg.height} 与编码器）'
+                )
 
-        with self._lock:
+            ts_file = ts_writer = None
+            if timestamps_path:
+                ts_file = cleanup.enter_context(
+                    open(timestamps_path, 'w', newline='', encoding='utf-8')
+                )
+                ts_writer = csv.writer(ts_file)
+                ts_writer.writerow(['frame_index', 'timestamp'])
+                ts_file.flush()
+
             self._writer = writer
+            self._ts_file = ts_file
+            self._ts_writer = ts_writer
+            self._video_path = path
+            self._recording_error = None
             self._frame_count = 0
             self._frame_timestamps = []
             self._start_epoch = (
                 start_epoch if start_epoch is not None else time.monotonic()
             )
             self._recording = True
-            if timestamps_path:
-                self._ts_file = open(
-                    timestamps_path, 'w', newline='', encoding='utf-8'
-                )
-                self._ts_writer = csv.writer(self._ts_file)
-                self._ts_writer.writerow(['frame_index', 'timestamp'])
+            cleanup.pop_all()
 
-    def stop_recording(self):
-        """停止录制，关闭视频与时间戳文件"""
+    def stop_recording(self, *, validate: bool = True):
+        """停止录制，关闭视频与时间戳文件。"""
+        if self._finish_recording() and validate:
+            self._validate_video()
+
+    def _pause_recording(self):
         with self._lock:
             self._recording = False
-            if self._writer:
-                self._writer.release()
-                self._writer = None
-            if self._ts_file:
-                self._ts_file.flush()
-                self._ts_file.close()
-                self._ts_file = None
-                self._ts_writer = None
+
+    def _finish_recording(self) -> bool:
+        with self._lock:
+            self._recording = False
+            writer, ts_file = self._writer, self._ts_file
+            if writer is None:
+                return False
+            self._writer = self._ts_file = self._ts_writer = None
+            try:
+                writer.release()
+            finally:
+                if ts_file is not None:
+                    ts_file.close()
+
+            return True
+
+    def _validate_video(self):
+        if self._recording_error is not None:
+            raise RuntimeError(f'[camera:{self.cfg.name}] 录制写入失败') from self._recording_error
+        if self._frame_count == 0:
+            raise RuntimeError(f'[camera:{self.cfg.name}] 没有录制到有效视频帧')
+
+        # VideoWriter.write() 没有成功标志，封装完成后检查 MP4 登记的帧数。
+        video = cv2.VideoCapture(self._video_path)
+        try:
+            count = video.get(cv2.CAP_PROP_FRAME_COUNT) if video.isOpened() else 0
+        finally:
+            video.release()
+        if count != self._frame_count:
+            raise RuntimeError(
+                f'[camera:{self.cfg.name}] 视频帧数 {count:g} 与时间戳数 {self._frame_count} 不一致'
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -210,8 +264,13 @@ class DualCamera:
         self.wrist.start()
 
     def stop(self):
-        self.chest.stop()
-        self.wrist.stop()
+        try:
+            self.stop_recording()
+        finally:
+            try:
+                self.chest.stop()
+            finally:
+                self.wrist.stop()
 
     def grab_both(self) -> Tuple[Optional[Frame], Optional[Frame]]:
         """同时获取两路最新帧"""
@@ -232,12 +291,27 @@ class DualCamera:
             )
         except Exception:
             # 腕部相机失败时回滚胸口相机，避免留下只有一路的录制
-            self.chest.stop_recording()
+            self.chest.stop_recording(validate=False)
             raise
 
     def stop_recording(self):
-        self.chest.stop_recording()
-        self.wrist.stop_recording()
+        # 先停止两路写帧，再封装和校验。一路失败也要关闭另一路。
+        self.chest._pause_recording()
+        self.wrist._pause_recording()
+        try:
+            chest_finished = self.chest._finish_recording()
+        finally:
+            wrist_finished = self.wrist._finish_recording()
+
+        errors = []
+        for camera, finished in ((self.chest, chest_finished), (self.wrist, wrist_finished)):
+            if finished:
+                try:
+                    camera._validate_video()
+                except Exception as error:
+                    errors.append(error)
+        if errors:
+            raise RuntimeError('；'.join(str(error) for error in errors)) from errors[0]
 
     @property
     def frame_counts(self) -> dict:

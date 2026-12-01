@@ -55,6 +55,11 @@ class TestNearestIndices(unittest.TestCase):
         self.assertEqual((hit, total), (2, 3))
         self.assertAlmostEqual(ratio, 2 / 3)
 
+    def test_nonfinite_values_do_not_match(self):
+        self.assertEqual(nearest_indices([float('nan'), float('inf')], self.ref), [None, None])
+        with self.assertRaises(ValueError):
+            nearest_indices([0.1], [float('nan')])
+
     def test_coverage_empty(self):
         self.assertEqual(coverage([], self.ref), (0, 0, 0.0))
 
@@ -78,6 +83,21 @@ class TestLoading(unittest.TestCase):
         with open(path, 'w', newline='', encoding='utf-8') as f:
             f.write('0,0.000000\n1,0.040000\n')
         self.assertEqual(load_frame_timestamps(path), [0.0, 0.04])
+
+    def test_rejects_invalid_frame_indices_and_timestamps(self):
+        path = os.path.join(self.tmp, 'bad_frames.csv')
+        for rows in ('0,0.0\n2,0.5\n', '0,0.0\n0,0.5\n', '1,0.0\n', '0,nan\n', '0,inf\n', '0.1\n'):
+            with self.subTest(rows=rows):
+                with open(path, 'w', newline='', encoding='utf-8') as f:
+                    f.write('frame_index,timestamp\n' + rows)
+                with self.assertRaises(ValueError):
+                    load_frame_timestamps(path)
+
+    def test_supports_legacy_single_timestamp_column(self):
+        path = os.path.join(self.tmp, 'single_column.csv')
+        with open(path, 'w', newline='', encoding='utf-8') as f:
+            f.write('timestamp\n0.0\n0.03\n')
+        self.assertEqual(load_frame_timestamps(path), [0.0, 0.03])
 
     def test_load_joint_table(self):
         ep = os.path.join(self.tmp, 'episode_20261128_001')

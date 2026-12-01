@@ -4,11 +4,15 @@ import csv
 import json
 import os
 import shutil
+import threading
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 
 from collect.core.recorder import EpisodeRecorder
+from collect.tests.test_mirror import FakeArm
+from collect.core.mirror import MirrorController
 
 
 def make_temp_dir(prefix: str) -> str:
@@ -25,6 +29,8 @@ def make_temp_dir(prefix: str) -> str:
 class FakeMirror:
     """每次访问 last_sample 都产出新样本（模拟 50Hz 回读）"""
 
+    joint_sample_source = 'encoder'
+
     def __init__(self):
         self.value = 0.0
 
@@ -37,13 +43,18 @@ class FakeMirror:
 class StuckMirror:
     """时间戳固定不变，用于验证重复样本不会被重复写入"""
 
-    def __init__(self):
-        self._ts = None
+    joint_sample_source = 'encoder'
+
+    def __init__(self, timestamp):
+        self._ts = timestamp
+        self._read_once = False
+        self.repeated_sample = threading.Event()
 
     @property
     def last_sample(self):
-        if self._ts is None:
-            self._ts = time.monotonic()
+        if self._read_once:
+            self.repeated_sample.set()
+        self._read_once = True
         return self._ts, [1.0] * 7
 
 
@@ -74,9 +85,9 @@ class FakeCamera:
 
 
 class FakeCameras:
-    def __init__(self):
-        self.chest = FakeCamera('chest')
-        self.wrist = FakeCamera('wrist')
+    def __init__(self, chest_count=5, wrist_count=5):
+        self.chest = FakeCamera('chest', count=chest_count)
+        self.wrist = FakeCamera('wrist', count=wrist_count)
 
     def start_recording(self, chest_path, wrist_path, start_epoch=None):
         self.chest.start_recording(chest_path, chest_path.replace('.mp4', '_frames.csv'), start_epoch)
@@ -136,12 +147,41 @@ class TestRecording(unittest.TestCase):
         self.assertGreaterEqual(stamps[0], 0.0)
         self.assertTrue(all(len(r) == 8 for r in rows[1:]))
 
+    def _record_with_stalled_joints(self, cameras):
+        epoch = 1000.0
+        mirror = StuckMirror(epoch)
+        rec = EpisodeRecorder(mirror, cameras, self.tmp)
+        with patch('collect.core.recorder.time', wraps=time) as recorder_clock:
+            recorder_clock.monotonic.return_value = epoch
+            rec.start()
+            self.addCleanup(rec.stop)
+            self.assertTrue(mirror.repeated_sample.wait(2), '录制线程应已收到重复样本')
+        return rec
+
     def test_duplicate_samples_are_skipped(self):
-        rec = self._record(mirror=StuckMirror(), seconds=0.12)
+        rec = self._record_with_stalled_joints(FakeCameras(chest_count=2, wrist_count=2))
+        rec.stop()
         path = os.path.join(rec.last_episode_dir, 'joints.csv')
         with open(path, newline='', encoding='utf-8') as f:
             rows = list(csv.reader(f))
         self.assertEqual(len(rows) - 1, 1)
+
+    def test_joint_stall_rejects_recording_with_120_video_frames(self):
+        cameras = FakeCameras(chest_count=120, wrist_count=120)
+        rec = self._record_with_stalled_joints(cameras)
+        with self.assertRaisesRegex(RuntimeError, r'chest 2/120.*wrist 2/120'):
+            rec.stop()
+        self.assertEqual(rec.frame_count, 1)
+        self.assertTrue(cameras.chest.stopped and cameras.wrist.stopped)
+        self.assertFalse(os.path.exists(os.path.join(rec.last_episode_dir, 'meta.json')))
+        for name in ('joints.csv', 'chest.mp4', 'wrist.mp4', 'chest_frames.csv', 'wrist_frames.csv'):
+            self.assertTrue(os.path.isfile(os.path.join(rec.last_episode_dir, name)), name)
+
+    def test_rejects_low_coverage_in_either_camera(self):
+        rec = self._record_with_stalled_joints(FakeCameras(chest_count=2, wrist_count=3))
+        with self.assertRaisesRegex(RuntimeError, r'：wrist 2/3'):
+            rec.stop()
+        self.assertFalse(os.path.exists(os.path.join(rec.last_episode_dir, 'meta.json')))
 
     def test_meta_contents(self):
         rec = self._record()
@@ -152,6 +192,7 @@ class TestRecording(unittest.TestCase):
         self.assertEqual(meta['language'], 'Pick the red cube')
         self.assertEqual(meta['task'], 'pick_place')
         self.assertEqual(meta['num_frames'], rec.frame_count)
+        self.assertEqual(meta['joint_sample_source'], 'encoder')
         self.assertAlmostEqual(meta['duration_sec'], rec.last_row_timestamp, places=3)
         self.assertEqual(meta['frame_counts'], {'chest': 5, 'wrist': 5})
         self.assertEqual(meta['timestamp_files']['chest'], 'chest_frames.csv')
@@ -168,6 +209,32 @@ class TestRecording(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             rec.start(language='x')
         self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_records_command_samples_when_feedback_disabled(self):
+        ids = list(range(1, 8))
+        controller = FakeArm(ids, {i: 0.25 for i in ids})
+        executor = FakeArm(ids)
+        mirror = MirrorController(executor, controller, {i: i for i in ids}, read_feedback=False)
+        mirror.start()
+        self.addCleanup(mirror.stop)
+        rec = self._record(mirror=mirror)
+        with open(os.path.join(rec.last_episode_dir, 'joints.csv'), newline='', encoding='utf-8') as f:
+            _, *rows = csv.reader(f)
+        self.assertTrue(rows)
+        self.assertTrue(all(row[1:] == ['0.250000'] * 7 for row in rows))
+        with open(os.path.join(rec.last_episode_dir, 'meta.json'), encoding='utf-8') as f:
+            self.assertEqual(json.load(f)['joint_sample_source'], 'command')
+
+    def test_missing_joint_samples_leave_episode_unpublished(self):
+        ids = list(range(1, 8))
+        mirror = MirrorController(FakeArm(ids), FakeArm(ids), {i: i for i in ids})
+        cameras = FakeCameras()
+        rec = EpisodeRecorder(mirror, cameras, self.tmp)
+        rec.start()
+        with self.assertRaises(RuntimeError):
+            rec.stop()
+        self.assertTrue(cameras.wrist.stopped)
+        self.assertFalse(os.path.exists(os.path.join(rec.last_episode_dir, 'meta.json')))
 
     def test_stop_without_start_is_noop(self):
         rec = EpisodeRecorder(FakeMirror(), FakeCameras(), self.tmp, fps=30)

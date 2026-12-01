@@ -11,10 +11,13 @@ import os
 import shutil
 import unittest
 import uuid
+from unittest.mock import Mock, patch
+
+import cv2
 
 import numpy as np
 
-from collect.core.camera import Camera, CameraConfig, timestamps_path_for
+from collect.core.camera import Camera, CameraConfig, DualCamera, Frame, timestamps_path_for
 
 
 def make_temp_dir(prefix: str) -> str:
@@ -39,21 +42,86 @@ class TestCameraTimestamps(unittest.TestCase):
         cam.start_recording(video, sidecar, start_epoch=start_epoch)
         try:
             with cam._lock:
-                for ts in (start_epoch, start_epoch + 0.033, start_epoch + 0.066):
-                    cam._writer.write(np.zeros((48, 64, 3), dtype=np.uint8))
-                    cam._record_frame_timestamp(ts)
+                for ts, shape in (
+                    (start_epoch - 0.01, (48, 64, 3)),
+                    (start_epoch, (48, 64, 3)),
+                    (start_epoch + 0.02, (24, 32, 3)),
+                    (start_epoch + 0.033, (48, 64, 3)),
+                    (start_epoch + 0.066, (48, 64, 3)),
+                ):
+                    cam._write_frame(Frame(np.zeros(shape, dtype=np.uint8), ts))
         finally:
             cam.stop_recording()
 
         self.assertEqual(cam.frame_count, 3)
         self.assertEqual([round(t, 3) for t in cam.frame_timestamps], [0.0, 0.033, 0.066])
-        self.assertTrue(os.path.getsize(video) > 0)
+        capture = cv2.VideoCapture(video)
+        try:
+            decoded_count = 0
+            while capture.read()[0]:
+                decoded_count += 1
+            self.assertEqual(decoded_count, cam.frame_count)
+        finally:
+            capture.release()
 
         with open(sidecar, newline='', encoding='utf-8') as f:
             rows = list(csv.reader(f))
         self.assertEqual(rows[0], ['frame_index', 'timestamp'])
         self.assertEqual([int(r[0]) for r in rows[1:]], [0, 1, 2])
         self.assertEqual([round(float(r[1]), 3) for r in rows[1:]], [0.0, 0.033, 0.066])
+
+    def test_wrist_sidecar_failure_releases_both_writers(self):
+        cameras = DualCamera(self.cfg, self.cfg)
+        chest = os.path.join(self.tmp, 'chest.mp4')
+        wrist = os.path.join(self.tmp, 'wrist.mp4')
+        os.mkdir(timestamps_path_for(wrist))
+        writers = [Mock(), Mock()]
+        with patch('collect.core.camera.cv2.VideoWriter', side_effect=writers):
+            with self.assertRaises(OSError):
+                cameras.start_recording(chest, wrist)
+        for cam, writer in zip((cameras.chest, cameras.wrist), writers):
+            writer.release.assert_called_once()
+            self.assertFalse(cam._recording)
+            self.assertIsNone(cam._writer)
+            self.assertIsNone(cam._ts_file)
+
+    def test_silent_video_write_failure_fails_validation(self):
+        cam = Camera(self.cfg)
+        writer = Mock()
+        capture = Mock()
+        capture.get.return_value = 0
+        with patch('collect.core.camera.cv2.VideoWriter', return_value=writer):
+            cam.start_recording('missing-frame.mp4', start_epoch=1000.0)
+            with cam._lock:
+                cam._write_frame(Frame(np.zeros((48, 64, 3), dtype=np.uint8), 1000.0))
+        with patch('collect.core.camera.cv2.VideoCapture', return_value=capture):
+            with self.assertRaises(RuntimeError):
+                cam.stop_recording()
+        writer.release.assert_called_once()
+        capture.release.assert_called_once()
+
+    def test_both_cameras_close_before_any_validation(self):
+        cameras = DualCamera(self.cfg, self.cfg)
+        writers = [Mock(), Mock()]
+        closed = []
+
+        def release_chest():
+            self.assertFalse(cameras.wrist._recording)
+            closed.append('chest')
+
+        def validate_chest():
+            self.assertEqual(closed, ['chest', 'wrist'])
+            raise RuntimeError('chest validation failed')
+
+        writers[0].release.side_effect = release_chest
+        writers[1].release.side_effect = lambda: closed.append('wrist')
+        with patch('collect.core.camera.cv2.VideoWriter', side_effect=writers):
+            cameras.start_recording(os.path.join(self.tmp, 'chest.mp4'), os.path.join(self.tmp, 'wrist.mp4'))
+        with (patch.object(cameras.chest, '_validate_video', side_effect=validate_chest),
+              patch.object(cameras.wrist, '_validate_video') as validate_wrist):
+            with self.assertRaisesRegex(RuntimeError, 'chest validation failed'):
+                cameras.stop_recording()
+        validate_wrist.assert_called_once()
 
     def test_stop_recording_without_start_is_noop(self):
         cam = Camera(self.cfg)
