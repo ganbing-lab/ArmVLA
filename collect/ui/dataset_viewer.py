@@ -26,6 +26,8 @@ import threading
 # 确保包路径可用
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from collect.config import load_config, resolve_dataset_dir
+
 try:
     import cv2
     from PIL import Image, ImageTk
@@ -39,12 +41,6 @@ except ImportError:
 
 JOINT_NAMES  = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6', '夹爪']
 JOINT_COLORS = ['#e74c3c', '#e67e22', '#f1c40f', '#2ecc71', '#3498db', '#9b59b6', '#1abc9c']
-
-DATASET_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    'dataset', 'raw'
-)
-
 
 # ---------------------------------------------------------------------------
 # 数据加载
@@ -315,6 +311,7 @@ class DatasetViewer(tk.Tk):
         self.configure(bg='#1e1e1e')
         self.geometry('1200x720')
 
+        self._dataset_dir = resolve_dataset_dir(load_config())
         self._episodes: List[str] = []
         self._cur_ep_dir: Optional[str] = None
         self._cur_meta: Optional[dict] = None
@@ -463,19 +460,19 @@ class DatasetViewer(tk.Tk):
     # ------------------------------------------------------------------
 
     def _refresh_list(self):
-        self._episodes = list_episodes(DATASET_DIR)
+        self._episodes = list_episodes(self._dataset_dir)
         self._listbox.delete(0, 'end')
         for name in self._episodes:
             self._listbox.insert('end', name)
         self._count_var.set(f'{len(self._episodes)} 条')
-        self._status_var.set(f'数据目录：{DATASET_DIR}')
+        self._status_var.set(f'数据目录：{self._dataset_dir}')
 
     def _on_select(self, _event=None):
         sel = self._listbox.curselection()
         if not sel:
             return
         name = self._episodes[sel[0]]
-        ep_dir = os.path.join(DATASET_DIR, name)
+        ep_dir = os.path.join(self._dataset_dir, name)
         self._cur_ep_dir = ep_dir
 
         # 加载 meta
@@ -520,7 +517,7 @@ class DatasetViewer(tk.Tk):
         name = self._episodes[sel[0]]
         if not messagebox.askyesno('确认删除', f'删除 {name}？\n此操作不可恢复。'):
             return
-        ep_dir = os.path.join(DATASET_DIR, name)
+        ep_dir = os.path.join(self._dataset_dir, name)
         try:
             shutil.rmtree(ep_dir)
             self._status_var.set(f'已删除 {name}')
@@ -562,11 +559,11 @@ class DatasetViewer(tk.Tk):
             try:
                 with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED) as zf:
                     for name in names:
-                        ep_dir = os.path.join(DATASET_DIR, name)
+                        ep_dir = os.path.join(self._dataset_dir, name)
                         for root, _, files in os.walk(ep_dir):
                             for fn in files:
                                 full = os.path.join(root, fn)
-                                arc  = os.path.relpath(full, DATASET_DIR)
+                                arc  = os.path.relpath(full, self._dataset_dir)
                                 zf.write(full, arc)
                 self.after(0, lambda: self._status_var.set(f'[OK] 已导出 {len(names)} 条 -> {dest}'))
             except Exception as e:

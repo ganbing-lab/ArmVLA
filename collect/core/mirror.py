@@ -1,9 +1,11 @@
 """
 操控臂 → 执行臂实时镜像控制
-- 以 50Hz 轮询操控臂关节角度
-- 映射后写入执行臂
+- 以 50Hz 轮询操控臂关节角度，映射后写入执行臂
+- 同时回读执行臂实际位置（录制数据与界面显示都用这个值）
 - 支持对指定关节做角度钳位（如操控臂11/12为180度但只用中间90度）
 - 线程安全，可随时暂停/恢复
+
+时间戳统一使用 time.monotonic()，便于与视频帧时间戳做相对对齐。
 """
 
 import threading
@@ -21,12 +23,15 @@ class MirrorController:
         超出范围的角度将被钳位后再传给执行臂。
         用于操控臂行程大于执行臂的情况（如11/12为180度但执行臂只有90度）。
 
+    read_feedback: 是否在每个控制周期回读执行臂实际位置。
+        True 时 last_actual_rad / last_sample 可用（录制必须用实际值）。
+
     使用方式：
         mirror = MirrorController(executor_arm, controller_arm, mirror_map,
                                   clamp={11: (-0.7854, 0.7854), 12: (-0.7854, 0.7854)},
                                   hz=50)
         mirror.start()
-        angles = mirror.last_executor_rad
+        ts, angles = mirror.last_sample
         mirror.stop()
     """
 
@@ -38,6 +43,7 @@ class MirrorController:
         clamp: Optional[Dict[int, Tuple[float, float]]] = None,
         hz: float = 50.0,
         speed: int = 500,
+        read_feedback: bool = True,
         on_error: Optional[Callable[[Exception], None]] = None,
     ):
         self.executor_arm   = executor_arm
@@ -46,6 +52,7 @@ class MirrorController:
         self.clamp          = clamp or {}
         self.interval       = 1.0 / hz
         self.speed          = speed
+        self.read_feedback  = read_feedback
         self.on_error       = on_error
 
         self._running   = False
@@ -53,8 +60,13 @@ class MirrorController:
         self._thread: Optional[threading.Thread] = None
         self._lock      = threading.Lock()
 
-        self._last_executor_rad: Optional[List[float]] = None
-        self._last_ts: float = 0.0
+        # 指令目标（写给定执行臂的值）
+        self._last_command_rad: Optional[List[float]] = None
+        self._last_command_ts: float = 0.0
+
+        # 执行臂实际位置（编码器回读）
+        self._last_actual_rad: Optional[List[float]] = None
+        self._last_actual_ts: float = 0.0
 
     # ------------------------------------------------------------------
     # 公开属性
@@ -62,14 +74,46 @@ class MirrorController:
 
     @property
     def last_executor_rad(self) -> Optional[List[float]]:
-        """执行臂最新关节角度列表（弧度），按 executor_arm.ids 顺序"""
+        """执行臂最新【指令目标】角度（rad），按 executor_arm.ids 顺序
+
+        注意：这是“要求执行臂到达”的值，不是执行臂实际角度。
+        要实际角度请用 last_actual_rad / last_sample。
+        """
         with self._lock:
-            return list(self._last_executor_rad) if self._last_executor_rad else None
+            return list(self._last_command_rad) if self._last_command_rad else None
 
     @property
-    def last_timestamp(self) -> float:
+    def last_command_rad(self) -> Optional[List[float]]:
+        """同 last_executor_rad，语义更明确"""
+        return self.last_executor_rad
+
+    @property
+    def last_command_timestamp(self) -> float:
         with self._lock:
-            return self._last_ts
+            return self._last_command_ts
+
+    @property
+    def last_actual_rad(self) -> Optional[List[float]]:
+        """执行臂最新【实际】角度（rad），按 executor_arm.ids 顺序
+
+        来自执行臂编码器回读，read_feedback=False 或尚未回读成功时为 None。
+        """
+        with self._lock:
+            return list(self._last_actual_rad) if self._last_actual_rad else None
+
+    @property
+    def last_actual_timestamp(self) -> float:
+        """上次实际角度采样时刻（time.monotonic()）"""
+        with self._lock:
+            return self._last_actual_ts
+
+    @property
+    def last_sample(self) -> Optional[Tuple[float, List[float]]]:
+        """(采样时刻 monotonic, 实际角度列表)，供 recorder 使用"""
+        with self._lock:
+            if self._last_actual_rad is None:
+                return None
+            return self._last_actual_ts, list(self._last_actual_rad)
 
     # ------------------------------------------------------------------
     # 控制
@@ -92,7 +136,7 @@ class MirrorController:
             self._thread = None
 
     def pause(self):
-        """暂停发送指令（线程继续运行，但不写执行臂，仍更新 last_executor_rad）"""
+        """暂停发送指令（线程继续运行，仍更新实际角度）"""
         self._paused = True
 
     def resume(self):
@@ -119,12 +163,22 @@ class MirrorController:
                 time.sleep(sleep_t)
 
     def _tick(self):
-        # 1. 读操控臂角度
+        # 1. 读操控臂角度；失败时仍然尝试回读执行臂，避免录制中断
         ctrl_rad = self.controller_arm.read_positions_rad()
-        if any(v is None for v in ctrl_rad.values()):
-            return  # 读取失败，跳过本帧
+        if not any(v is None for v in ctrl_rad.values()):
+            self._apply_mirror(ctrl_rad)
 
-        # 2. 按 mirror_map 映射到执行臂ID，并应用钳位
+        # 2. 回读执行臂实际位置（录制/界面使用）
+        if self.read_feedback:
+            actual = self.executor_arm.read_as_list()
+            if actual is not None:
+                ts = time.monotonic()
+                with self._lock:
+                    self._last_actual_rad = actual
+                    self._last_actual_ts = ts
+
+    def _apply_mirror(self, ctrl_rad: Dict[int, Optional[float]]):
+        """按 mirror_map 映射、钳位，并写执行臂"""
         exec_target: Dict[int, float] = {}
         for ctrl_id, exec_id in self.mirror_map.items():
             val = ctrl_rad.get(ctrl_id)
@@ -136,13 +190,13 @@ class MirrorController:
                 val = max(lo, min(hi, val))
             exec_target[exec_id] = val
 
-        # 3. 更新最新执行臂状态（按 executor_arm.ids 顺序）
+        # 更新指令目标（按 executor_arm.ids 顺序）
         ordered = [exec_target.get(sid) for sid in self.executor_arm.ids]
         if not any(v is None for v in ordered):
             with self._lock:
-                self._last_executor_rad = ordered  # type: ignore
-                self._last_ts = time.time()
+                self._last_command_rad = ordered  # type: ignore[assignment]
+                self._last_command_ts = time.monotonic()
 
-        # 4. 若未暂停，写执行臂
+        # 若未暂停，写执行臂
         if not self._paused and exec_target:
             self.executor_arm.write_positions_rad(exec_target, speed=self.speed)

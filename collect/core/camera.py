@@ -1,15 +1,27 @@
 """
 双相机采集与同步
-- 两个线程各自采集，以 wall-clock 时间戳标记每帧
+- 两个线程各自采集，以 time.monotonic() 时间戳标记每帧
 - 外部调用 grab() 获取当前最新帧（线程安全）
-- 录制时调用 start_recording() / stop_recording() 写 mp4
+- 录制时逐帧写 mp4，同时把每帧时间戳写进 sidecar CSV（chest_frames.csv /
+  wrist_frames.csv）。后续转换按时间戳把视频帧和关节数据做最近邻匹配，
+  不再假设“帧号一一对应”。
+
+sidecar 格式：
+    frame_index,timestamp
+    0,0.000000
+    1,0.033412
+    ...
+timestamp 为相对 episode 起始时刻的秒数（与 joints.csv 同一时钟）。
 """
 
-import cv2
+import csv
+import os
 import threading
 import time
-from dataclasses import dataclass, field
-from typing import Optional, Tuple
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+import cv2
 import numpy as np
 
 
@@ -25,7 +37,7 @@ class CameraConfig:
 @dataclass
 class Frame:
     image: np.ndarray
-    timestamp: float     # time.time()
+    timestamp: float     # time.monotonic()
 
 
 class Camera:
@@ -42,6 +54,11 @@ class Camera:
         # 录制
         self._writer: Optional[cv2.VideoWriter] = None
         self._recording = False
+        self._ts_file = None
+        self._ts_writer = None
+        self._start_epoch: float = 0.0
+        self._frame_count: int = 0
+        self._frame_timestamps: List[float] = []
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -68,9 +85,8 @@ class Camera:
         self._running = False
         if self._thread:
             self._thread.join(timeout=2.0)
-        if self._writer:
-            self._writer.release()
-            self._writer = None
+            self._thread = None
+        self.stop_recording()
         if self._cap:
             self._cap.release()
             self._cap = None
@@ -87,12 +103,25 @@ class Camera:
             if not ret:
                 time.sleep(0.005)
                 continue
-            ts = time.time()
+            ts = time.monotonic()
             frame = Frame(image=img, timestamp=ts)
             with self._lock:
                 self._latest = frame
-                if self._recording and self._writer:
+                if self._recording and self._writer is not None:
                     self._writer.write(img)
+                    self._record_frame_timestamp(ts)
+
+    def _record_frame_timestamp(self, ts: float):
+        """调用方需持有 self._lock"""
+        idx = self._frame_count
+        self._frame_count += 1
+        rel = ts - self._start_epoch
+        self._frame_timestamps.append(rel)
+        if self._ts_writer is not None:
+            self._ts_writer.writerow([idx, f'{rel:.6f}'])
+            # 定期落盘，异常退出也保留大部分时间戳
+            if idx % 30 == 0 and self._ts_file is not None:
+                self._ts_file.flush()
 
     # ------------------------------------------------------------------
     # 外部接口
@@ -103,27 +132,71 @@ class Camera:
         with self._lock:
             return self._latest
 
-    def start_recording(self, path: str):
-        """开始录制到 mp4 文件"""
+    @property
+    def frame_count(self) -> int:
+        """本次录制已写入视频的帧数"""
+        return self._frame_count
+
+    @property
+    def frame_timestamps(self) -> List[float]:
+        """本次录制每帧的相对时间戳（秒）"""
+        return list(self._frame_timestamps)
+
+    def start_recording(
+        self,
+        path: str,
+        timestamps_path: Optional[str] = None,
+        start_epoch: Optional[float] = None,
+    ):
+        """开始录制到 mp4，可选写逐帧时间戳 sidecar"""
         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+        writer = cv2.VideoWriter(
+            path, fourcc, self.cfg.fps, (self.cfg.width, self.cfg.height)
+        )
+        if not writer.isOpened():
+            raise RuntimeError(
+                f'[camera:{self.cfg.name}] 无法创建视频文件 {path}'
+                f'（检查分辨率 {self.cfg.width}x{self.cfg.height} 与编码器）'
+            )
+
         with self._lock:
-            self._writer = cv2.VideoWriter(
-                path, fourcc, self.cfg.fps, (self.cfg.width, self.cfg.height)
+            self._writer = writer
+            self._frame_count = 0
+            self._frame_timestamps = []
+            self._start_epoch = (
+                start_epoch if start_epoch is not None else time.monotonic()
             )
             self._recording = True
+            if timestamps_path:
+                self._ts_file = open(
+                    timestamps_path, 'w', newline='', encoding='utf-8'
+                )
+                self._ts_writer = csv.writer(self._ts_file)
+                self._ts_writer.writerow(['frame_index', 'timestamp'])
 
     def stop_recording(self):
-        """停止录制，关闭文件"""
+        """停止录制，关闭视频与时间戳文件"""
         with self._lock:
             self._recording = False
             if self._writer:
                 self._writer.release()
                 self._writer = None
+            if self._ts_file:
+                self._ts_file.flush()
+                self._ts_file.close()
+                self._ts_file = None
+                self._ts_writer = None
 
 
 # ---------------------------------------------------------------------------
 # 双相机管理器
 # ---------------------------------------------------------------------------
+
+def timestamps_path_for(video_path: str) -> str:
+    """chest.mp4 → chest_frames.csv"""
+    root, _ = os.path.splitext(video_path)
+    return root + '_frames.csv'
+
 
 class DualCamera:
     """同时管理胸口和腕部两个相机"""
@@ -144,13 +217,31 @@ class DualCamera:
         """同时获取两路最新帧"""
         return self.chest.grab(), self.wrist.grab()
 
-    def start_recording(self, chest_path: str, wrist_path: str):
-        self.chest.start_recording(chest_path)
-        self.wrist.start_recording(wrist_path)
+    def start_recording(
+        self,
+        chest_path: str,
+        wrist_path: str,
+        start_epoch: Optional[float] = None,
+    ):
+        self.chest.start_recording(
+            chest_path, timestamps_path_for(chest_path), start_epoch
+        )
+        try:
+            self.wrist.start_recording(
+                wrist_path, timestamps_path_for(wrist_path), start_epoch
+            )
+        except Exception:
+            # 腕部相机失败时回滚胸口相机，避免留下只有一路的录制
+            self.chest.stop_recording()
+            raise
 
     def stop_recording(self):
         self.chest.stop_recording()
         self.wrist.stop_recording()
+
+    @property
+    def frame_counts(self) -> dict:
+        return {'chest': self.chest.frame_count, 'wrist': self.wrist.frame_count}
 
     @property
     def is_ready(self) -> bool:

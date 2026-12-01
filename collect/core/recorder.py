@@ -1,7 +1,12 @@
 """
 Episode 录制器
-协调 MirrorController + DualCamera，以 30Hz 写 joints.csv + meta.json，
-视频由相机线程直接写入 mp4。
+协调 MirrorController + DualCamera：
+- 约 30Hz 从 mirror 取【执行臂实际角度】及其采样时间戳，写入 joints.csv
+- 视频由相机线程写 mp4，同时写 *_frames.csv 逐帧时间戳
+- episode 命名：episode_YYYYMMDD_NNN（当天递增序号，与文档一致）
+- meta.json 记录帧数、sidecar 文件名，便于转换脚本按时间戳对齐
+
+时间基准：time.monotonic()，所有相对时间戳都减去 episode 起始时刻。
 """
 
 import csv
@@ -46,7 +51,10 @@ class EpisodeRecorder:
         self._episode_dir: Optional[str] = None
         self._start_time: float = 0.0
         self._language: str = ''
+        self._task: str = ''
         self._frame_count: int = 0
+        self._last_sample_ts: Optional[float] = None
+        self._last_row_ts: float = 0.0
 
     # ------------------------------------------------------------------
     # 公开接口
@@ -65,37 +73,92 @@ class EpisodeRecorder:
         """当前录制时长（秒），未录制时返回 0"""
         if not self._recording:
             return 0.0
-        return time.time() - self._start_time
+        return time.monotonic() - self._start_time
+
+    @property
+    def frame_count(self) -> int:
+        """已写入 joints.csv 的样本数"""
+        return self._frame_count
+
+    @property
+    def last_row_timestamp(self) -> float:
+        """最后一个关节样本的相对时间戳（秒）"""
+        return self._last_row_ts
+
+    # ------------------------------------------------------------------
+    # episode 命名
+    # ------------------------------------------------------------------
+
+    def _next_episode_id(self) -> str:
+        """当天序号递增：episode_YYYYMMDD_001"""
+        prefix = f'episode_{datetime.now().strftime("%Y%m%d")}_'
+        os.makedirs(self.output_dir, exist_ok=True)
+
+        max_n = 0
+        for name in os.listdir(self.output_dir):
+            if not name.startswith(prefix):
+                continue
+            suffix = name[len(prefix):]
+            if suffix.isdigit():
+                max_n = max(max_n, int(suffix))
+
+        n = max_n + 1
+        while os.path.exists(os.path.join(self.output_dir, f'{prefix}{n:03d}')):
+            n += 1
+        return f'{prefix}{n:03d}'
+
+    # ------------------------------------------------------------------
+    # 录制控制
+    # ------------------------------------------------------------------
 
     def start(self, language: str = '', task: str = 'pick_place'):
         """开始录制一个 episode"""
         if self._recording:
             raise RuntimeError('已在录制中，请先 stop()')
 
-        # 创建 episode 目录
-        ep_id = datetime.now().strftime('episode_%Y%m%d_%H%M%S')
+        ep_id = self._next_episode_id()
         ep_dir = os.path.join(self.output_dir, ep_id)
-        os.makedirs(ep_dir, exist_ok=True)
+        os.makedirs(ep_dir, exist_ok=False)
 
         self._episode_dir = ep_dir
         self._language    = language
         self._task        = task
         self._frame_count = 0
-        self._start_time  = time.time()
+        self._last_sample_ts = None
+        self._last_row_ts = 0.0
+        self._start_time  = time.monotonic()
 
-        # 开始视频录制
-        self.cameras.start_recording(
-            chest_path=os.path.join(ep_dir, 'chest.mp4'),
-            wrist_path=os.path.join(ep_dir, 'wrist.mp4'),
-        )
-
-        # 打开 CSV
+        # 打开 CSV（先于相机，保证两边用同一个起始时刻）
         self._csv_path = os.path.join(ep_dir, 'joints.csv')
         self._csv_file = open(self._csv_path, 'w', newline='', encoding='utf-8')
         self._csv_writer = csv.writer(self._csv_file)
         self._csv_writer.writerow(
             ['timestamp', 'j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper']
         )
+
+        try:
+            # 开始视频录制（同时写 *_frames.csv 时间戳）
+            self.cameras.start_recording(
+                chest_path=os.path.join(ep_dir, 'chest.mp4'),
+                wrist_path=os.path.join(ep_dir, 'wrist.mp4'),
+                start_epoch=self._start_time,
+            )
+        except Exception:
+            self._csv_file.close()
+            # 清理半成品，避免留下无效 episode
+            for name in ('joints.csv', 'chest.mp4', 'wrist.mp4',
+                         'chest_frames.csv', 'wrist_frames.csv'):
+                p = os.path.join(ep_dir, name)
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            try:
+                os.rmdir(ep_dir)
+            except OSError:
+                pass
+            raise
 
         # 启动录制线程
         self._recording = True
@@ -114,14 +177,20 @@ class EpisodeRecorder:
             self._thread.join(timeout=3.0)
             self._thread = None
 
-        # 停止视频
+        # 停止视频并拿到实际写出的帧数
         self.cameras.stop_recording()
+        frame_counts = self.cameras.frame_counts
 
         # 关闭 CSV
+        self._csv_file.flush()
         self._csv_file.close()
 
         # 写 meta.json
-        duration = time.time() - self._start_time
+        if self._frame_count:
+            duration = self._last_row_ts
+        else:
+            duration = max(0.0, time.monotonic() - self._start_time)
+
         meta = {
             'episode_id': os.path.basename(self._episode_dir),
             'task':       self._task,
@@ -132,25 +201,39 @@ class EpisodeRecorder:
             'num_frames': self._frame_count,
             'fps':        self.fps,
             'cameras':    ['chest', 'wrist'],
+            'frame_counts': frame_counts,
+            'timestamp_files': {
+                'chest': 'chest_frames.csv',
+                'wrist': 'wrist_frames.csv',
+            },
             'notes':      '',
         }
         with open(os.path.join(self._episode_dir, 'meta.json'), 'w', encoding='utf-8') as f:
             json.dump(meta, f, indent=2, ensure_ascii=False)
 
     # ------------------------------------------------------------------
-    # 录制循环（30Hz）
+    # 录制循环（约 30Hz）
     # ------------------------------------------------------------------
 
     def _loop(self):
         while self._recording:
             t0 = time.monotonic()
-            ts = time.time() - self._start_time
 
-            angles = self.mirror.last_executor_rad
-            if angles is not None:
-                row = [f'{ts:.4f}'] + [f'{v:.6f}' for v in angles]
-                self._csv_writer.writerow(row)
-                self._frame_count += 1
+            sample = self.mirror.last_sample
+            if sample is not None:
+                sample_ts, angles = sample
+                if sample_ts != self._last_sample_ts:
+                    rel = sample_ts - self._start_time
+                    if rel >= 0.0:
+                        self._csv_writer.writerow(
+                            [f'{rel:.4f}'] + [f'{v:.6f}' for v in angles]
+                        )
+                        self._frame_count += 1
+                        self._last_row_ts = rel
+                        # 定期落盘，异常退出也保留大部分数据
+                        if self._frame_count % 30 == 0:
+                            self._csv_file.flush()
+                    self._last_sample_ts = sample_ts
 
             elapsed = time.monotonic() - t0
             sleep_t = self.interval - elapsed

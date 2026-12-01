@@ -6,9 +6,9 @@ Feetech舵机串口通信封装
 
 import serial
 import time
-import yaml
-import os
 from typing import Dict, List, Optional
+
+from ..config import CONFIG_PATH, load_config
 
 
 # ---------------------------------------------------------------------------
@@ -135,14 +135,18 @@ class FeetechBus:
             self._write_packet(packet)
 
             # 收包：每个舵机响应 FF FF ID 04 00 D0 D1 CHK（8字节）
+            # 只轮询 in_waiting，不做阻塞 read——串口 timeout=0.5s 时
+            # 一次没数据的 read 会把 50Hz 控制循环卡住半秒。
             deadline = time.time() + timeout
             got = set()
             buf = b''
             while time.time() < deadline and len(got) < len(ids):
-                try:
-                    buf += self.ser.read(max(1, self.ser.in_waiting or 1))
-                except Exception:
-                    break
+                waiting = self.ser.in_waiting
+                if waiting:
+                    try:
+                        buf += self.ser.read(waiting)
+                    except Exception:
+                        break
                 while len(buf) >= 8:
                     if buf[0] != 0xFF or buf[1] != 0xFF:
                         buf = buf[1:]
@@ -156,6 +160,8 @@ class FeetechBus:
                         results[sid] = raw
                         got.add(sid)
                     buf = buf[8:]
+                if not waiting:
+                    time.sleep(0.001)
         return results
 
 
@@ -244,23 +250,18 @@ class ArmServos:
 # 工厂函数：从 config.yaml 创建实例
 # ---------------------------------------------------------------------------
 
-def load_from_config(config_path: Optional[str] = None) -> tuple:
+def load_from_config(config_path: Optional[str] = None, *, port: Optional[str] = None) -> tuple:
     """
     返回 (bus, executor_arm, controller_arm, mirror_map, clamp)
     executor_arm / controller_arm: ArmServos 实例
     mirror_map: {controller_id: executor_id}
     clamp: {controller_id: (min_rad, max_rad)}，可直接传给 MirrorController
+    port: 可选，由界面传入以覆盖配置里的串口号。
     """
-    if config_path is None:
-        config_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            'config.yaml'
-        )
-    with open(config_path, 'r', encoding='utf-8') as f:
-        cfg = yaml.safe_load(f)
-
+    cfg = load_config(CONFIG_PATH if config_path is None else config_path)
     serial_cfg = cfg['serial']
-    bus = FeetechBus(serial_cfg['port'], serial_cfg['baudrate'], serial_cfg['timeout'])
+    selected_port = serial_cfg['port'] if port is None else port
+    bus = FeetechBus(selected_port, serial_cfg['baudrate'], serial_cfg['timeout'])
 
     cal = ServoCalibration(cfg['servo_calibration'])
 

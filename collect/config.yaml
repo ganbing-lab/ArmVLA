@@ -63,9 +63,12 @@ cameras:
     fps: 30
 
 recording:
-  output_dir: "../dataset/raw"
+  output_dir: "../dataset/raw" # 相对本配置文件，录制与查看器共用
   fps: 30                 # 录制帧率，与相机fps一致
   mirror_hz: 50           # 镜像控制频率（Hz），高于录制帧率
+  # 是否回读执行臂实际位置作为录制数据（true=录实际角度，推荐）
+  # false 时只用操控臂映射出的指令目标值，仅用于无反馈调试
+  read_executor_feedback: true
 
 # 镜像时对操控臂角度的钳位范围（弧度）
 # 只对需要钳位的关节配置，键为操控臂舵机ID

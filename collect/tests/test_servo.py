@@ -1,0 +1,142 @@
+"""舵机协议与标定换算测试（不需要硬件）"""
+
+import threading
+import unittest
+
+from collect.core.servo import (
+    FeetechBus,
+    ServoCalibration,
+    ArmServos,
+    REG_TORQUE_ENABLE,
+)
+
+
+class FakeSerial:
+    """最小串口替身：记录写入，按块返回预置响应"""
+
+    def __init__(self, responses=None):
+        self.written = []
+        self._responses = list(responses or [])
+        self.timeout = 0.5
+
+    def write(self, data):
+        self.written.append(bytes(data))
+        return len(data)
+
+    def read(self, n=1):
+        if not self._responses:
+            return b''
+        chunk = self._responses[0]
+        if len(chunk) <= n:
+            self._responses.pop(0)
+            return chunk
+        self._responses[0] = chunk[n:]
+        return chunk[:n]
+
+    @property
+    def in_waiting(self):
+        return len(self._responses[0]) if self._responses else 0
+
+    def reset_input_buffer(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def make_bus(responses=None):
+    bus = FeetechBus.__new__(FeetechBus)
+    bus.ser = FakeSerial(responses)
+    bus._lock = threading.Lock()
+    return bus
+
+
+def response(servo_id, position):
+    body = [0xFF, 0xFF, servo_id, 0x04, 0x00,
+            position & 0xFF, (position >> 8) & 0xFF]
+    return bytes(body + [FeetechBus._checksum(body)])
+
+
+class TestChecksum(unittest.TestCase):
+    def test_write_byte_packet(self):
+        bus = make_bus()
+        bus.write_byte(1, REG_TORQUE_ENABLE, 1)
+        self.assertEqual(bus.ser.written[-1], b'\xff\xff\x01\x04\x03\x28\x01\xce')
+
+    def test_sync_write_packet(self):
+        bus = make_bus()
+        bus.sync_write_positions({1: 2048, 2: 100}, speed=500)
+        pkt = bus.ser.written[-1]
+
+        self.assertEqual(pkt[:3], b'\xff\xff\xfe')
+        self.assertEqual(pkt[3], 4 + 7 * 2)          # LEN
+        self.assertEqual(pkt[4], 0x83)               # INST_SYNC_WRITE
+        self.assertEqual(pkt[5], 0x2A)               # 起始地址
+        self.assertEqual(pkt[6], 6)                  # 每舵机数据长度
+        self.assertEqual(pkt[7:14], bytes([1, 0x00, 0x08, 0, 0, 0xF4, 0x01]))
+        self.assertEqual(pkt[14:21], bytes([2, 0x64, 0x00, 0, 0, 0xF4, 0x01]))
+        # 校验和：ID..最后一个数据字节之和 + 校验位，低 8 位为 0xFF
+        self.assertEqual((sum(pkt[2:-1]) + pkt[-1]) & 0xFF, 0xFF)
+
+    def test_checksum_known_value(self):
+        pkt = [0xFF, 0xFF, 0x01, 0x04, 0x03, 0x28, 0x01]
+        self.assertEqual(FeetechBus._checksum(pkt), 0xCE)
+
+
+class TestSyncRead(unittest.TestCase):
+    def test_parses_two_replies(self):
+        bus = make_bus([response(1, 2048) + response(2, 1000)])
+        got = bus.sync_read_positions([1, 2], timeout=0.5)
+        self.assertEqual(got, {1: 2048, 2: 1000})
+
+    def test_missing_servo_is_none(self):
+        bus = make_bus([response(1, 2048)])
+        got = bus.sync_read_positions([1, 2], timeout=0.05)
+        self.assertEqual(got[1], 2048)
+        self.assertIsNone(got[2])
+
+
+class TestCalibration(unittest.TestCase):
+    def setUp(self):
+        self.cal = ServoCalibration({
+            1: {'zero_pos': 2047, 'range_enc': 4095, 'range_rad': 1.5708},
+        })
+
+    def test_center_is_zero(self):
+        self.assertAlmostEqual(self.cal.enc_to_rad(1, 2047), 0.0, places=6)
+
+    def test_roundtrip(self):
+        enc = 3000
+        rad = self.cal.enc_to_rad(1, enc)
+        self.assertEqual(self.cal.rad_to_enc(1, rad), enc)
+
+    def test_clamped_to_encoder_range(self):
+        self.assertEqual(self.cal.rad_to_enc(1, 10.0), 4095)
+        self.assertEqual(self.cal.rad_to_enc(1, -10.0), 0)
+
+
+class FakeArm:
+    ids = [1, 2]
+
+    def __init__(self, values):
+        self.values = values
+
+    def read_positions_rad(self):
+        return dict(self.values)
+
+    def read_as_list(self):
+        return [self.values[i] for i in self.ids]
+
+
+class TestArmServos(unittest.TestCase):
+    def test_read_as_list_returns_none_on_missing(self):
+        arm = ArmServos(make_bus([response(1, 2047)]), [1, 2],
+                        ServoCalibration({
+                            1: {'zero_pos': 2047, 'range_enc': 4095, 'range_rad': 1.5708},
+                            2: {'zero_pos': 2047, 'range_enc': 4095, 'range_rad': 1.5708},
+                        }))
+        self.assertIsNone(arm.read_as_list())
+
+
+if __name__ == '__main__':
+    unittest.main()

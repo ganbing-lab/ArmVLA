@@ -17,26 +17,32 @@ Arm/
 ├── collect/                    # 【Windows】数据采集端
 │   ├── core/
 │   │   ├── servo.py            # Feetech舵机串口通信（读/写/SYNC）
-│   │   ├── mirror.py           # 操控臂→执行臂镜像控制逻辑
-│   │   ├── camera.py           # 双相机采集与同步
-│   │   └── recorder.py         # episode录制（关节+视频+时间戳）
+│   │   ├── mirror.py           # 操控臂→执行臂镜像 + 执行臂实际位置回读
+│   │   ├── camera.py           # 双相机采集、逐帧时间戳
+│   │   └── recorder.py         # episode录制（实际角度 + 视频 + 时间戳）
 │   ├── ui/
-│   │   └── app.py              # 采集控制界面（启动/停止/标注语言指令）
-│   ├── tests/
-│   │   ├── test_servo.py       # 舵机通信测试
-│   │   └── test_mirror.py      # 镜像同步测试
+│   │   ├── app.py              # 采集控制界面（启动/停止/标注语言指令）
+│   │   └── dataset_viewer.py   # 数据集查看/编辑/导出
+│   ├── tests/                  # 无硬件单元测试
+│   │   ├── test_servo.py       # 舵机协议/标定
+│   │   ├── test_mirror.py      # 镜像映射/钳位/实际位置回读
+│   │   ├── test_camera.py      # 视频逐帧时间戳 sidecar
+│   │   └── test_recorder.py    # episode命名/CSV/meta/异常回滚
 │   ├── config.yaml             # 串口、舵机映射、相机参数配置
 │   └── requirements.txt        # Windows端依赖
 │
 ├── train/                      # 【Linux】训练端
 │   ├── convert/
-│   │   └── to_lerobot.py       # 原始数据 → LeRobot v3.0 格式转换脚本
+│   │   ├── align.py            # 视频帧 ↔ 关节样本的时间戳最近邻匹配
+│   │   └── to_lerobot.py       # （待写）原始数据 → LeRobot v3.0
 │   ├── configs/
 │   │   ├── robot_config.yaml   # Lingbot机器人配置（关节/相机映射）
 │   │   └── train_config.yaml   # 训练超参配置（基于real_load20000h.yaml修改）
-│   └── scripts/
-│       ├── compute_norm.sh     # 计算归一化统计量
-│       └── train.sh            # 启动训练
+│   ├── scripts/
+│   │   ├── compute_norm.sh     # 计算归一化统计量
+│   │   └── train.sh            # 启动训练
+│   └── tests/
+│       └── test_align.py       # 时间戳对齐测试
 │
 ├── deploy/                     # 【Linux→Windows】部署与推理
 │   └── run_policy.py           # 加载checkpoint，推理→发送关节角度给执行臂
@@ -44,9 +50,11 @@ Arm/
 ├── dataset/                    # 数据存储（不入git）
 │   ├── raw/                    # Windows采集的原始数据
 │   │   └── episode_YYYYMMDD_NNN/
-│   │       ├── joints.csv      # 执行臂关节角度时序（含时间戳）
+│   │       ├── joints.csv      # 执行臂实际角度时序（含采样时间戳）
 │   │       ├── chest.mp4       # 胸口全景视频
 │   │       ├── wrist.mp4       # 腕部视角视频
+│   │       ├── chest_frames.csv  # 胸口视频逐帧时间戳
+│   │       ├── wrist_frames.csv  # 腕部视频逐帧时间戳
 │   │       └── meta.json       # episode元信息（任务标签、时长等）
 │   └── lerobot/                # 转换后的LeRobot v3.0数据集
 │
@@ -89,17 +97,27 @@ Arm/
 
 ## 数据格式
 
-原始数据以 episode 为单位存储在 `dataset/raw/`，每个 episode 一个目录。
+原始数据以 episode 为单位存储在 `dataset/raw/`，每个 episode 一个目录，命名 `episode_YYYYMMDD_NNN`（当天递增序号）。
 
-`joints.csv` 每行一帧，30Hz采样：
+`joints.csv` 每行一个**执行臂实际角度**样本（编码器回读，不是指令目标值），约 30Hz：
 
 ```
 timestamp, j1, j2, j3, j4, j5, j6, gripper
 0.000,     1.23, -0.45, 0.78, ...
-0.033,     ...
+0.0334,    ...
 ```
 
-关节角度单位：**弧度**，由舵机编码器原始值（0-4095）线性映射到关节物理范围。
+- `timestamp`：相对 episode 起始时刻的秒数（`time.monotonic()` 差值），每行是**实际采样时刻**，因此行间距有轻微抖动，不保证严格 1/30s。
+- 关节角度单位：**弧度**，由舵机编码器原始值（0-4095）线性映射到关节物理范围。
+
+每个 episode 还有两份逐帧时间戳 sidecar：
+
+```
+chest_frames.csv    frame_index,timestamp     # 与 chest.mp4 帧顺序一一对应
+wrist_frames.csv    frame_index,timestamp     # 与 wrist.mp4 帧顺序一一对应
+```
+
+转换时用 `train/convert/align.py` 按时间戳把视频帧匹配到最近的关节样本，**不要按帧号硬对齐**（相机和 30Hz 采样会漂移）。
 
 `meta.json` 示例：
 
@@ -109,10 +127,13 @@ timestamp, j1, j2, j3, j4, j5, j6, gripper
   "task": "pick_place",
   "language": "Pick the red cube and place it on the right",
   "date": "2026-11-28",
+  "operator": "operator",
   "duration_sec": 8.5,
   "num_frames": 255,
   "fps": 30,
-  "cameras": ["chest", "wrist"]
+  "cameras": ["chest", "wrist"],
+  "frame_counts": {"chest": 255, "wrist": 254},
+  "timestamp_files": {"chest": "chest_frames.csv", "wrist": "wrist_frames.csv"}
 }
 ```
 
@@ -123,18 +144,21 @@ timestamp, j1, j2, j3, j4, j5, j6, gripper
 ## 开发路线图
 
 ```
-Phase 1 ── 采集系统（当前）
+Phase 1 ── 采集系统（代码完成，待实机联调）
   [x] 项目结构与文档
-  [ ] servo.py：舵机读写封装
-  [ ] mirror.py：操控臂→执行臂实时镜像
-  [ ] camera.py：双相机同步采集
-  [ ] recorder.py：episode录制与存储
-  [ ] config.yaml：硬件配置文件
-  [ ] app.py：采集控制界面
+  [x] servo.py：舵机读写封装
+  [x] mirror.py：操控臂→执行臂实时镜像 + 实际位置回读
+  [x] camera.py：双相机采集 + 逐帧时间戳
+  [x] recorder.py：episode录制与存储（实际角度）
+  [x] config.yaml：硬件配置文件
+  [x] app.py：采集控制界面
+  [x] tests/：无硬件单元测试
+  [ ] 实机联调（串口/舵机方向与零位/相机设备号）
 
 Phase 2 ── 数据转换
+  [x] align.py：视频帧 ↔ 关节样本时间戳匹配
+  [x] robot_config.yaml：Lingbot机器人配置
   [ ] to_lerobot.py：raw → LeRobot v3.0
-  [ ] robot_config.yaml：Lingbot机器人配置
   [ ] 验证数据格式可被Lingbot正确加载
 
 Phase 3 ── 模型训练
@@ -166,6 +190,14 @@ uv sync          # 自动创建 .venv 并安装依赖
 ```bash
 cd E:\ORCA\Arm
 uv run python -m collect.ui.app
+```
+
+**单元测试（Windows，不需要硬件）**
+
+```bash
+cd E:\ORCA\Arm
+.venv\Scripts\python -m unittest discover -s collect/tests -t collect/tests -v
+.venv\Scripts\python -m unittest discover -s train/tests -t train/tests -v
 ```
 
 **转换数据（Linux）**

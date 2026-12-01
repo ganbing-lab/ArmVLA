@@ -16,7 +16,6 @@ import threading
 import time
 import os
 import sys
-import yaml
 import json
 from typing import Optional
 import math
@@ -32,21 +31,11 @@ try:
 except ImportError:
     _HAS_PIL = False
 
+from collect.config import CONFIG_PATH, load_config, resolve_dataset_dir
 from collect.core.servo import load_from_config
 from collect.core.mirror import MirrorController
 from collect.core.camera import dual_camera_from_config
 from collect.core.recorder import EpisodeRecorder
-
-
-# ---------------------------------------------------------------------------
-# 配置加载
-# ---------------------------------------------------------------------------
-
-CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config.yaml')
-
-def _load_yaml(path):
-    with open(path, 'r', encoding='utf-8') as f:
-        return yaml.safe_load(f)
 
 
 # ---------------------------------------------------------------------------
@@ -65,7 +54,7 @@ class App(tk.Tk):
         self.resizable(True, True)
         self.configure(bg='#1e1e1e')
 
-        self.cfg = _load_yaml(CONFIG_PATH)
+        self.cfg = load_config(CONFIG_PATH)
 
         # 状态
         self._connected   = False
@@ -164,7 +153,7 @@ class App(tk.Tk):
                                row=6+i, column=0, columnspan=2, sticky='w', padx=16)
 
     def _build_center_panel(self, parent):
-        frm = tk.LabelFrame(parent, text=' 关节角度（执行臂，rad） ', bg='#1e1e1e',
+        frm = tk.LabelFrame(parent, text=' 关节角度（执行臂实际，rad） ', bg='#1e1e1e',
                             fg='#cccccc', font=('Consolas', 10), bd=1, relief='solid')
         frm.pack(side='left', fill='y', padx=(0, 6))
 
@@ -251,9 +240,9 @@ class App(tk.Tk):
         if self._connected:
             self._disconnect()
             return
-        self.cfg['serial']['port'] = self._port_var.get()
+        port = self._port_var.get().strip()
         try:
-            bus, executor, controller, mirror_map, clamp = load_from_config(CONFIG_PATH)
+            bus, executor, controller, mirror_map, clamp = load_from_config(CONFIG_PATH, port=port)
             self._bus          = bus
             self._executor     = executor
             self._controller   = controller
@@ -270,6 +259,7 @@ class App(tk.Tk):
                 mirror_map=mirror_map,
                 clamp=clamp,
                 hz=self.cfg['recording']['mirror_hz'],
+                read_feedback=self.cfg['recording'].get('read_executor_feedback', True),
                 on_error=lambda e: self._set_status(f'镜像错误: {e}', error=True)
             )
             self._mirror.start()
@@ -277,7 +267,7 @@ class App(tk.Tk):
             self._connected = True
             self._btn_connect.config(text='断开', bg='#c0392b')
             self._btn_record.config(state='normal')
-            self._set_status(f'已连接 {self._port_var.get()}')
+            self._set_status(f'已连接 {port}')
         except Exception as e:
             messagebox.showerror('连接失败', str(e))
 
@@ -329,19 +319,18 @@ class App(tk.Tk):
             messagebox.showwarning('缺少指令', '请输入语言指令')
             return
 
-        output_dir = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            self.cfg['recording']['output_dir']
-        )
-        os.makedirs(output_dir, exist_ok=True)
-
         self._recorder = EpisodeRecorder(
             mirror=self._mirror,
             cameras=self._cameras,
-            output_dir=output_dir,
+            output_dir=resolve_dataset_dir(self.cfg, CONFIG_PATH),
             fps=self.cfg['recording']['fps'],
         )
-        self._recorder.start(language=lang, task=self._task.get().strip())
+        try:
+            self._recorder.start(language=lang, task=self._task.get().strip())
+        except Exception as e:
+            self._recorder = None
+            messagebox.showerror('录制启动失败', str(e))
+            return
         self._btn_record.config(text='[] 停止录制', bg='#c0392b')
         self._rec_state.set('[*] 录制中')
 
@@ -370,7 +359,8 @@ class App(tk.Tk):
     def _update_joints(self):
         if not self._connected or self._mirror is None:
             return
-        angles = self._mirror.last_executor_rad
+        # 优先显示执行臂实际角度（编码器回读），无反馈时退回指令目标
+        angles = self._mirror.last_actual_rad or self._mirror.last_executor_rad
         if angles:
             for i, v in enumerate(angles):
                 self._joint_vars[i].set(f'{v:+.3f}')
@@ -399,7 +389,7 @@ class App(tk.Tk):
             sec = self._recorder.elapsed
             mm, ss = divmod(int(sec), 60)
             self._elapsed_var.set(f'{mm:02d}:{ss:02d}')
-            self._frame_var.set(f'{self._recorder._frame_count} 帧')
+            self._frame_var.set(f'{self._recorder.frame_count} 帧')
 
     # ------------------------------------------------------------------
     # 工具

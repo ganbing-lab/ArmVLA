@@ -48,6 +48,8 @@ python convert/to_lerobot.py \
   --fps 30
 ```
 
+转换脚本按每个 episode 的 `chest_frames.csv` / `wrist_frames.csv` 时间戳做最近邻匹配（`train/convert/align.py`），并对每个 episode 打印匹配率；不要按帧号硬对齐。
+
 转换完成后验证格式：
 
 ```bash
@@ -125,7 +127,7 @@ Windows 端 `deploy/run_policy.py` 连接到该服务，发送图像+语言指�
 可先在少量数据（10-20条）上验证流程打通，然后扩充数据量。
 
 **Q: 视频和关节角度时间戳不对齐？**
-检查 `to_lerobot.py` 的帧插值逻辑，确保视频帧和 joints.csv 行一一对应。
+先看 `meta.json` 的 `num_frames` 与 `frame_counts` 是否差很多，再看转换时打印的匹配率（`align.coverage`，正常应 >95%）。匹配率低说明采集中相机掉帧或串口读取卡顿，应重新采集；不要用插值或按帧号对齐掩盖问题。
 
 **Q: 推理速度不够（>100ms/step）？**
 使用 `--use_compile` 开启 torch.compile，或将 `--num_denoising_step` 从默认值改为 5。
