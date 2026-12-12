@@ -14,7 +14,7 @@ executor_servos:
 # 操控臂舵机（人手操控，扭矩关闭）
 controller_servos:
   ids: [11, 12, 13, 14, 15, 16, 17]
-  # 映射关系：操控臂ID → 执行臂ID（一一对应）
+  # 关节映射：操控臂ID → 执行臂ID；17号夹爪旋钮单独配置在 gripper_control。
   mirror_map:
     11: 1
     12: 2
@@ -22,7 +22,13 @@ controller_servos:
     14: 4
     15: 5
     16: 6
-    17: 7
+
+# 17号为夹爪旋钮：从编码器下限转向上限，夹爪由闭合逐渐张开。
+# 夹爪开合范围由舵机7的 min_enc/max_enc 限定。
+gripper_control:
+  controller_servo_id: 17
+  executor_servo_id: 7
+  increasing_opens: true
 
 # 各关节的编码器→弧度换算参数
 # zero_pos: 中位编码器值

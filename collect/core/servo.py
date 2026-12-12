@@ -6,7 +6,7 @@ Feetech舵机串口通信封装
 
 import serial
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from ..config import CONFIG_PATH, load_config
 
@@ -194,6 +194,15 @@ class ServoCalibration:
     def _raw_enc_to_rad(cal: dict, enc: int) -> float:
         angle = (enc - cal['zero_pos']) / cal['range_enc'] * cal['range_rad']
         return -angle if cal['reverse'] else angle
+
+    def angle_limits_rad(self, servo_id: int) -> Tuple[float, float]:
+        """返回编码器上下限对应的逻辑角度上下限（升序）。"""
+        cal = self._cal[servo_id]
+        endpoints = (
+            self._raw_enc_to_rad(cal, cal['min_enc']),
+            self._raw_enc_to_rad(cal, cal['max_enc']),
+        )
+        return min(endpoints), max(endpoints)
 
     def enc_to_rad(self, servo_id: int, enc: int) -> float:
         """编码器位置转换为逻辑角度；读回值不钳位，便于识别越界。"""

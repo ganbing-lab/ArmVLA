@@ -273,7 +273,8 @@ class App(tk.Tk):
                 clamp=clamp,
                 hz=self.cfg['recording']['mirror_hz'],
                 read_feedback=self.cfg['recording'].get('read_executor_feedback', True),
-                on_error=self._mirror_errors.put
+                on_error=self._mirror_errors.put,
+                gripper_control=self.cfg.get('gripper_control'),
             )
             self._mirroring = False
             self._connected = True

@@ -45,6 +45,7 @@ class MirrorController:
         speed: int = 500,
         read_feedback: bool = True,
         on_error: Optional[Callable[[Exception], None]] = None,
+        gripper_control: Optional[dict] = None,
     ):
         self.executor_arm   = executor_arm
         self.controller_arm = controller_arm
@@ -54,6 +55,7 @@ class MirrorController:
         self.speed          = speed
         self.read_feedback  = read_feedback
         self.on_error       = on_error
+        self.gripper_control = gripper_control
 
         self._running   = False
         self._paused    = False
@@ -200,6 +202,21 @@ class MirrorController:
                 lo, hi = self.clamp[ctrl_id]
                 val = max(lo, min(hi, val))
             exec_target[exec_id] = val
+
+        # 夹爪旋钮独立于关节一一映射：旋钮位置递增时夹爪张开。
+        if self.gripper_control:
+            ctrl_id = int(self.gripper_control['controller_servo_id'])
+            exec_id = int(self.gripper_control['executor_servo_id'])
+            value = ctrl_rad.get(ctrl_id)
+            if value is not None:
+                ctrl_min, ctrl_max = self.controller_arm.cal.angle_limits_rad(ctrl_id)
+                grip_min, grip_max = self.executor_arm.cal.angle_limits_rad(exec_id)
+                span = ctrl_max - ctrl_min
+                fraction = 0.0 if span <= 0 else (value - ctrl_min) / span
+                fraction = max(0.0, min(1.0, fraction))
+                if not self.gripper_control.get('increasing_opens', True):
+                    fraction = 1.0 - fraction
+                exec_target[exec_id] = grip_min + fraction * (grip_max - grip_min)
 
         # 更新指令目标（按 executor_arm.ids 顺序）
         ordered = [exec_target.get(sid) for sid in self.executor_arm.ids]
