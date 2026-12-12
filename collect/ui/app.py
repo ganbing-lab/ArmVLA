@@ -65,6 +65,7 @@ class App(tk.Tk):
         self._mirror_map  = None
         self._mirror_errors: SimpleQueue[Exception] = SimpleQueue()
         self._mirror: Optional[MirrorController]  = None
+        self._mirroring = False
         self._cameras                             = None
         self._recorder: Optional[EpisodeRecorder] = None
 
@@ -129,12 +130,20 @@ class App(tk.Tk):
         )
         self._btn_connect.grid(row=1, column=0, columnspan=2, padx=8, pady=6)
 
-        # 相机
-        sep = ttk.Separator(frm, orient='horizontal')
-        sep.grid(row=2, column=0, columnspan=2, sticky='ew', padx=4, pady=4)
+        # 模仿控制不依赖相机；连接串口后可直接开始，不会创建录制文件。
+        self._btn_mirror = tk.Button(
+            frm, text='开始模仿', width=12,
+            bg='#27ae60', fg='white', relief='flat', cursor='hand2',
+            font=('Consolas', 10, 'bold'), state='disabled',
+            command=self._on_toggle_mirror,
+        )
+        self._btn_mirror.grid(row=2, column=0, columnspan=2, padx=8, pady=6)
 
-        tk.Label(frm, text='相机', bg='#1e1e1e', fg='#888888',
-                 font=('Consolas', 9)).grid(row=3, column=0, sticky='w', padx=8)
+        sep = ttk.Separator(frm, orient='horizontal')
+        sep.grid(row=3, column=0, columnspan=2, sticky='ew', padx=4, pady=4)
+
+        tk.Label(frm, text='相机（仅录制需要）', bg='#1e1e1e', fg='#888888',
+                 font=('Consolas', 9)).grid(row=4, column=0, sticky='w', padx=8)
 
         self._btn_camera = tk.Button(
             frm, text='开启相机', width=12,
@@ -142,17 +151,17 @@ class App(tk.Tk):
             font=('Consolas', 10),
             command=self._on_toggle_camera
         )
-        self._btn_camera.grid(row=4, column=0, columnspan=2, padx=8, pady=4)
+        self._btn_camera.grid(row=5, column=0, columnspan=2, padx=8, pady=4)
 
         # 预览选择
         tk.Label(frm, text='预览', bg='#1e1e1e', fg='#888888',
-                 font=('Consolas', 9)).grid(row=5, column=0, sticky='w', padx=8, pady=(4,0))
+                 font=('Consolas', 9)).grid(row=6, column=0, sticky='w', padx=8, pady=(4,0))
         for i, src in enumerate(['chest', 'wrist']):
             tk.Radiobutton(frm, text=src, variable=self._preview_src, value=src,
                            bg='#1e1e1e', fg='#cccccc', selectcolor='#2d2d2d',
                            font=('Consolas', 9),
                            activebackground='#1e1e1e').grid(
-                               row=6+i, column=0, columnspan=2, sticky='w', padx=16)
+                               row=7+i, column=0, columnspan=2, sticky='w', padx=16)
 
     def _build_center_panel(self, parent):
         source = '执行臂实际' if self.cfg['recording'].get('read_executor_feedback', True) else '指令目标'
@@ -266,12 +275,11 @@ class App(tk.Tk):
                 read_feedback=self.cfg['recording'].get('read_executor_feedback', True),
                 on_error=self._mirror_errors.put
             )
-            self._mirror.start()
-
+            self._mirroring = False
             self._connected = True
             self._btn_connect.config(text='断开', bg='#c0392b')
-            self._btn_record.config(state='normal')
-            self._set_status(f'已连接 {port}')
+            self._sync_mode_controls()
+            self._set_status(f'已连接 {port}；摄像头可保持关闭，点击“开始模仿”即可控制机械臂，不会录制数据。')
         except Exception as error:
             errors = [str(error), *self._release_connection(connection_failed=True)]
             self._set_status('连接失败', error=True)
@@ -297,7 +305,11 @@ class App(tk.Tk):
 
         self._mirror = self._executor = self._controller = self._bus = self._mirror_map = None
         self._connected = False
+        self._mirroring = False
         self._btn_connect.config(text='连接', bg='#3a7bd5')
+        mirror_button = getattr(self, '_btn_mirror', None)
+        if mirror_button is not None:
+            mirror_button.config(text='开始模仿', bg='#27ae60', state='disabled')
         self._btn_record.config(state='disabled')
         return errors
 
@@ -311,24 +323,80 @@ class App(tk.Tk):
             messagebox.showerror('断开时出错', '\n'.join(errors))
         return errors
 
-    def _on_toggle_camera(self):
-        if self._cameras is None:
-            try:
-                self._cameras = dual_camera_from_config(self.cfg['cameras'])
-                self._cameras.start()
-                self._btn_camera.config(text='关闭相机', bg='#c0392b')
-                self._set_status('相机已开启')
-            except Exception as e:
-                messagebox.showerror('相机错误', str(e))
-        else:
+    def _sync_mode_controls(self):
+        connected = self._connected
+        mirror_button = getattr(self, '_btn_mirror', None)
+        mirroring = getattr(self, '_mirroring', False)
+        cameras = getattr(self, '_cameras', None)
+        if mirror_button is not None:
+            mirror_button.config(state='normal' if connected else 'disabled')
+            if connected and mirroring:
+                mirror_button.config(text='停止模仿', bg='#c0392b')
+            else:
+                mirror_button.config(text='开始模仿', bg='#27ae60')
+        recorder = getattr(self, '_recorder', None)
+        can_record = connected and mirroring and cameras is not None
+        recording = recorder is not None and recorder.is_recording
+        self._btn_record.config(state='normal' if can_record or recording else 'disabled')
+
+    def _on_toggle_mirror(self):
+        if not self._connected or self._mirror is None:
+            messagebox.showwarning('未连接', '请先连接串口。')
+            return
+        if self._mirroring:
             error = self._stop_record()
-            self._cameras.stop()
-            self._cameras = None
-            self._btn_camera.config(text='开启相机', bg='#444444')
-            self._preview_label.config(image='', text='相机未开启',
-                                       fg='#555555', font=('Consolas', 11))
+            self._mirror.stop()
+            self._mirroring = False
+            self._sync_mode_controls()
+            self._set_status('模仿已停止；串口仍保持连接。')
             if error is not None:
                 messagebox.showerror('录制保存失败', str(error))
+            return
+
+        try:
+            self._mirror.start()
+        except Exception as error:
+            self._set_status(f'启动模仿失败：{error}', error=True)
+            messagebox.showerror('模仿启动失败', str(error))
+            return
+        self._mirroring = True
+        self._sync_mode_controls()
+        if self._cameras is None:
+            self._set_status('无摄像头模仿中；未开启录制，也不会写入数据集。')
+        else:
+            self._set_status('模仿中；可开始录制，或保持录制关闭。')
+
+    def _on_toggle_camera(self):
+        if self._cameras is None:
+            cameras = dual_camera_from_config(self.cfg['cameras'])
+            try:
+                cameras.start()
+                self._cameras = cameras
+                self._btn_camera.config(text='关闭相机', bg='#c0392b')
+                self._set_status('相机已开启；模仿仍需单独启动，录制需要相机和模仿同时运行。')
+            except Exception as error:
+                try:
+                    cameras.stop()
+                except Exception:
+                    pass
+                messagebox.showerror('相机错误', str(error))
+        else:
+            error = self._stop_record()
+            camera_error = None
+            try:
+                self._cameras.stop()
+            except Exception as exc:
+                camera_error = exc
+            finally:
+                self._cameras = None
+                self._btn_camera.config(text='开启相机', bg='#444444')
+                self._preview_label.config(image='', text='相机未开启',
+                                           fg='#555555', font=('Consolas', 11))
+            if error is not None:
+                messagebox.showerror('录制保存失败', str(error))
+            if camera_error is not None:
+                messagebox.showerror('关闭相机失败', str(camera_error))
+        self._sync_mode_controls()
 
     def _on_toggle_record(self):
         if self._recorder and self._recorder.is_recording:
@@ -342,8 +410,11 @@ class App(tk.Tk):
         if not self._connected:
             messagebox.showwarning('未连接', '请先连接串口')
             return
+        if not self._mirroring:
+            messagebox.showwarning('模仿未启动', '请先点击“开始模仿”。')
+            return
         if self._cameras is None:
-            messagebox.showwarning('相机未开', '请先开启相机')
+            messagebox.showwarning('相机未开', '录制需要相机；如果只想模仿，可以保持录制关闭。')
             return
         lang = self._language.get().strip()
         if not lang:
@@ -362,7 +433,7 @@ class App(tk.Tk):
             self._recorder = None
             messagebox.showerror('录制启动失败', str(e))
             return
-        self._btn_record.config(text='[] 停止录制', bg='#c0392b')
+        self._btn_record.config(text='[] 停止录制', bg='#c0392b', state='normal')
         self._rec_state.set('[*] 录制中')
 
     def _stop_record(self):
@@ -383,6 +454,7 @@ class App(tk.Tk):
         self._rec_state.set('[ ] 未录制')
         self._elapsed_var.set('00:00')
         self._frame_var.set('0 帧')
+        self._sync_mode_controls()
         return error
 
     # ------------------------------------------------------------------
