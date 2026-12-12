@@ -43,7 +43,7 @@ Feetech STS舵机编码器范围为 0–4095，对应物理转动范围需根据
 angle_rad = (encoder_value - zero_position) / 4095 * physical_range_rad
 ```
 
-每个关节的 `zero_position` 和 `physical_range_rad` 在 `collect/config.yaml` 中定义。
+每个舵机的零位、标定跨度、编码器上下限和方向开关均在 `collect/config.yaml` 的 `servo_calibration` 中定义：`min_enc`/`max_enc` 为允许写入的位置整数，`reverse: true` 会反转角度与编码器位置的对应方向。方向标记也作用于读回角度，保证镜像坐标一致。当前只有执行臂 J2（ID 2）配置为反向；其它舵机保持正向。7 号夹爪限位为 2047–2683，按现有标定比例直接对应 0° 至约 55.90°，不乘减速比。
 
 ## 相机
 

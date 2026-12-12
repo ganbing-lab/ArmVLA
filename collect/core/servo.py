@@ -172,21 +172,43 @@ class FeetechBus:
 # ---------------------------------------------------------------------------
 
 class ServoCalibration:
-    """编码器值 ↔ 弧度换算，参数来自 config.yaml"""
+    """编码器值 ↔ 弧度换算；每个舵机可独立配置方向与编码器限位。"""
 
     def __init__(self, calibration_dict: dict):
-        # calibration_dict: {servo_id: {zero_pos, range_enc, range_rad}}
-        self._cal: Dict[int, dict] = {int(k): v for k, v in calibration_dict.items()}
+        # 兼容 zero_pos/range_enc/range_rad，并支持 min_enc/max_enc/reverse。
+        self._cal: Dict[int, dict] = {}
+        for servo_id, values in calibration_dict.items():
+            cal = dict(values)
+            cal.setdefault('min_enc', 0)
+            cal.setdefault('max_enc', 4095)
+            cal.setdefault('reverse', False)
+            if cal['range_enc'] <= 0 or cal['range_rad'] <= 0:
+                raise ValueError(f'舵机 {servo_id} 的标定跨度必须大于 0')
+            if not (0 <= cal['min_enc'] <= cal['max_enc'] <= 4095):
+                raise ValueError(f'舵机 {servo_id} 的编码器限位必须满足 0 <= min_enc <= max_enc <= 4095')
+            if not (cal['min_enc'] <= cal['zero_pos'] <= cal['max_enc']):
+                raise ValueError(f'舵机 {servo_id} 的 zero_pos 必须落在编码器限位内')
+            self._cal[int(servo_id)] = cal
+
+    @staticmethod
+    def _raw_enc_to_rad(cal: dict, enc: int) -> float:
+        angle = (enc - cal['zero_pos']) / cal['range_enc'] * cal['range_rad']
+        return -angle if cal['reverse'] else angle
 
     def enc_to_rad(self, servo_id: int, enc: int) -> float:
-        cal = self._cal[servo_id]
-        return (enc - cal['zero_pos']) / cal['range_enc'] * cal['range_rad']
+        """编码器位置转换为逻辑角度；读回值不钳位，便于识别越界。"""
+        return self._raw_enc_to_rad(self._cal[servo_id], enc)
 
     def rad_to_enc(self, servo_id: int, rad: float) -> int:
+        """角度转换为编码器位置，并按配置方向和上下限钳位。"""
         cal = self._cal[servo_id]
-        enc = int(rad / cal['range_rad'] * cal['range_enc'] + cal['zero_pos'])
-        # 钳位到合法范围
-        return max(0, min(4095, enc))
+        min_rad = self._raw_enc_to_rad(cal, cal['min_enc'])
+        max_rad = self._raw_enc_to_rad(cal, cal['max_enc'])
+        lower_rad, upper_rad = sorted((min_rad, max_rad))
+        rad = max(lower_rad, min(upper_rad, rad))
+        signed_rad = -rad if cal['reverse'] else rad
+        enc = int(signed_rad / cal['range_rad'] * cal['range_enc'] + cal['zero_pos'])
+        return max(cal['min_enc'], min(cal['max_enc'], enc))
 
     def enc_dict_to_rad(self, enc_dict: Dict[int, Optional[int]]) -> Dict[int, Optional[float]]:
         result = {}

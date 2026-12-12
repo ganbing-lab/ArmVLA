@@ -34,22 +34,21 @@ controller_servos:
 #   range_enc = 4095，range_rad = pi/2 = 1.5708
 # 其余舵机：中位2047，待确认实际行程后填写
 servo_calibration:
-  1:  {zero_pos: 2047, range_enc: 4095, range_rad: 1.5708}  # 90deg,  0-4095
-  2:  {zero_pos: 2047, range_enc: 4095, range_rad: 1.5708}  # 90deg,  0-4095
-  3:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}  # 180deg, 1023-3071
-  4:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}  # 180deg, 1023-3071
-  5:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}  # 180deg, 1023-3071
-  6:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}  # 180deg, 1023-3071
-  7:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}  # 夹爪，待确认行程
-  # 操控臂（11/12为180度舵机，但超出+-45deg部分钳位，只用中间90度区域）
-  11: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
-  12: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
-  13: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
-  14: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
-  15: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
-  16: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
-  17: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416}
-
+  1:  {zero_pos: 2047, range_enc: 4095, range_rad: 1.5708, min_enc: 0,    max_enc: 4095, reverse: false} # J1: 约 -45°..+45°
+  2:  {zero_pos: 2047, range_enc: 4095, range_rad: 1.5708, min_enc: 0,    max_enc: 4095, reverse: true}  # J2: 方向反转
+  3:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
+  4:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
+  5:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
+  6:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
+  7:  {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 2047, max_enc: 2683, reverse: false} # 夹爪：0°..约 55.90°，不乘减速比
+  # 操控臂按实际安装方向配置；只有执行臂 ID 2 需要反向补偿。
+  11: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
+  12: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
+  13: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
+  14: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
+  15: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
+  16: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
+  17: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
 cameras:
   chest:
     device_id: 0          # cv2.VideoCapture(0)，根据实际修改
