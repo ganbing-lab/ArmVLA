@@ -48,6 +48,7 @@ class App(tk.Tk):
     PREVIEW_W = 320
     PREVIEW_H = 240
     UPDATE_MS = 100   # UI 刷新间隔（ms）
+    CAMERA_ROLES = {'chest': '胸口', 'wrist': '腕部'}
 
     def __init__(self):
         super().__init__()
@@ -142,8 +143,20 @@ class App(tk.Tk):
         sep = ttk.Separator(frm, orient='horizontal')
         sep.grid(row=3, column=0, columnspan=2, sticky='ew', padx=4, pady=4)
 
-        tk.Label(frm, text='相机（仅录制需要）', bg='#1e1e1e', fg='#888888',
-                 font=('Consolas', 9)).grid(row=4, column=0, sticky='w', padx=8)
+        tk.Label(frm, text='相机设备编号（仅录制需要）', bg='#1e1e1e', fg='#888888',
+                 font=('Consolas', 9)).grid(row=4, column=0, columnspan=2,
+                                            sticky='w', padx=8, pady=(4, 2))
+
+        # 不同机器的 OpenCV 编号可能不同，启动界面时不猜测相机对应的视角。
+        device_ids = set(range(10))
+        device_ids.update(int(self.cfg['cameras'][name]['device_id']) for name in self.CAMERA_ROLES)
+        self._camera_device_selectors = {}
+        for row, (name, label) in enumerate(self.CAMERA_ROLES.items(), start=5):
+            tk.Label(frm, text=label, bg='#1e1e1e', fg='#aaaaaa',
+                     font=('Consolas', 9)).grid(row=row, column=0, sticky='w', padx=8, pady=2)
+            selector = ttk.Combobox(frm, values=sorted(device_ids), state='readonly', width=5)
+            selector.grid(row=row, column=1, padx=8, pady=2, sticky='e')
+            self._camera_device_selectors[name] = selector
 
         self._btn_camera = tk.Button(
             frm, text='开启相机', width=12,
@@ -151,17 +164,17 @@ class App(tk.Tk):
             font=('Consolas', 10),
             command=self._on_toggle_camera
         )
-        self._btn_camera.grid(row=5, column=0, columnspan=2, padx=8, pady=4)
+        self._btn_camera.grid(row=7, column=0, columnspan=2, padx=8, pady=4)
 
         # 预览选择
         tk.Label(frm, text='预览', bg='#1e1e1e', fg='#888888',
-                 font=('Consolas', 9)).grid(row=6, column=0, sticky='w', padx=8, pady=(4,0))
-        for i, src in enumerate(['chest', 'wrist']):
-            tk.Radiobutton(frm, text=src, variable=self._preview_src, value=src,
+                 font=('Consolas', 9)).grid(row=8, column=0, sticky='w', padx=8, pady=(4,0))
+        for i, (src, label) in enumerate(self.CAMERA_ROLES.items()):
+            tk.Radiobutton(frm, text=label, variable=self._preview_src, value=src,
                            bg='#1e1e1e', fg='#cccccc', selectcolor='#2d2d2d',
                            font=('Consolas', 9),
                            activebackground='#1e1e1e').grid(
-                               row=7+i, column=0, columnspan=2, sticky='w', padx=16)
+                               row=9+i, column=0, columnspan=2, sticky='w', padx=16)
 
     def _build_center_panel(self, parent):
         source = '执行臂实际' if self.cfg['recording'].get('read_executor_feedback', True) else '指令目标'
@@ -369,18 +382,32 @@ class App(tk.Tk):
 
     def _on_toggle_camera(self):
         if self._cameras is None:
-            cameras = dual_camera_from_config(self.cfg['cameras'])
+            selection = {
+                name: selector.get() for name, selector in self._camera_device_selectors.items()
+            }
+            if not all(selection.values()):
+                messagebox.showwarning('请选择相机', '请先选择胸口和腕部的相机设备编号。')
+                return
+            if selection['chest'] == selection['wrist']:
+                messagebox.showwarning('相机选择重复', '胸口和腕部相机不能选择同一个设备编号。')
+                return
+            camera_cfg = {
+                name: {**self.cfg['cameras'][name], 'device_id': int(device_id)}
+                for name, device_id in selection.items()
+            }
+            cameras = dual_camera_from_config(camera_cfg)
             try:
                 cameras.start()
-                self._cameras = cameras
-                self._btn_camera.config(text='关闭相机', bg='#c0392b')
-                self._set_status('相机已开启；模仿仍需单独启动，录制需要相机和模仿同时运行。')
             except Exception as error:
                 try:
                     cameras.stop()
                 except Exception:
                     pass
-                messagebox.showerror('相机错误', str(error))
+                messagebox.showerror('相机错误', f'{error}\n请检查连接或改选设备编号。')
+                return
+            self._cameras = cameras
+            self._btn_camera.config(text='关闭相机', bg='#c0392b')
+            self._set_status('相机已开启。请切换胸口和腕部预览，确认两路画面。')
         else:
             error = self._stop_record()
             camera_error = None
@@ -397,6 +424,11 @@ class App(tk.Tk):
                 messagebox.showerror('录制保存失败', str(error))
             if camera_error is not None:
                 messagebox.showerror('关闭相机失败', str(camera_error))
+            elif error is None:
+                self._set_status('相机已关闭，可以重新选择设备编号。')
+        selector_state = 'readonly' if self._cameras is None else 'disabled'
+        for selector in self._camera_device_selectors.values():
+            selector.config(state=selector_state)
         self._sync_mode_controls()
 
     def _on_toggle_record(self):
@@ -491,12 +523,11 @@ class App(tk.Tk):
     def _update_preview(self):
         if not _HAS_PIL or self._cameras is None:
             return
-        if self._preview_src.get() == 'chest':
-            frame = self._cameras.chest.grab()
-        else:
-            frame = self._cameras.wrist.grab()
-
+        source = self._preview_src.get()
+        camera = self._cameras.chest if source == 'chest' else self._cameras.wrist
+        frame = camera.grab()
         if frame is None:
+            self._preview_label.config(image='', text=f'等待{self.CAMERA_ROLES[source]}相机画面')
             return
         img = cv2.cvtColor(frame.image, cv2.COLOR_BGR2RGB)
         img = cv2.resize(img, (self.PREVIEW_W, self.PREVIEW_H))
