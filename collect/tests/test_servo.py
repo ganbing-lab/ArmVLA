@@ -160,6 +160,17 @@ class TestArmServos(unittest.TestCase):
                         }))
         self.assertIsNone(arm.read_as_list())
 
+    def test_read_positions_enc_can_read_a_subset(self):
+        arm = ArmServos(
+            make_bus([response(7, 2300)]), [7, 17],
+            ServoCalibration({
+                7: {'zero_pos': 2047, 'range_enc': 2048, 'range_rad': 3.1416,
+                    'min_enc': 2047, 'max_enc': 2683},
+                17: {'zero_pos': 2047, 'range_enc': 2048, 'range_rad': 3.1416},
+            }),
+        )
+        self.assertEqual(arm.read_positions_enc([7]), {7: 2300})
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -308,7 +308,7 @@ class App(tk.Tk):
         self._connected = False
         self._mirroring = False
         self._btn_connect.config(text='连接', bg='#3a7bd5')
-        mirror_button = getattr(self, '_btn_mirror', None)
+        mirror_button = self.__dict__.get('_btn_mirror')
         if mirror_button is not None:
             mirror_button.config(text='开始模仿', bg='#27ae60', state='disabled')
         self._btn_record.config(state='disabled')
@@ -326,16 +326,16 @@ class App(tk.Tk):
 
     def _sync_mode_controls(self):
         connected = self._connected
-        mirror_button = getattr(self, '_btn_mirror', None)
-        mirroring = getattr(self, '_mirroring', False)
-        cameras = getattr(self, '_cameras', None)
+        mirror_button = self.__dict__.get('_btn_mirror')
+        mirroring = self.__dict__.get('_mirroring', False)
+        cameras = self.__dict__.get('_cameras')
         if mirror_button is not None:
             mirror_button.config(state='normal' if connected else 'disabled')
             if connected and mirroring:
                 mirror_button.config(text='停止模仿', bg='#c0392b')
             else:
                 mirror_button.config(text='开始模仿', bg='#27ae60')
-        recorder = getattr(self, '_recorder', None)
+        recorder = self.__dict__.get('_recorder')
         can_record = connected and mirroring and cameras is not None
         recording = recorder is not None and recorder.is_recording
         self._btn_record.config(state='normal' if can_record or recording else 'disabled')

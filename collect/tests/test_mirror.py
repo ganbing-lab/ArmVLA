@@ -15,6 +15,15 @@ class FakeArm:
         self.read_count = 0
         self.feedback_timeouts = []
         self.fail = False
+        self.enc = {servo_id: 2047 for servo_id in self.ids}
+        self.cal = FakeCalibration(self)
+
+    def read_positions_enc(self, servo_ids=None, *, timeout=0.05):
+        self.read_count += 1
+        ids = self.ids if servo_ids is None else servo_ids
+        if self.fail:
+            return {servo_id: None for servo_id in ids}
+        return {servo_id: self.enc.get(servo_id, 2047) for servo_id in ids}
 
     def read_positions_rad(self):
         self.read_count += 1
@@ -31,6 +40,28 @@ class FakeArm:
 
     def write_positions_rad(self, rad_dict, speed=500):
         self.written.append(dict(rad_dict))
+
+
+class FakeCalibration:
+    def __init__(self, arm):
+        self.arm = arm
+
+    def enc_dict_to_rad(self, enc):
+        return {
+            servo_id: None if value is None else self.arm.rad.get(servo_id, 0.0)
+            for servo_id, value in enc.items()
+        }
+
+    def encoder_limits(self, servo_id):
+        return (2047, 2683) if servo_id == 7 else (1023, 3071)
+
+    def angle_limits_rad(self, servo_id):
+        return (0.0, 1.0) if servo_id == 7 else (-1.0, 1.0)
+
+    def enc_to_rad(self, servo_id, enc):
+        if servo_id == 7:
+            return (enc - 2047) / 636
+        return self.arm.rad.get(servo_id, 0.0)
 
 
 def make_mirror(read_feedback=True, paused=False):
@@ -75,6 +106,60 @@ class TestMapping(unittest.TestCase):
         controller.rad = {11: 0.0, 12: 1.0}   # 12 无钳位
         mirror._tick()
         self.assertEqual(executor.written[-1][2], 1.0)
+
+
+class TestIncrementalGripper(unittest.TestCase):
+    def make_gripper_mirror(self, initial_knob=4095, initial_gripper=2300):
+        controller = FakeArm(list(range(11, 18)))
+        executor = FakeArm(list(range(1, 8)))
+        controller.enc[17] = initial_knob
+        executor.enc[7] = initial_gripper
+        mirror = MirrorController(
+            executor, controller, {sid: sid - 10 for sid in range(11, 17)},
+            read_feedback=False,
+            gripper_control={
+                'controller_servo_id': 17,
+                'executor_servo_id': 7,
+                'increasing_opens': True,
+                'controller_counts_per_turn': 4096,
+            },
+        )
+        return mirror, controller, executor
+
+    def test_encoder_wrap_4095_to_zero_is_one_positive_step(self):
+        mirror, controller, _ = self.make_gripper_mirror()
+        mirror._tick()
+        controller.enc[17] = 0
+        mirror._tick()
+        self.assertAlmostEqual(mirror._gripper_target_enc, 2300 + 636 / 4096)
+
+    def test_encoder_wrap_zero_to_4095_is_one_negative_step(self):
+        mirror, controller, _ = self.make_gripper_mirror(initial_knob=0)
+        mirror._tick()
+        controller.enc[17] = 4095
+        mirror._tick()
+        self.assertAlmostEqual(mirror._gripper_target_enc, 2300 - 636 / 4096)
+
+    def test_full_turn_opens_once_then_saturates_until_reversed(self):
+        mirror, controller, _ = self.make_gripper_mirror(initial_knob=0)
+        mirror.pause()
+        mirror._tick()
+        for encoder in range(1, 4096):
+            controller.enc[17] = encoder
+            mirror._tick()
+        controller.enc[17] = 0
+        mirror._tick()
+        self.assertEqual(mirror._gripper_target_enc, 2683)
+
+        for encoder in range(1, 4096):
+            controller.enc[17] = encoder
+            mirror._tick()
+        controller.enc[17] = 0
+        mirror._tick()
+        self.assertEqual(mirror._gripper_target_enc, 2683)
+        controller.enc[17] = 4095
+        mirror._tick()
+        self.assertAlmostEqual(mirror._gripper_target_enc, 2683 - 636 / 4096)
 
 
 class TestFeedback(unittest.TestCase):

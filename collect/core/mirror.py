@@ -69,6 +69,8 @@ class MirrorController:
         # 执行臂实际位置（编码器回读）
         self._last_actual_rad: Optional[List[float]] = None
         self._last_actual_ts: float = 0.0
+        self._last_gripper_knob_enc: Optional[int] = None
+        self._gripper_target_enc: Optional[float] = None
 
     # ------------------------------------------------------------------
     # 公开属性
@@ -131,6 +133,8 @@ class MirrorController:
         """启动镜像线程（操控臂已扭矩关闭，执行臂已扭矩开启）"""
         if self._running:
             return
+        self._last_gripper_knob_enc = None
+        self._gripper_target_enc = None
         self._running = True
         self._paused  = False
         self._thread  = threading.Thread(target=self._loop, daemon=True, name='mirror')
@@ -174,9 +178,11 @@ class MirrorController:
     def _tick(self, deadline: Optional[float] = None):
         if deadline is None:
             deadline = time.perf_counter() + self.interval
-        # 1. 读操控臂角度；失败时仍然尝试回读执行臂，避免录制中断
-        ctrl_rad = self.controller_arm.read_positions_rad()
+        # Keep raw encoder counts so circular knob wrap can be treated as a delta.
+        ctrl_enc = self.controller_arm.read_positions_enc()
+        ctrl_rad = self.controller_arm.cal.enc_dict_to_rad(ctrl_enc)
         if not any(v is None for v in ctrl_rad.values()):
+            self._update_gripper_target(ctrl_enc)
             self._apply_mirror(ctrl_rad)
 
         # 2. 回读执行臂实际位置（录制/界面使用）
@@ -189,6 +195,40 @@ class MirrorController:
                 with self._lock:
                     self._last_actual_rad = actual
                     self._last_actual_ts = ts
+
+    def _update_gripper_target(self, ctrl_enc: Dict[int, Optional[int]]):
+        if not self.gripper_control:
+            return
+
+        knob_id = int(self.gripper_control['controller_servo_id'])
+        gripper_id = int(self.gripper_control['executor_servo_id'])
+        knob_enc = ctrl_enc.get(knob_id)
+        if knob_enc is None:
+            return
+
+        min_enc, max_enc = self.executor_arm.cal.encoder_limits(gripper_id)
+        if self._gripper_target_enc is None:
+            current = self.executor_arm.read_positions_enc([gripper_id]).get(gripper_id)
+            if current is None:
+                return
+            self._gripper_target_enc = float(max(min_enc, min(max_enc, current)))
+            self._last_gripper_knob_enc = knob_enc
+            return
+
+        delta = knob_enc - self._last_gripper_knob_enc
+        self._last_gripper_knob_enc = knob_enc
+        if delta > 2048:
+            delta -= 4096
+        elif delta < -2048:
+            delta += 4096
+
+        counts_per_turn = int(self.gripper_control.get('controller_counts_per_turn', 4096))
+        if counts_per_turn <= 0:
+            raise ValueError('controller_counts_per_turn must be positive')
+        direction = 1.0 if self.gripper_control.get('increasing_opens', True) else -1.0
+        gripper_span = max_enc - min_enc
+        target = self._gripper_target_enc + direction * delta * gripper_span / counts_per_turn
+        self._gripper_target_enc = float(max(min_enc, min(max_enc, target)))
 
     def _apply_mirror(self, ctrl_rad: Dict[int, Optional[float]]):
         """按 mirror_map 映射、钳位，并写执行臂"""
@@ -203,20 +243,13 @@ class MirrorController:
                 val = max(lo, min(hi, val))
             exec_target[exec_id] = val
 
-        # 夹爪旋钮独立于关节一一映射：旋钮位置递增时夹爪张开。
+        # Apply the accumulated knob delta, not its absolute encoder position.
         if self.gripper_control:
-            ctrl_id = int(self.gripper_control['controller_servo_id'])
             exec_id = int(self.gripper_control['executor_servo_id'])
-            value = ctrl_rad.get(ctrl_id)
-            if value is not None:
-                ctrl_min, ctrl_max = self.controller_arm.cal.angle_limits_rad(ctrl_id)
-                grip_min, grip_max = self.executor_arm.cal.angle_limits_rad(exec_id)
-                span = ctrl_max - ctrl_min
-                fraction = 0.0 if span <= 0 else (value - ctrl_min) / span
-                fraction = max(0.0, min(1.0, fraction))
-                if not self.gripper_control.get('increasing_opens', True):
-                    fraction = 1.0 - fraction
-                exec_target[exec_id] = grip_min + fraction * (grip_max - grip_min)
+            if self._gripper_target_enc is not None:
+                exec_target[exec_id] = self.executor_arm.cal.enc_to_rad(
+                    exec_id, round(self._gripper_target_enc)
+                )
 
         # 更新指令目标（按 executor_arm.ids 顺序）
         ordered = [exec_target.get(sid) for sid in self.executor_arm.ids]

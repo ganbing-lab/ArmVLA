@@ -195,6 +195,11 @@ class ServoCalibration:
         angle = (enc - cal['zero_pos']) / cal['range_enc'] * cal['range_rad']
         return -angle if cal['reverse'] else angle
 
+    def encoder_limits(self, servo_id: int) -> Tuple[int, int]:
+        """Return the configured inclusive encoder limits."""
+        cal = self._cal[servo_id]
+        return cal['min_enc'], cal['max_enc']
+
     def angle_limits_rad(self, servo_id: int) -> Tuple[float, float]:
         """返回编码器上下限对应的逻辑角度上下限（升序）。"""
         cal = self._cal[servo_id]
@@ -264,9 +269,22 @@ class ArmServos:
             failed_ids = ', '.join(str(sid) for sid, _ in failures)
             raise RuntimeError(f'无法关闭舵机 {failed_ids} 的扭矩: {failures[0][1]}') from failures[0][1]
 
+    def read_positions_enc(
+        self,
+        servo_ids: Optional[List[int]] = None,
+        *,
+        timeout: float = 0.05,
+    ) -> Dict[int, Optional[int]]:
+        """Read raw encoder positions for the arm or a subset of its servos."""
+        ids = self.ids if servo_ids is None else list(servo_ids)
+        unknown = set(ids) - set(self.ids)
+        if unknown:
+            raise ValueError(f"Servo IDs do not belong to this arm: {sorted(unknown)}")
+        return self.bus.sync_read_positions(ids, timeout=timeout)
+
     def read_positions_rad(self, *, timeout: float = 0.05) -> Dict[int, Optional[float]]:
-        """读取所有关节角度，返回 {servo_id: rad}"""
-        enc = self.bus.sync_read_positions(self.ids, timeout=timeout)
+        """Read calibrated joint angles in radians."""
+        enc = self.read_positions_enc(timeout=timeout)
         return self.cal.enc_dict_to_rad(enc)
 
     def write_positions_rad(self, rad_dict: Dict[int, float], speed: int = 500):

@@ -23,12 +23,14 @@ controller_servos:
     15: 5
     16: 6
 
-# 17号为夹爪旋钮：从编码器下限转向上限，夹爪由闭合逐渐张开。
+# 17号为循环增量旋钮：4095->0按+1计，0->4095按-1计。
+# 每4096个净增量走完夹爪一次全行程；到限位后继续转动不再累加越界。
 # 夹爪开合范围由舵机7的 min_enc/max_enc 限定。
 gripper_control:
   controller_servo_id: 17
   executor_servo_id: 7
   increasing_opens: true
+  controller_counts_per_turn: 4096
 
 # 各关节的编码器→弧度换算参数
 # zero_pos: 中位编码器值
