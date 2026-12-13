@@ -149,7 +149,11 @@ class App(tk.Tk):
 
         # 不同机器的 OpenCV 编号可能不同，启动界面时不猜测相机对应的视角。
         device_ids = set(range(10))
-        device_ids.update(int(self.cfg['cameras'][name]['device_id']) for name in self.CAMERA_ROLES)
+        camera_defaults = self.cfg.get('cameras') or {}
+        for name in self.CAMERA_ROLES:
+            device_id = (camera_defaults.get(name) or {}).get('device_id')
+            if isinstance(device_id, int) and device_id >= 0:
+                device_ids.add(device_id)
         self._camera_device_selectors = {}
         for row, (name, label) in enumerate(self.CAMERA_ROLES.items(), start=5):
             tk.Label(frm, text=label, bg='#1e1e1e', fg='#aaaaaa',
@@ -196,14 +200,14 @@ class App(tk.Tk):
                             fg='#cccccc', font=('Consolas', 10), bd=1, relief='solid')
         frm.pack(side='left', fill='both', expand=True)
 
+        preview = tk.Frame(frm, width=self.PREVIEW_W, height=self.PREVIEW_H)
+        preview.pack(padx=8, pady=8)
+        preview.pack_propagate(False)
         self._preview_label = tk.Label(
-            frm, bg='#111111',
-            width=self.PREVIEW_W, height=self.PREVIEW_H
+            preview, text='相机未开启', bg='#111111', fg='#888888',
+            font=('Consolas', 11), bd=0, padx=0, pady=0,
         )
-        self._preview_label.pack(padx=8, pady=8)
-        # 占位文字
-        self._preview_label.config(text='相机未开启', fg='#555555',
-                                   font=('Consolas', 11))
+        self._preview_label.pack(fill='both', expand=True)
 
     def _build_bottom_bar(self):
         bar = tk.Frame(self, bg='#2d2d2d', pady=6)
@@ -391,11 +395,15 @@ class App(tk.Tk):
             if selection['chest'] == selection['wrist']:
                 messagebox.showwarning('相机选择重复', '胸口和腕部相机不能选择同一个设备编号。')
                 return
-            camera_cfg = {
-                name: {**self.cfg['cameras'][name], 'device_id': int(device_id)}
-                for name, device_id in selection.items()
-            }
-            cameras = dual_camera_from_config(camera_cfg)
+            try:
+                camera_cfg = {
+                    name: {**self.cfg['cameras'][name], 'device_id': int(device_id)}
+                    for name, device_id in selection.items()
+                }
+                cameras = dual_camera_from_config(camera_cfg)
+            except (KeyError, TypeError, ValueError) as error:
+                messagebox.showerror('相机配置错误', f'请检查相机配置（{error}）。')
+                return
             try:
                 cameras.start()
             except Exception as error:
@@ -418,8 +426,7 @@ class App(tk.Tk):
             finally:
                 self._cameras = None
                 self._btn_camera.config(text='开启相机', bg='#444444')
-                self._preview_label.config(image='', text='相机未开启',
-                                           fg='#555555', font=('Consolas', 11))
+                self._preview_label.config(image='', text='相机未开启')
             if error is not None:
                 messagebox.showerror('录制保存失败', str(error))
             if camera_error is not None:

@@ -65,6 +65,16 @@ class TestCameraDeviceSelection(unittest.TestCase):
 
     @patch('collect.ui.app.dual_camera_from_config')
     @patch('collect.ui.app.messagebox.showerror')
+    def test_missing_camera_config_is_reported_only_when_opening(self, dialog, make_cameras):
+        del self.app.cfg['cameras']
+        self.app._on_toggle_camera()
+
+        make_cameras.assert_not_called()
+        dialog.assert_called_once()
+        self.assertIsNone(self.app._cameras)
+
+    @patch('collect.ui.app.dual_camera_from_config')
+    @patch('collect.ui.app.messagebox.showerror')
     def test_start_error_releases_cameras_and_allows_retry(self, dialog, make_cameras):
         cameras = make_cameras.return_value
         cameras.start.side_effect = RuntimeError('device 2 busy')
