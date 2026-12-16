@@ -182,7 +182,7 @@ class Camera:
     ):
         """开始录制到 mp4，可选写逐帧时间戳 sidecar"""
         with self._write_lock, ExitStack() as cleanup:
-            if self._writer is not None:
+            if self._writer is not None or self._ts_file is not None:
                 raise RuntimeError(f'[camera:{self.cfg.name}] 请先结束本次录制')
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
             writer = cv2.VideoWriter(path, fourcc, self.cfg.fps, (self.cfg.width, self.cfg.height))
@@ -233,16 +233,30 @@ class Camera:
             raise TimeoutError(f'{self.cfg.name} 写帧未结束，请重试停止')
         try:
             self._recording = False
-            writer, ts_file = self._writer, self._ts_file
-            if writer is None:
+            if self._writer is None and self._ts_file is None:
                 return False
-            self._writer = self._ts_file = self._ts_writer = None
-            try:
-                writer.release()
-            finally:
-                if ts_file is not None:
-                    ts_file.close()
-
+            errors = []
+            if self._writer is not None:
+                try:
+                    self._writer.release()
+                except Exception as exc:
+                    errors.append(f'{self.cfg.name} 视频封装失败: {exc}')
+                else:
+                    self._writer = None
+            if self._ts_file is not None:
+                try:
+                    self._ts_file.close()
+                except Exception as exc:
+                    errors.append(f'{self.cfg.name} 时间戳文件关闭失败: {exc}')
+                    if self._ts_file.closed:
+                        self._ts_file = self._ts_writer = None
+                else:
+                    self._ts_file = self._ts_writer = None
+            if errors:
+                failure = RuntimeError(errors[0])
+                for detail in errors[1:]:
+                    failure.add_note(detail)
+                raise failure
             return True
         finally:
             self._write_lock.release()
@@ -339,11 +353,13 @@ class DualCamera:
             try:
                 camera._validate_video()
             except Exception as exc:
-                errors.append(exc)
+                errors.append(RuntimeError(f'{camera.cfg.name} 视频校验失败: {exc}'))
         if errors:
             first, *others = errors
             for error in others:
                 first.add_note(str(error))
+                for detail in getattr(error, '__notes__', []):
+                    first.add_note(detail)
             raise first
 
     @property
@@ -352,7 +368,8 @@ class DualCamera:
 
     @property
     def pending_writes(self) -> bool:
-        return any(cam._writer is not None for cam in (self.chest, self.wrist))
+        return any(cam._writer is not None or cam._ts_file is not None
+                   for cam in (self.chest, self.wrist))
 
     @property
     def recording_error(self):

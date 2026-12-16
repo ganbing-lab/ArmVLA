@@ -1,4 +1,5 @@
 import csv
+import errno
 import json
 import shutil
 import threading
@@ -299,3 +300,25 @@ class TestReliability(unittest.TestCase):
             rec.stop()
         self.assertFalse(rec.pending_shutdown or cameras.pending_writes)
         self.assertEqual(json.loads(path.read_text(encoding='utf8'))['reason'], report['reason'])
+
+    def test_identical_disk_errors_keep_camera_and_operation(self):
+        cameras = DualCamera(*(CameraConfig(name, i, 64, 48, 30)
+                               for i, name in enumerate(('chest', 'wrist'))))
+        rec = EpisodeRecorder(self.mirror, cameras, self.root)
+        with patch('collect.core.camera.cv2.VideoWriter', side_effect=[Mock(), Mock()]):
+            rec.start()
+        for camera in (cameras.chest, cameras.wrist):
+            camera._ts_file.close()
+            camera._ts_file = Mock(closed=False)
+            camera._ts_file.close.side_effect = [OSError(errno.ENOSPC, 'disk full'), None]
+        with self.assertRaisesRegex(RuntimeError, 'chest.*时间戳.*disk full'):
+            rec.stop()
+        self.assertTrue(rec.pending_shutdown)
+        path = Path(rec.last_episode_dir) / 'quality.json'
+        report = json.loads(path.read_text(encoding='utf8'))
+        self.assertRegex(report['reason'], 'chest.*时间戳.*disk full')
+        self.assertRegex(report['secondary_errors'][0], 'wrist.*时间戳.*disk full')
+        with self.assertRaisesRegex(RuntimeError, 'chest'):
+            rec.stop()
+        self.assertFalse(rec.pending_shutdown or cameras.pending_writes)
+        self.assertFalse(path.with_name('meta.json').exists())
