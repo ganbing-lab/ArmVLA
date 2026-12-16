@@ -72,11 +72,12 @@ class TestReliability(unittest.TestCase):
             self.assertTrue(report['errors'])
         self.assertTrue(inspect_streams(full[:70] + full[90:], {'chest': full}, 10, 30, {})['errors'])
 
-    def record(self, wrist_count):
+    def record(self, wrist_count, fps=30):
         config = load_config()
         config['controller_servos']['ids'] = self.mirror.controller_arm.ids
         config['executor_servos']['joint_names'][0] = 'base'
-        rec = EpisodeRecorder(self.mirror, FakeCameras(300, wrist_count), self.root, config=config)
+        config['recording']['fps'] = fps
+        rec = EpisodeRecorder(self.mirror, FakeCameras(300, wrist_count), self.root, fps=fps, config=config)
         with patch('collect.core.recorder.time', wraps=time) as clock:
             clock.perf_counter.return_value = 100
             rec.start()
@@ -150,11 +151,16 @@ class TestReliability(unittest.TestCase):
             with self.assertRaisesRegex(OSError, 'pause failure'):
                 rec.start()
         self.assertTrue(rec.pending_shutdown)
+        report_path = Path(rec.last_episode_dir) / 'quality.json'
+        report = json.loads(report_path.read_text(encoding='utf8'))
+        self.assertIn('cannot start', report['reason'])
+        self.assertIn('pause failure', report['secondary_errors'])
         with self.assertRaises(RuntimeError):
             rec.start()
         with self.assertRaisesRegex(RuntimeError, 'cannot start'):
             rec.stop()
         self.assertFalse(rec.pending_shutdown)
+        self.assertEqual(report, json.loads(report_path.read_text(encoding='utf8')))
         self.assertTrue(rec._csv_file.closed and rec._motion.closed)
         self.assertTrue(cameras.chest.stopped and cameras.wrist.stopped)
         self.assertFalse((Path(rec.last_episode_dir) / 'meta.json').exists())
@@ -250,3 +256,24 @@ class TestReliability(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_commands(ep, times)
                 rows[2][column] = .1
+
+    def test_report_failure_does_not_mask_first_error(self):
+        rec = EpisodeRecorder(self.mirror, FakeCameras(), self.root)
+        rec.start()
+        rec.invalid_reason = 'lost connection'
+        with patch('collect.core.recorder.save_json', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(RuntimeError, 'lost connection') as caught:
+                rec.stop()
+        self.assertIn('disk full', ' '.join(caught.exception.__notes__))
+        self.assertFalse((Path(rec.last_episode_dir) / 'meta.json').exists())
+
+    def test_training_grid_defaults_to_accepted_rate(self):
+        from train.convert.align import training_rows
+        ep = self.record(300, fps=25)
+        rows = list(training_rows(ep))
+        report = json.loads((ep / 'quality.json').read_text(encoding='utf8'))
+        self.assertEqual(report['training_rows'], len(rows))
+        self.assertAlmostEqual(rows[1]['timestamp'] - rows[0]['timestamp'], .04)
+        self.assertGreater(len(list(training_rows(ep, fps=30))), len(rows))
+        with self.assertRaisesRegex(ValueError, '没有可用'):
+            list(training_rows(ep, fps=.05))

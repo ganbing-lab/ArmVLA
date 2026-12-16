@@ -62,6 +62,7 @@ class EpisodeRecorder:
         self.interval   = 1.0 / fps
 
         self.invalid_reason = None
+        self._report = {}
         self._pending = False
         self._video_frozen = False
         self._recording   = False
@@ -183,8 +184,9 @@ class EpisodeRecorder:
             self._pending = opening_video and getattr(self.cameras, 'pending_writes', False) is True
             try:
                 self._close_tables()
-            finally:
-                self._save_failure(self.invalid_reason)
+            except Exception as cleanup:
+                exc.add_note(f'关闭采样文件失败: {cleanup}')
+            self._save_failure(exc)
             raise
 
         # 启动录制线程
@@ -200,9 +202,22 @@ class EpisodeRecorder:
             self.stop()
             raise
 
-    def _save_failure(self, reason):
-        save_json(self._episode_dir, 'quality.json',
-                  {**getattr(self, '_report', {}), 'valid': False, 'reason': reason})
+    def _save_failure(self, exc):
+        # Preserve the first cause across cleanup failures and stop retries.
+        self.invalid_reason = self.invalid_reason or str(exc) or type(exc).__name__
+        secondary = self._report.setdefault('secondary_errors', [])
+        for detail in (str(exc), *getattr(exc, '__notes__', [])):
+            if detail and detail not in self.invalid_reason and detail not in secondary:
+                secondary.append(detail)
+        if self.invalid_reason != str(exc):
+            exc.add_note(f'首发故障: {self.invalid_reason}')
+        try:
+            save_json(self._episode_dir, 'quality.json',
+                      {**self._report, 'valid': False, 'reason': self.invalid_reason})
+        except Exception as report_error:
+            detail = f'写入质量报告失败: {report_error}'
+            secondary.append(detail)
+            exc.add_note(detail)
 
     def _close_tables(self):
         try:
@@ -231,8 +246,7 @@ class EpisodeRecorder:
             self.freeze()
             self._finish()
         except Exception as exc:
-            self.invalid_reason = self.invalid_reason or str(exc)
-            self._save_failure(str(exc))
+            self._save_failure(exc)
             raise
 
     @property
@@ -249,15 +263,24 @@ class EpisodeRecorder:
         if self._thread:
             self._thread.join(timeout=3.0)
             if self._thread.is_alive():
-                self.invalid_reason = '写盘线程停止超时'
+                self.invalid_reason = self.invalid_reason or '写盘线程停止超时'
                 self.cameras.stop_recording()
                 raise TimeoutError(self.invalid_reason)
             self._thread = None
+        if self._sample_error:
+            self.invalid_reason = self.invalid_reason or f'关节数据写入失败: {self._sample_error}'
         try:
             self.cameras.stop_recording()
+        except Exception as exc:
+            try:
+                self._close_tables()
+            except Exception as cleanup:
+                exc.add_note(f'关闭采样文件失败: {cleanup}')
+            raise
+        else:
+            self._close_tables()
         finally:
             self._pending = getattr(self.cameras, 'pending_writes', False) is True
-            self._close_tables()
         if self._sample_error:
             raise RuntimeError(f'关节数据写入失败: {self._sample_error}') from self._sample_error
         if self.invalid_reason or getattr(self.mirror, 'fault', None):

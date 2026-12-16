@@ -315,9 +315,11 @@ class DualCamera:
             self.wrist.start_recording(
                 wrist_path, timestamps_path_for(wrist_path), start_epoch
             )
-        except Exception:
-            # 腕部相机失败时回滚胸口相机，避免留下只有一路的录制
-            self.chest.stop_recording(validate=False)
+        except Exception as exc:
+            try:
+                self.chest.stop_recording(validate=False)
+            except Exception as cleanup:
+                exc.add_note(f'胸口相机回滚失败: {cleanup}')
             raise
 
     def pause_recording(self):

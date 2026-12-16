@@ -32,7 +32,7 @@ try:
 except ImportError:
     _HAS_PIL = False
 
-from collect.services.session import SaveJob, release_devices
+from collect.services.session import RecordingJob, release_devices
 from collect.config import CONFIG_PATH, load_config, resolve_dataset_dir
 from collect.core.servo import load_from_config
 from collect.core.mirror import MirrorController
@@ -73,7 +73,7 @@ class App(tk.Tk):
         self._camera_start_result = SimpleQueue()
         self._camera_start_thread = None
         self._closing = False
-        self._save_job: Optional[SaveJob] = None
+        self._record_job: Optional[RecordingJob] = None
         self._close_after_save = False
         self._close_error = None
         self._recorder: Optional[EpisodeRecorder] = None
@@ -358,11 +358,14 @@ class App(tk.Tk):
         recorder = self.__dict__.get('_recorder')
         can_record = connected and mirroring and cameras is not None
         recording = recorder is not None
-        enabled = (can_record or recording) and not self._save_job and not self._closing
+        enabled = (can_record or recording) and not self._record_job and not self._closing
         self._btn_record.config(state='normal' if enabled else 'disabled')
 
     def _on_toggle_mirror(self):
         if self._closing:
+            return
+        if not self._mirroring and self._recorder:
+            messagebox.showwarning('正在收尾', '请先等待录制停止或重试停止。')
             return
         if not self._connected or self._mirror is None:
             messagebox.showwarning('未连接', '请先连接串口。')
@@ -441,7 +444,7 @@ class App(tk.Tk):
         else:
             error = self._stop_record()
             if self._recorder:
-                self._close_after_save = self._save_job is not None
+                self._close_after_save = self._record_job is not None
                 if error:
                     messagebox.showerror('请重试停止录制', str(error))
                 return
@@ -515,7 +518,7 @@ class App(tk.Tk):
         self._sync_mode_controls()
 
     def _on_toggle_record(self):
-        if self._closing or self._save_job:
+        if self._closing or self._record_job:
             return
         if self._recorder:
             error = self._stop_record()
@@ -550,40 +553,55 @@ class App(tk.Tk):
                 output_dir=resolve_dataset_dir(self.cfg, CONFIG_PATH),
                 fps=self.cfg['recording']['fps'],
             )
-            self._recorder.start(language=lang, task=self._task.get().strip())
+            job = RecordingJob(self._recorder, start_options={
+                'language': lang, 'task': self._task.get().strip()})
+            job.start()
         except Exception as e:
-            if self._recorder and self._recorder.pending_shutdown:
-                self._btn_record.config(text='重试停止', state='normal')
-            else:
-                self._recorder = None
+            self._recorder = None
             messagebox.showerror('录制启动失败', str(e))
             return
-        self._btn_record.config(text='[] 停止录制', bg='#c0392b', state='normal')
-        self._rec_state.set('[*] 录制中')
+        self._record_job = job
+        self._btn_record.config(text='正在启动…', state='disabled')
+        self._rec_state.set('准备录制')
 
     def _stop_record(self):
         recorder = self._recorder
-        if recorder is None or self._save_job is not None:
+        if self._record_job is not None:
+            self._record_job.stop_requested = True
+            return None
+        if recorder is None:
             return None
         try:
             recorder.freeze()
-            job = SaveJob(recorder)
+            job = RecordingJob(recorder)
             job.start()
         except Exception as exc:
-            recorder.invalid_reason = str(exc)
+            recorder.invalid_reason = recorder.invalid_reason or str(exc)
             self._btn_record.config(text='重试停止', state='normal')
             return exc
-        self._save_job = job
+        self._record_job = job
         self._rec_state.set('正在保存和校验')
         self._btn_record.config(text='保存中…', state='disabled')
         return None
 
-    def _finish_save(self):
-        job = self._save_job
+    def _finish_record_job(self):
+        job = self._record_job
         if job is None or job.is_alive():
             return
         job.join()
-        self._save_job = None
+        self._record_job = None
+        starting = job.start_options is not None
+        if starting and not job.error:
+            if job.stop_requested:
+                job.recorder.invalid_reason = job.recorder.invalid_reason or '录制启动期间已请求停止'
+                error = self._stop_record()
+                if error:
+                    self._closing = False
+                    messagebox.showerror('停止失败，请重试', str(error))
+            else:
+                self._btn_record.config(text='[] 停止录制', bg='#c0392b', state='normal')
+                self._rec_state.set('[*] 录制中')
+            return
         close_cameras, self._close_after_save = self._close_after_save, False
         if job.error and job.recorder.pending_shutdown is True:
             self._closing = False
@@ -601,10 +619,11 @@ class App(tk.Tk):
             if close_cameras and not self._closing:
                 self._on_toggle_camera()
         if job.error:
+            details = '\n'.join([str(job.error), *getattr(job.error, '__notes__', [])])
             if self._closing:
-                self._close_error = job.error
+                self._close_error = details
             else:
-                messagebox.showerror('录制保存失败', str(job.error))
+                messagebox.showerror('录制启动失败' if starting else '录制保存失败', details)
 
     # ------------------------------------------------------------------
     # 定时刷新
@@ -635,7 +654,7 @@ class App(tk.Tk):
             elif self._recorder and self._recorder.is_recording and self._recorder.recording_error:
                 self._fault(self._recorder.recording_error)
         self._finish_camera_start()
-        self._finish_save()
+        self._finish_record_job()
         if self._closing and self._finish_close():
             return
         self._update_joints()
@@ -710,7 +729,7 @@ class App(tk.Tk):
         self._finish_close()
 
     def _finish_close(self):
-        if self._camera_starting or self._save_job:
+        if self._camera_starting or self._record_job:
             self._set_status('等待相机或录制线程结束，窗口将在资源释放后关闭。')
             return False
         if self._cameras:

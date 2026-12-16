@@ -47,7 +47,7 @@ __all__ = [
 ]
 
 
-def training_rows(ep_dir, fps=30):
+def training_rows(ep_dir, fps=None):
     """Resample v2 observations and select an absolute command one step ahead."""
     root = Path(ep_dir)
     meta = json.loads((root / 'meta.json').read_text(encoding='utf8'))
@@ -64,7 +64,13 @@ def training_rows(ep_dir, fps=30):
     if len(joints) != meta['num_frames'] or any(
             len(times) != meta['frame_counts'][name] for name, times in cameras.items()):
         raise ValueError('采样数量与元数据不一致')
+    if fps is None:
+        fps = meta['fps']
+    emitted = False
     for t, state, action, frames in training_indices(joint_ts, commands, cameras, fps):
+        emitted = True
         yield dict(timestamp=t, state=joints[state], action=targets[action],
                    action_timestamp=commands[action], state_timestamp=joint_ts[state],
                    frames=frames)
+    if not emitted:
+        raise ValueError(f'{fps} Hz 下没有可用训练样本')

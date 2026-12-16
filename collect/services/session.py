@@ -58,16 +58,22 @@ def release_devices(mirror, executor, controller, bus):
     return errors
 
 
-class SaveJob(Thread):
-    """Keep slow flushing, video decoding and validation off the Tk thread."""
+class RecordingJob(Thread):
+    """Own one start (including rollback) or save operation outside Tk."""
 
-    def __init__(self, recorder):
-        super().__init__(name='episode-save', daemon=True)
+    def __init__(self, recorder, *, start_options=None):
+        super().__init__(name='episode-start' if start_options is not None else 'episode-save',
+                         daemon=True)
         self.recorder = recorder
+        self.start_options = start_options
+        self.stop_requested = False
         self.error = None
 
     def run(self):
         try:
-            self.recorder.stop()
+            if self.start_options is not None:
+                self.recorder.start(**self.start_options)
+            else:
+                self.recorder.stop()
         except Exception as exc:
             self.error = exc

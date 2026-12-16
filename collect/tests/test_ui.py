@@ -28,7 +28,7 @@ class TestCameraDeviceSelection(unittest.TestCase):
         self.app._cameras = self.app._recorder = None
         self.app._camera_starting = False
         self.app._camera_start_result = SimpleQueue()
-        self.app._save_job = self.app._close_error = None
+        self.app._record_job = self.app._close_error = None
         self.app._close_after_save = False
         self.app._camera_starting = False
         self.app._camera_start_thread = None
@@ -136,7 +136,7 @@ class TestConnectionCleanup(unittest.TestCase):
     def setUp(self):
         self.app = object.__new__(App)
         self.app._connected = False
-        self.app._save_job = self.app._close_error = None
+        self.app._record_job = self.app._close_error = None
         self.app._close_after_save = False
         self.app._camera_starting = False
         self.app._camera_start_result = SimpleQueue()
@@ -155,17 +155,17 @@ class TestConnectionCleanup(unittest.TestCase):
         self.app._frame_var = Mock()
         self.app._episode_list = Mock()
 
-    def finish_save(self):
-        self.app._save_job.join(timeout=2)
-        self.assertFalse(self.app._save_job.is_alive())
-        self.app._finish_save()
+    def finish_job(self):
+        self.app._record_job.join(timeout=2)
+        self.assertFalse(self.app._record_job.is_alive())
+        self.app._finish_record_job()
 
     @patch('collect.ui.app.messagebox.showerror')
     def test_secondary_disk_error_cannot_drop_an_unjoined_writer(self, dialog):
         recorder = self.app._recorder = Mock(pending_shutdown=True)
         recorder.stop.side_effect = OSError('quality report failed')
         self.app._stop_record()
-        self.finish_save()
+        self.finish_job()
         dialog.assert_called_once()
         self.assertIs(self.app._recorder, recorder)
 
@@ -190,7 +190,7 @@ class TestConnectionCleanup(unittest.TestCase):
         effects.recorder.stop.side_effect = OSError('cannot save video')
         effects.attach_mock(dialog, 'dialog')
         app._disconnect()
-        self.finish_save()
+        self.finish_job()
         self.assertEqual([item[0] for item in effects.mock_calls], [
             'mirror.stop', 'executor.disable_torque', 'bus.close', 'recorder.freeze', 'recorder.stop', 'dialog',
         ])
@@ -228,7 +228,7 @@ class TestConnectionCleanup(unittest.TestCase):
         effects.attach_mock(dialog, 'dialog')
         app._on_close()
         app.destroy.assert_not_called()
-        self.finish_save()
+        self.finish_job()
         self.assertTrue(app._finish_close())
         self.assertEqual([item[0] for item in effects.mock_calls], [
             'mirror.stop', 'executor.disable_torque', 'bus.close', 'recorder.freeze', 'recorder.stop',
@@ -242,13 +242,13 @@ class TestConnectionCleanup(unittest.TestCase):
         recorder.stop.side_effect = lambda: release.wait(2)
         try:
             app._stop_record()
-            self.assertTrue(app._save_job.is_alive())
+            self.assertTrue(app._record_job.is_alive())
             app._stop_record()
-            app._finish_save()
+            app._finish_record_job()
             self.assertIs(app._recorder, recorder)
         finally:
             release.set()
-            self.finish_save()
+            self.finish_job()
         recorder.stop.assert_called_once()
         self.assertIsNone(app._recorder)
 
@@ -317,7 +317,75 @@ class TestConnectionCleanup(unittest.TestCase):
         factory.return_value.start.side_effect = OSError('startup failure')
         factory.return_value.pending_shutdown = True
         app._start_record()
+        self.finish_job()
+        dialog.assert_called_once()
         self.assertIs(app._recorder, factory.return_value)
+
+    @patch('collect.ui.app.messagebox.showerror')
+    def test_disconnect_while_failed_start_is_blocked_releasing_video(self, dialog):
+        from collect.core.camera import CameraConfig, DualCamera, Frame
+        from collect.tests.test_recorder import FakeMirror, make_temp_dir
+        import shutil
+        import numpy as np
+        root = make_temp_dir('_rollback_')
+        self.addCleanup(shutil.rmtree, root)
+        app = self.app
+        app._connected = app._mirroring = True
+        app._mirror = FakeMirror()
+        app._mirror.fault = None
+        app._mirror.stop = Mock()
+        bus = app._bus = Mock()
+        cfg = CameraConfig('test', 0, 64, 48, 30)
+        cameras = app._cameras = DualCamera(cfg, cfg)
+        app._active_cameras, app._active_port = {}, 'COM42'
+        app.cfg.update(serial={}, recording={'fps': 30, 'output_dir': root})
+        app._language = app._task = Mock()
+        app._language.get.return_value = app._task.get.return_value = 'test'
+        releasing, unblock = threading.Event(), threading.Event()
+        writer = Mock()
+        def slow_release():
+            releasing.set()
+            unblock.wait(3)
+        writer.release.side_effect = slow_release
+        with (patch('collect.core.camera.cv2.VideoWriter', return_value=writer),
+              patch.object(cameras.wrist, 'start_recording', side_effect=OSError('wrist offline'))):
+            for cam in (cameras.chest, cameras.wrist):
+                cam._latest = Frame(np.zeros((48, 64, 3), dtype=np.uint8), time.perf_counter())
+            app._start_record()
+            try:
+                self.assertTrue(releasing.wait(2))
+                app._disconnect()
+                bus.close.assert_called_once()
+                self.assertTrue(app._record_job.is_alive())
+                self.assertIsNotNone(app._recorder)
+            finally:
+                unblock.set()
+                self.finish_job()
+        self.assertIsNone(app._recorder)
+        self.assertIn('wrist offline', dialog.call_args.args[1])
+
+    @patch('collect.ui.app.messagebox.showerror')
+    @patch('collect.ui.app.EpisodeRecorder')
+    def test_stopping_during_start_waits_for_ownership(self, factory, dialog):
+        app = self.app
+        app._connected = app._mirroring = True
+        app._mirror = Mock(fault=None)
+        app._cameras = Mock(is_ready=True)
+        app._active_cameras, app._active_port = {}, 'COM42'
+        app.cfg.update(serial={}, recording={'fps': 30, 'output_dir': 'raw'})
+        app._language = app._task = Mock()
+        unblock = threading.Event()
+        recorder = factory.return_value
+        recorder.start.side_effect = lambda **kw: unblock.wait(2)
+        recorder.invalid_reason = recorder.last_episode_dir = None
+        app._start_record()
+        app._stop_record()
+        recorder.stop.assert_not_called()
+        unblock.set()
+        self.finish_job()
+        self.finish_job()
+        recorder.stop.assert_called_once()
+        self.assertIsNone(app._recorder)
 
 
 class TestDatasetSelection(unittest.TestCase):
