@@ -328,20 +328,23 @@ class DualCamera:
 
     def stop_recording(self):
         self.pause_recording()
-        try:
-            chest_finished = self.chest._finish_recording()
-        finally:
-            wrist_finished = self.wrist._finish_recording()
-
-        errors = []
-        for camera, finished in ((self.chest, chest_finished), (self.wrist, wrist_finished)):
-            if finished:
-                try:
-                    camera._validate_video()
-                except Exception as error:
-                    errors.append(error)
+        finished, errors = [], []
+        for camera in (self.chest, self.wrist):
+            try:
+                if camera._finish_recording():
+                    finished.append(camera)
+            except Exception as exc:
+                errors.append(exc)
+        for camera in finished:
+            try:
+                camera._validate_video()
+            except Exception as exc:
+                errors.append(exc)
         if errors:
-            raise RuntimeError('；'.join(str(error) for error in errors)) from errors[0]
+            first, *others = errors
+            for error in others:
+                first.add_note(str(error))
+            raise first
 
     @property
     def frame_counts(self) -> dict:

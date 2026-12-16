@@ -277,3 +277,25 @@ class TestReliability(unittest.TestCase):
         self.assertGreater(len(list(training_rows(ep, fps=30))), len(rows))
         with self.assertRaisesRegex(ValueError, '没有可用'):
             list(training_rows(ep, fps=.05))
+
+    def test_double_video_timeout_records_both_and_keeps_writers_for_retry(self):
+        cameras = DualCamera(*(CameraConfig(name, i, 64, 48, 30)
+                               for i, name in enumerate(('chest', 'wrist'))))
+        rec = EpisodeRecorder(self.mirror, cameras, self.root)
+        with patch('collect.core.camera.cv2.VideoWriter', side_effect=[Mock(), Mock()]):
+            rec.start()
+        cameras.chest.WRITE_WAIT = cameras.wrist.WRITE_WAIT = .01
+        with cameras.chest._write_lock, cameras.wrist._write_lock:
+            with self.assertRaisesRegex(TimeoutError, 'chest'):
+                rec.stop()
+        self.assertTrue(rec.pending_shutdown)
+        self.assertIsNotNone(cameras.chest._writer)
+        self.assertIsNotNone(cameras.wrist._writer)
+        path = Path(rec.last_episode_dir) / 'quality.json'
+        report = json.loads(path.read_text(encoding='utf8'))
+        self.assertIn('chest', report['reason'])
+        self.assertIn('wrist', report['secondary_errors'][0])
+        with self.assertRaises(RuntimeError):
+            rec.stop()
+        self.assertFalse(rec.pending_shutdown or cameras.pending_writes)
+        self.assertEqual(json.loads(path.read_text(encoding='utf8'))['reason'], report['reason'])

@@ -576,7 +576,7 @@ class App(tk.Tk):
             job = RecordingJob(recorder)
             job.start()
         except Exception as exc:
-            recorder.invalid_reason = recorder.invalid_reason or str(exc)
+            recorder.invalidate(str(exc))
             self._btn_record.config(text='重试停止', state='normal')
             return exc
         self._record_job = job
@@ -593,7 +593,7 @@ class App(tk.Tk):
         starting = job.start_options is not None
         if starting and not job.error:
             if job.stop_requested:
-                job.recorder.invalid_reason = job.recorder.invalid_reason or '录制启动期间已请求停止'
+                job.recorder.invalidate('录制启动期间已请求停止')
                 error = self._stop_record()
                 if error:
                     self._closing = False
@@ -630,8 +630,9 @@ class App(tk.Tk):
     # ------------------------------------------------------------------
 
     def _fault(self, reason):
-        if self._recorder and self._recorder.is_recording:
-            self._recorder.invalid_reason = reason
+        starting = self._record_job is not None and self._record_job.start_options is not None
+        if self._recorder and (starting or self._recorder.is_recording):
+            self._recorder.invalidate(reason)
         errors = self._disconnect(report=False)
         self._set_status('故障，反馈失效，请检查并手动重连：' + reason + ' '.join(errors), error=True)
 

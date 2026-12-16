@@ -61,6 +61,7 @@ class EpisodeRecorder:
         self.operator   = operator
         self.interval   = 1.0 / fps
 
+        self._failure_lock = threading.Lock()
         self.invalid_reason = None
         self._report = {}
         self._pending = False
@@ -140,6 +141,8 @@ class EpisodeRecorder:
         ep_dir = os.path.join(self.output_dir, ep_id)
         os.makedirs(ep_dir, exist_ok=False)
 
+        if self._episode_dir is not None:
+            self.invalid_reason = None  # A reused recorder starts a new episode.
         self._episode_dir = ep_dir
         self._video_frozen = False
         self._language    = language
@@ -151,7 +154,6 @@ class EpisodeRecorder:
         self._report = {}
         self._motion = None
         self._queue = None
-        self.invalid_reason = None
 
         self._csv_file = None
         opening_video = False
@@ -180,7 +182,7 @@ class EpisodeRecorder:
         except Exception as exc:
             if self._queue is not None:
                 self.channel.detach()
-            self.invalid_reason = f'启动录制失败: {exc}'
+            self.invalidate(f'启动录制失败: {exc}')
             self._pending = opening_video and getattr(self.cameras, 'pending_writes', False) is True
             try:
                 self._close_tables()
@@ -198,13 +200,19 @@ class EpisodeRecorder:
             self._thread.start()
         except Exception as exc:
             self._thread = None
-            self.invalid_reason = f'写盘线程启动失败: {exc}'
+            self.invalidate(f'写盘线程启动失败: {exc}')
             self.stop()
             raise
 
+    def invalidate(self, reason):
+        # Tk may detect a control fault while the startup job is opening video.
+        with self._failure_lock:
+            if not self.invalid_reason:
+                self.invalid_reason = reason
+
     def _save_failure(self, exc):
         # Preserve the first cause across cleanup failures and stop retries.
-        self.invalid_reason = self.invalid_reason or str(exc) or type(exc).__name__
+        self.invalidate(str(exc) or type(exc).__name__)
         secondary = self._report.setdefault('secondary_errors', [])
         for detail in (str(exc), *getattr(exc, '__notes__', [])):
             if detail and detail not in self.invalid_reason and detail not in secondary:
@@ -263,12 +271,12 @@ class EpisodeRecorder:
         if self._thread:
             self._thread.join(timeout=3.0)
             if self._thread.is_alive():
-                self.invalid_reason = self.invalid_reason or '写盘线程停止超时'
+                self.invalidate('写盘线程停止超时')
                 self.cameras.stop_recording()
                 raise TimeoutError(self.invalid_reason)
             self._thread = None
         if self._sample_error:
-            self.invalid_reason = self.invalid_reason or f'关节数据写入失败: {self._sample_error}'
+            self.invalidate(f'关节数据写入失败: {self._sample_error}')
         try:
             self.cameras.stop_recording()
         except Exception as exc:

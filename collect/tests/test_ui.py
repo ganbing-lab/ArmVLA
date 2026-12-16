@@ -387,6 +387,45 @@ class TestConnectionCleanup(unittest.TestCase):
         recorder.stop.assert_called_once()
         self.assertIsNone(app._recorder)
 
+    @patch('collect.ui.app.messagebox.showerror')
+    def test_fault_during_camera_writer_start_remains_first_cause(self, dialog):
+        import json
+        from pathlib import Path
+        import shutil
+        from collect.tests.test_recorder import FakeCameras, FakeMirror, make_temp_dir
+        root = Path(make_temp_dir('_startup_fault_'))
+        self.addCleanup(shutil.rmtree, root)
+        app = self.app
+        app._connected = app._mirroring = True
+        app._mirror = FakeMirror()
+        app._mirror.fault = None
+        app._mirror.stop = Mock()
+        cameras = app._cameras = FakeCameras()
+        cameras.is_ready = True
+        app._active_cameras, app._active_port = {}, 'COM42'
+        app.cfg.update(serial={}, recording={'fps': 30, 'output_dir': str(root)})
+        app._language = app._task = Mock()
+        app._language.get.return_value = app._task.get.return_value = 'test'
+        opened, release = threading.Event(), threading.Event()
+        original = cameras.start_recording
+        def wait_for_fault(**kwargs):
+            opened.set()
+            release.wait(3)
+            original(**kwargs)
+        cameras.start_recording = wait_for_fault
+        app._start_record()
+        try:
+            self.assertTrue(opened.wait(2))
+            app._fault('串口读异常')
+        finally:
+            release.set()
+        self.finish_job()
+        self.finish_job()
+        ep = next(root.iterdir())
+        report = json.loads((ep / 'quality.json').read_text(encoding='utf8'))
+        self.assertEqual(report['reason'], '串口读异常')
+        self.assertFalse((ep / 'meta.json').exists())
+
 
 class TestDatasetSelection(unittest.TestCase):
     @patch('collect.ui.dataset_viewer.save_meta')
