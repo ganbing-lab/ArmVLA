@@ -49,7 +49,8 @@ class FeetechBus:
     def _write_packet(self, packet: list):
         chk = self._checksum(packet)
         packet.append(chk)
-        self.ser.write(bytes(packet))
+        if self.ser.write(bytes(packet)) != len(packet):
+            raise OSError('串口未完整写入指令')
 
     # ------------------------------------------------------------------
     # 单舵机写
@@ -145,10 +146,7 @@ class FeetechBus:
             while time.perf_counter() < deadline and len(got) < len(ids):
                 waiting = self.ser.in_waiting
                 if waiting:
-                    try:
-                        buf += self.ser.read(waiting)
-                    except Exception:
-                        break
+                    buf += self.ser.read(waiting)
                 while len(buf) >= 8:
                     if (buf[:2] != b'\xff\xff' or buf[3] != 4
                             or buf[7] != self._checksum(buf[:7])):

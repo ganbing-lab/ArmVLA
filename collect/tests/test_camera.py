@@ -41,7 +41,7 @@ class TestCameraTimestamps(unittest.TestCase):
         start_epoch = 1000.0
         cam.start_recording(video, sidecar, start_epoch=start_epoch)
         try:
-            with cam._lock:
+            with cam._write_lock:
                 for ts, shape in (
                     (start_epoch - 0.01, (48, 64, 3)),
                     (start_epoch, (48, 64, 3)),
@@ -89,10 +89,11 @@ class TestCameraTimestamps(unittest.TestCase):
         cam = Camera(self.cfg)
         writer = Mock()
         capture = Mock()
-        capture.get.return_value = 0
+        capture.get.return_value = 1  # Even a plausible container count is not enough.
+        capture.read.return_value = (False, None)
         with patch('collect.core.camera.cv2.VideoWriter', return_value=writer):
             cam.start_recording('missing-frame.mp4', start_epoch=1000.0)
-            with cam._lock:
+            with cam._write_lock:
                 cam._write_frame(Frame(np.zeros((48, 64, 3), dtype=np.uint8), 1000.0))
         with patch('collect.core.camera.cv2.VideoCapture', return_value=capture):
             with self.assertRaises(RuntimeError):
@@ -122,6 +123,34 @@ class TestCameraTimestamps(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'chest validation failed'):
                 cameras.stop_recording()
         validate_wrist.assert_called_once()
+
+    def test_stuck_write_does_not_block_freeze_or_lose_handle(self):
+        cameras = DualCamera(self.cfg, self.cfg)
+        cam = cameras.chest
+        cam.WRITE_WAIT = 0.01
+        cam._recording = cameras.wrist._recording = True
+        writer = cam._writer = Mock()
+        with cam._write_lock:
+            cameras.pause_recording()
+            self.assertFalse(cam._recording or cameras.wrist._recording)
+            with self.assertRaises(TimeoutError):
+                cameras.stop_recording()
+            writer.release.assert_not_called()
+            self.assertTrue(cameras.pending_writes)
+        cam.stop_recording(validate=False)
+        writer.release.assert_called_once()
+        self.assertFalse(cameras.pending_writes)
+
+    def test_camera_error_is_visible_before_stop(self):
+        cameras = DualCamera(self.cfg, self.cfg)
+        cam = cameras.wrist
+        cam._writer = Mock()
+        cam._writer.write.side_effect = OSError('disk full')
+        cam._recording = True
+        cam._write_frame(Frame(np.zeros((48, 64, 3), dtype=np.uint8), 1.0))
+        self.assertIn('disk full', cameras.recording_error)
+        with self.assertRaisesRegex(RuntimeError, 'disk full'):
+            cam.stop_recording()
 
     def test_stop_recording_without_start_is_noop(self):
         cam = Camera(self.cfg)

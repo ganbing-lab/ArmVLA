@@ -7,7 +7,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 from collect.config import load_config
+from collect.core.camera import CameraConfig, DualCamera, Frame
 from collect.core.mirror import MirrorController
 from collect.core.recorder import EpisodeRecorder
 from collect.services.session import Cycle, release_devices
@@ -137,3 +140,113 @@ class TestReliability(unittest.TestCase):
         self.assertFalse((ep / 'meta.json').exists())
         self.assertTrue((ep / 'motion.csv').exists())
         self.assertFalse(json.loads((ep / 'quality.json').read_text(encoding='utf8'))['valid'])
+
+    def test_writer_start_and_pause_failure_keep_resources_until_retry(self):
+        cameras = FakeCameras()
+        cameras.pause_recording = Mock(side_effect=[OSError('pause failure'), None])
+        rec = EpisodeRecorder(self.mirror, cameras, self.root)
+        with patch('collect.core.recorder.threading') as threads:
+            threads.Thread.return_value.start.side_effect = RuntimeError('cannot start')
+            with self.assertRaisesRegex(OSError, 'pause failure'):
+                rec.start()
+        self.assertTrue(rec.pending_shutdown)
+        with self.assertRaises(RuntimeError):
+            rec.start()
+        with self.assertRaisesRegex(RuntimeError, 'cannot start'):
+            rec.stop()
+        self.assertFalse(rec.pending_shutdown)
+        self.assertTrue(rec._csv_file.closed and rec._motion.closed)
+        self.assertTrue(cameras.chest.stopped and cameras.wrist.stopped)
+        self.assertFalse((Path(rec.last_episode_dir) / 'meta.json').exists())
+
+    def test_transport_exception_locks_even_if_next_cycle_would_succeed(self):
+        self.mirror.controller_arm.read_positions_enc = Mock(side_effect=OSError('lost'))
+        event = threading.Event()
+        self.mirror.on_error = lambda exc: event.set()
+        self.mirror.start()
+        self.addCleanup(self.mirror.stop)
+        self.assertTrue(event.wait(2))
+        self.mirror.controller_arm.read_positions_enc.assert_called_once()
+        with self.assertRaises(RuntimeError):
+            self.mirror.resume()
+        with self.assertRaises(RuntimeError):
+            self.mirror.start()
+
+    def test_full_queue_rejects_without_overwriting(self):
+        queue = self.mirror.samples.attach()
+        for i in range(4096):
+            self.mirror.samples.publish(i)
+        with self.assertRaisesRegex(RuntimeError, '队列已满'):
+            self.mirror.samples.publish(4096)
+        self.assertEqual(queue.get_nowait(), 0)
+
+    def test_valid_short_capture_with_no_future_target_is_not_a_candidate(self):
+        cameras = FakeCameras(2, 2)
+        rec = EpisodeRecorder(self.mirror, cameras, self.root, config={'recording': {}})
+        with patch('collect.core.recorder.time', wraps=time) as clock:
+            clock.perf_counter.return_value = 100
+            rec.start()
+            ep = Path(rec.last_episode_dir)
+            for name in ('chest', 'wrist'):
+                (ep / f'{name}_frames.csv').write_text('frame_index,timestamp\n0,0.03\n1,0.07\n')
+            for t in (100.02, 100.06):
+                self.mirror.samples.publish(Cycle(t, (0,)*7, t-.001, (.1,)*7, t-.002, (.2,)*7))
+            clock.perf_counter.return_value = 100.074
+            rec.stop()
+        self.assertEqual(json.loads((ep / 'quality.json').read_text(encoding='utf8'))['training_rows'], 0)
+        self.assertFalse(json.loads((ep / 'meta.json').read_text(encoding='utf8'))['training_candidate'])
+
+    def test_10s_real_mp4_and_changing_commands(self):
+        from train.convert.align import training_rows
+        cfg = load_config()
+        cfg['controller_servos']['ids'] = self.mirror.controller_arm.ids
+        for camera in cfg['cameras'].values():
+            camera.update(width=64, height=48)
+        cameras = DualCamera(*(CameraConfig(name=name, **cfg['cameras'][name])
+                               for name in ('chest', 'wrist')))
+        rec = EpisodeRecorder(self.mirror, cameras, self.root, config=cfg)
+        with patch('collect.core.recorder.time', wraps=time) as clock:
+            clock.perf_counter.return_value = 100
+            rec.start()
+            try:
+                for i in range(500):
+                    t = 100 + i / 50
+                    self.mirror.samples.publish(Cycle(t+.002, (i/2000,)*7, t+.001,
+                                                      (i/1000,)*7, t, (i/1000,)*7))
+                for i in range(300):
+                    frame = Frame(np.full((48, 64, 3), i % 256, dtype=np.uint8), 100+i/30)
+                    for camera in (cameras.chest, cameras.wrist):
+                        with camera._write_lock:
+                            camera._write_frame(frame)
+            finally:
+                clock.perf_counter.return_value = 110
+                rec.stop()
+        ep = Path(rec.last_episode_dir)
+        self.assertEqual(len(list(ep.iterdir())), 9)
+        quality = json.loads((ep / 'quality.json').read_text(encoding='utf8'))
+        self.assertEqual(quality['streams']['joints']['count'], 500)
+        for name in ('chest', 'wrist'):
+            self.assertEqual(quality['streams'][name]['count'], 300)
+        rows = list(training_rows(ep))
+        self.assertEqual(len(rows), quality['training_rows'])
+        self.assertGreater(len(rows), 290)
+        for row in rows:
+            i = round((row['timestamp'] + 1/30 - .001) * 50)
+            j = round((row['timestamp'] - .002) * 50)
+            self.assertEqual(row['action'], [i/1000]*7)
+            self.assertEqual(row['state'], [j/2000]*7)
+            self.assertAlmostEqual(row['action_timestamp'], i/50 + .001)
+
+    def test_motion_target_range_and_jump_rejected(self):
+        ep = self.record(300)
+        times, _ = load_joint_table(ep)
+        with (ep / 'motion.csv').open() as source:
+            rows = list(csv.reader(source))
+        for column, value in ((2, 10), (4, 1.1), (8, -0.1)):
+            with self.subTest(column=column):
+                rows[2][column] = value
+                with (ep / 'motion.csv').open('w', newline='') as dest:
+                    csv.writer(dest).writerows(rows)
+                with self.assertRaises(ValueError):
+                    load_commands(ep, times)
+                rows[2][column] = .1

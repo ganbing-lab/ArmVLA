@@ -1,7 +1,7 @@
 """Hardware-independent lifecycle and feedback channel."""
 from dataclasses import dataclass
-from queue import Queue
-from threading import Lock
+from queue import Full, Queue
+from threading import Lock, Thread
 
 
 @dataclass(frozen=True)
@@ -34,7 +34,10 @@ class SampleChannel:
     def publish(self, cycle):
         with self.lock:
             if self.queue is not None:
-                self.queue.put_nowait(cycle)
+                try:
+                    self.queue.put_nowait(cycle)
+                except Full as exc:
+                    raise RuntimeError('控制周期队列已满，录制无效') from exc
 
 
 def release_devices(mirror, executor, controller, bus):
@@ -53,3 +56,18 @@ def release_devices(mirror, executor, controller, bus):
             except Exception as exc:
                 errors.append(f'{label}失败: {exc}')
     return errors
+
+
+class SaveJob(Thread):
+    """Keep slow flushing, video decoding and validation off the Tk thread."""
+
+    def __init__(self, recorder):
+        super().__init__(name='episode-save', daemon=True)
+        self.recorder = recorder
+        self.error = None
+
+    def run(self):
+        try:
+            self.recorder.stop()
+        except Exception as exc:
+            self.error = exc

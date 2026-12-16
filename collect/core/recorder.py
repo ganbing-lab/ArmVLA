@@ -20,11 +20,10 @@ import time
 from datetime import datetime
 from typing import Optional
 
-from ..timestamps import joint_names, load_commands, load_frame_timestamps, load_joint_table
+from ..timestamps import (joint_names, load_commands, load_frame_timestamps,
+                          load_joint_table, training_indices)
 from .mirror import MirrorController
 from .camera import DualCamera
-
-
 
 
 
@@ -62,6 +61,9 @@ class EpisodeRecorder:
         self.operator   = operator
         self.interval   = 1.0 / fps
 
+        self.invalid_reason = None
+        self._pending = False
+        self._video_frozen = False
         self._recording   = False
         self._thread: Optional[threading.Thread] = None
         self._episode_dir: Optional[str] = None
@@ -130,7 +132,7 @@ class EpisodeRecorder:
 
     def start(self, language: str = '', task: str = 'pick_place'):
         """开始录制一个 episode"""
-        if self._recording or self._thread:
+        if self._recording or self.pending_shutdown:
             raise RuntimeError('已在录制中，请先 stop()')
 
         ep_id = self._next_episode_id()
@@ -138,6 +140,7 @@ class EpisodeRecorder:
         os.makedirs(ep_dir, exist_ok=False)
 
         self._episode_dir = ep_dir
+        self._video_frozen = False
         self._language    = language
         self._task        = task
         self._frame_count = 0
@@ -150,6 +153,7 @@ class EpisodeRecorder:
         self.invalid_reason = None
 
         self._csv_file = None
+        opening_video = False
         try:
             # 先创建关节 CSV，两路相机使用同一个起始时刻。
             self._csv_file = open(os.path.join(ep_dir, 'joints.csv'), 'w', newline='', encoding='utf-8')
@@ -166,35 +170,21 @@ class EpisodeRecorder:
             self._start_time = time.perf_counter()
             self._csv_file.flush()
             # 开始视频录制（同时写 *_frames.csv 时间戳）
+            opening_video = True
             self.cameras.start_recording(
                 chest_path=os.path.join(ep_dir, 'chest.mp4'),
                 wrist_path=os.path.join(ep_dir, 'wrist.mp4'),
                 start_epoch=self._start_time,
             )
-        except Exception:
+        except Exception as exc:
             if self._queue is not None:
                 self.channel.detach()
-            if self._motion:
-                self._motion.close()
-            if self._csv_file is not None:
-                try:
-                    self._csv_file.close()
-                except OSError:
-                    pass
-            self._episode_dir = None
-            # 清理半成品，避免留下无效 episode
-            for name in ('motion.csv', 'config.json', 'joints.csv', 'chest.mp4', 'wrist.mp4',
-                         'chest_frames.csv', 'wrist_frames.csv'):
-                p = os.path.join(ep_dir, name)
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
+            self.invalid_reason = f'启动录制失败: {exc}'
+            self._pending = opening_video and getattr(self.cameras, 'pending_writes', False) is True
             try:
-                os.rmdir(ep_dir)
-            except OSError:
-                pass
+                self._close_tables()
+            finally:
+                self._save_failure(self.invalid_reason)
             raise
 
         # 启动录制线程
@@ -204,35 +194,58 @@ class EpisodeRecorder:
         )
         try:
             self._thread.start()
-        except Exception:
+        except Exception as exc:
             self._thread = None
-            self.invalid_reason = '写盘线程启动失败'
+            self.invalid_reason = f'写盘线程启动失败: {exc}'
             self.stop()
             raise
 
-    def stop(self):
-        """停止录制，写入 meta.json"""
-        if not self._recording and not self._thread:
-            return
+    def _save_failure(self, reason):
+        save_json(self._episode_dir, 'quality.json',
+                  {**getattr(self, '_report', {}), 'valid': False, 'reason': reason})
+
+    def _close_tables(self):
+        try:
+            if self._csv_file is not None:
+                self._csv_file.close()
+        finally:
+            if self._motion is not None:
+                self._motion.close()
+
+    def freeze(self):
+        """Stop accepting samples; finalization can run on another thread."""
         if self._recording:
             if self.channel:
                 self.channel.detach()
             self._duration = self.elapsed
+            self._pending = True
             self._recording = False
+        if self.pending_shutdown and not self._video_frozen:
+            self.cameras.pause_recording()
+            self._video_frozen = True
+
+    def stop(self):
+        if not self._recording and not self.pending_shutdown:
+            return
         try:
+            self.freeze()
             self._finish()
         except Exception as exc:
-            save_json(self._episode_dir, 'quality.json',
-                      {**getattr(self, '_report', {}), 'valid': False, 'reason': str(exc)})
+            self.invalid_reason = self.invalid_reason or str(exc)
+            self._save_failure(str(exc))
             raise
 
     @property
     def pending_shutdown(self):
-        return self._thread is not None and not self._recording
+        return self._pending or (self._thread is not None and not self._recording)
+
+    @property
+    def recording_error(self):
+        if self._sample_error:
+            return f'关节数据写入失败: {self._sample_error}'
+        return self.cameras.recording_error
 
     def _finish(self):
-        # Freeze both video streams before waiting for queued joint samples.
-        self.cameras.pause_recording()
         if self._thread:
             self._thread.join(timeout=3.0)
             if self._thread.is_alive():
@@ -243,13 +256,10 @@ class EpisodeRecorder:
         try:
             self.cameras.stop_recording()
         finally:
-            try:
-                self._csv_file.close()
-            finally:
-                if self._motion:
-                    self._motion.close()
+            self._pending = getattr(self.cameras, 'pending_writes', False) is True
+            self._close_tables()
         if self._sample_error:
-            raise RuntimeError('关节数据写入失败') from self._sample_error
+            raise RuntimeError(f'关节数据写入失败: {self._sample_error}') from self._sample_error
         if self.invalid_reason or getattr(self.mirror, 'fault', None):
             raise RuntimeError(self.invalid_reason or str(self.mirror.fault))
         if not self._frame_count:
@@ -262,7 +272,7 @@ class EpisodeRecorder:
             **self.version,
             'schema_version': 2 if self.channel else 1,
             'motion_file': 'motion.csv' if self.channel else None,
-            'training_candidate': bool(self.channel and self.mirror.read_feedback and self.config),
+            'training_candidate': bool(self.config and self._report.get('training_rows')),
             'episode_id': os.path.basename(self._episode_dir),
             'task':       self._task,
             'language':   self._language,
@@ -281,16 +291,22 @@ class EpisodeRecorder:
 
     def _validate_joint_coverage(self, frame_counts, timestamp_files):
         joint_ts, _ = load_joint_table(self._episode_dir)
+        if len(joint_ts) != self._frame_count:
+            raise RuntimeError('关节样本数与写入记录不一致')
         if self.channel:
-            load_commands(self._episode_dir, joint_ts)
+            commands, _ = load_commands(self._episode_dir, joint_ts)
         streams = {}
         for camera, filename in timestamp_files.items():
-            times = load_frame_timestamps(os.path.join(self._episode_dir, filename))
+            times = load_frame_timestamps(os.path.join(self._episode_dir, filename), strict=True)
             if len(times) != frame_counts[camera]:
                 raise RuntimeError(f'{camera} 时间戳与视频帧数不一致')
             streams[camera] = times
         self._report = inspect_streams(joint_ts, streams, getattr(self, '_duration', joint_ts[-1]),
-                                       self.fps, self.config.get('recording', {}))
+                                       self.fps, self.config.get('recording', {}),
+                                       self.config.get('cameras', {}))
+        if self.channel and self.mirror.read_feedback:
+            self._report['training_rows'] = sum(
+                1 for _ in training_indices(joint_ts, commands, streams, self.fps))
         if self._report['errors']:
             raise RuntimeError('录制无效：' + '，'.join(self._report['errors']))
 

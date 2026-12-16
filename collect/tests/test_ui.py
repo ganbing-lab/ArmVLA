@@ -28,7 +28,9 @@ class TestCameraDeviceSelection(unittest.TestCase):
         self.app._cameras = self.app._recorder = None
         self.app._camera_starting = False
         self.app._camera_start_result = SimpleQueue()
-        self.app._camera_start_state_lock = threading.Lock()
+        self.app._save_job = self.app._close_error = None
+        self.app._close_after_save = False
+        self.app._camera_starting = False
         self.app._camera_start_thread = None
         self.app._closing = False
         self.app._connected = False
@@ -134,9 +136,12 @@ class TestConnectionCleanup(unittest.TestCase):
     def setUp(self):
         self.app = object.__new__(App)
         self.app._connected = False
-        self.app._camera_start_state_lock = threading.Lock()
+        self.app._save_job = self.app._close_error = None
+        self.app._close_after_save = False
+        self.app._camera_starting = False
         self.app._camera_start_result = SimpleQueue()
         self.app._closing = False
+        self.app._cameras = None
         self.app._port_var = Mock()
         self.app._port_var.get.return_value = 'COM42'
         self.app.cfg = {'recording': {'mirror_hz': 50}}
@@ -150,10 +155,18 @@ class TestConnectionCleanup(unittest.TestCase):
         self.app._frame_var = Mock()
         self.app._episode_list = Mock()
 
-    def test_secondary_disk_error_cannot_drop_an_unjoined_writer(self):
+    def finish_save(self):
+        self.app._save_job.join(timeout=2)
+        self.assertFalse(self.app._save_job.is_alive())
+        self.app._finish_save()
+
+    @patch('collect.ui.app.messagebox.showerror')
+    def test_secondary_disk_error_cannot_drop_an_unjoined_writer(self, dialog):
         recorder = self.app._recorder = Mock(pending_shutdown=True)
         recorder.stop.side_effect = OSError('quality report failed')
-        self.assertIsInstance(self.app._stop_record(), OSError)
+        self.app._stop_record()
+        self.finish_save()
+        dialog.assert_called_once()
         self.assertIs(self.app._recorder, recorder)
 
     def test_stop_mirroring_precedes_finalization(self):
@@ -177,8 +190,9 @@ class TestConnectionCleanup(unittest.TestCase):
         effects.recorder.stop.side_effect = OSError('cannot save video')
         effects.attach_mock(dialog, 'dialog')
         app._disconnect()
+        self.finish_save()
         self.assertEqual([item[0] for item in effects.mock_calls], [
-            'mirror.stop', 'executor.disable_torque', 'bus.close', 'recorder.stop', 'dialog',
+            'mirror.stop', 'executor.disable_torque', 'bus.close', 'recorder.freeze', 'recorder.stop', 'dialog',
         ])
         self.assertFalse(app._connected)
         self.assertIsNone(app._recorder)
@@ -213,10 +227,97 @@ class TestConnectionCleanup(unittest.TestCase):
         effects.recorder.stop.side_effect = OSError('cannot save video')
         effects.attach_mock(dialog, 'dialog')
         app._on_close()
+        app.destroy.assert_not_called()
+        self.finish_save()
+        self.assertTrue(app._finish_close())
         self.assertEqual([item[0] for item in effects.mock_calls], [
-            'mirror.stop', 'executor.disable_torque', 'bus.close', 'recorder.stop',
+            'mirror.stop', 'executor.disable_torque', 'bus.close', 'recorder.freeze', 'recorder.stop',
             'cameras.stop', 'dialog', 'destroy',
         ])
+
+    def test_saving_is_nonblocking_and_cannot_start_twice(self):
+        app = self.app
+        release = threading.Event()
+        recorder = app._recorder = Mock(last_episode_dir=None)
+        recorder.stop.side_effect = lambda: release.wait(2)
+        try:
+            app._stop_record()
+            self.assertTrue(app._save_job.is_alive())
+            app._stop_record()
+            app._finish_save()
+            self.assertIs(app._recorder, recorder)
+        finally:
+            release.set()
+            self.finish_save()
+        recorder.stop.assert_called_once()
+        self.assertIsNone(app._recorder)
+
+    @patch('collect.ui.app.messagebox.showerror')
+    def test_close_owns_camera_before_and_after_start_result(self, dialog):
+        for queued in (True, False):
+            app = self.app
+            app._camera_starting = True
+            app._closing = False
+            app._cameras = None
+            app._btn_camera = Mock()
+            app.destroy = Mock()
+            cameras = Mock()
+            cameras.stop.side_effect = [TimeoutError('busy'), None]
+            if queued:
+                app._open_cameras(cameras)
+            app._on_close()
+            app.destroy.assert_not_called()
+            if not queued:
+                app._open_cameras(cameras)
+            app._finish_camera_start()
+            self.assertFalse(app._finish_close())
+            self.assertIs(app._cameras, cameras)
+            app.destroy.assert_not_called()
+            app._on_close()
+            app.destroy.assert_called_once()
+
+    @patch('collect.ui.app.messagebox.showerror')
+    def test_close_blocked_by_mirror_keeps_camera_result(self, dialog):
+        app = self.app
+        app._camera_starting = app._connected = True
+        app._mirror = Mock()
+        app._mirror.stop.side_effect = TimeoutError('mirror busy')
+        app._btn_camera = app.destroy = Mock()
+        app._preview_labels = {'chest': Mock(), 'wrist': Mock()}
+        cameras = Mock()
+        app._open_cameras(cameras)
+        app._on_close()
+        self.assertFalse(app._closing)
+        app._finish_camera_start()
+        self.assertIs(app._cameras, cameras)
+        self.assertFalse(app._camera_starting)
+
+    def test_live_preview_does_not_mask_video_failure(self):
+        app = self.app
+        app._mirror_errors = SimpleQueue()
+        app._connected = app._mirroring = True
+        app._mirror = Mock(last_sample=(time.perf_counter(), [0]*7), interval=.02, fault=None)
+        app._cameras = Mock(is_ready=True)
+        app._recorder = Mock(is_recording=True, recording_error='wrist: disk full')
+        app._fault = Mock()
+        app._update_preview = app._update_recording_stats = app._update_joints = app.after = Mock()
+        app._tick()
+        app._fault.assert_called_once_with('wrist: disk full')
+
+    @patch('collect.ui.app.messagebox.showerror')
+    @patch('collect.ui.app.EpisodeRecorder')
+    def test_failed_start_retains_pending_resources(self, factory, dialog):
+        app = self.app
+        app._connected = app._mirroring = True
+        app._cameras = Mock(is_ready=True)
+        app._mirror = Mock(fault=None)
+        app._active_cameras, app._active_port = {}, 'COM42'
+        app.cfg.update(serial={}, recording={'fps': 30, 'output_dir': 'raw'})
+        app._language = app._task = Mock()
+        factory.return_value.start.side_effect = OSError('startup failure')
+        factory.return_value.pending_shutdown = True
+        app._start_record()
+        self.assertIs(app._recorder, factory.return_value)
 
 
 class TestDatasetSelection(unittest.TestCase):

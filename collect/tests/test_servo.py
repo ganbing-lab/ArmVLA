@@ -85,6 +85,15 @@ class TestChecksum(unittest.TestCase):
 
 
 class TestSyncRead(unittest.TestCase):
+    def test_transport_exceptions_and_short_writes_propagate(self):
+        bus = make_bus([response(1, 1000)])
+        bus.ser.read = Mock(side_effect=OSError('disconnected'))
+        with self.assertRaisesRegex(OSError, 'disconnected'):
+            bus.sync_read_positions([1])
+        bus.ser.write = Mock(return_value=1)
+        with self.assertRaisesRegex(OSError, '未完整写入'):
+            bus.sync_write_positions({1: 1000})
+
     def test_parses_two_replies(self):
         bus = make_bus([response(1, 2048) + response(2, 1000)])
         got = bus.sync_read_positions([1, 2], timeout=0.5)

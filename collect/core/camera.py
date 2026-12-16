@@ -86,7 +86,14 @@ class Camera:
         self._thread = threading.Thread(
             target=self._loop, daemon=True, name=f'cam_{self.cfg.name}'
         )
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception:
+            self._thread = None
+            self._running = False
+            self._cap.release()
+            self._cap = None
+            raise
 
     def stop(self):
         self._running = False
@@ -118,8 +125,9 @@ class Camera:
             frame = Frame(image=img, timestamp=ts)
             with self._lock:
                 self._latest = frame
-            with self._write_lock:
-                self._write_frame(frame)
+            if self._recording:
+                with self._write_lock:
+                    self._write_frame(frame)
 
     def _write_frame(self, frame: Frame):
         """调用方需持有 self._write_lock。"""
@@ -213,11 +221,17 @@ class Camera:
             self._validate_video()
 
     def _pause_recording(self):
-        with self._write_lock:
-            self._recording = False
+        # Close admission immediately, even when a previous write is stuck.
+        # _finish_recording must still acquire the lock before releasing handles.
+        self._recording = False
+
+    WRITE_WAIT = 1.0
 
     def _finish_recording(self) -> bool:
-        with self._write_lock:
+        self._pause_recording()
+        if not self._write_lock.acquire(timeout=self.WRITE_WAIT):
+            raise TimeoutError(f'{self.cfg.name} 写帧未结束，请重试停止')
+        try:
             self._recording = False
             writer, ts_file = self._writer, self._ts_file
             if writer is None:
@@ -230,17 +244,22 @@ class Camera:
                     ts_file.close()
 
             return True
+        finally:
+            self._write_lock.release()
 
     def _validate_video(self):
         if self._recording_error is not None:
-            raise RuntimeError(f'[camera:{self.cfg.name}] 录制写入失败') from self._recording_error
+            raise RuntimeError(f'[camera:{self.cfg.name}] 录制写入失败: {self._recording_error}') from self._recording_error
         if self._frame_count == 0:
             raise RuntimeError(f'[camera:{self.cfg.name}] 没有录制到有效视频帧')
 
-        # VideoWriter.write() 没有成功标志，封装完成后检查 MP4 登记的帧数。
+        # 容器声明的帧数不一定可解码；在收尾线程中逐帧核对。
         video = cv2.VideoCapture(self._video_path)
         try:
-            count = video.get(cv2.CAP_PROP_FRAME_COUNT) if video.isOpened() else 0
+            count = 0
+            if video.isOpened():
+                while count <= self._frame_count and video.read()[0]:
+                    count += 1
         finally:
             video.release()
         if count != self._frame_count:
@@ -325,6 +344,17 @@ class DualCamera:
     @property
     def frame_counts(self) -> dict:
         return {'chest': self.chest.frame_count, 'wrist': self.wrist.frame_count}
+
+    @property
+    def pending_writes(self) -> bool:
+        return any(cam._writer is not None for cam in (self.chest, self.wrist))
+
+    @property
+    def recording_error(self):
+        for camera in (self.chest, self.wrist):
+            if camera._recording_error is not None:
+                return f'{camera.cfg.name} 写帧失败: {camera._recording_error}'
+        return None
 
     @property
     def is_ready(self) -> bool:

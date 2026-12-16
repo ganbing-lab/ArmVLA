@@ -208,11 +208,17 @@ class TestRecording(unittest.TestCase):
         self.assertTrue(rec1.last_episode_dir.endswith('_001'))
         self.assertTrue(rec2.last_episode_dir.endswith('_002'))
 
-    def test_failed_start_leaves_no_partial_episode(self):
+    def test_failed_start_preserves_files_without_success_marker(self):
         rec = EpisodeRecorder(FakeMirror(), FailingCameras(), self.tmp, fps=30)
         with self.assertRaises(RuntimeError):
             rec.start(language='x')
-        self.assertEqual(os.listdir(self.tmp), [])
+        ep = rec.last_episode_dir
+        self.assertTrue(os.path.isfile(os.path.join(ep, 'joints.csv')))
+        self.assertFalse(os.path.exists(os.path.join(ep, 'meta.json')))
+        with open(os.path.join(ep, 'quality.json'), encoding='utf8') as source:
+            report = json.load(source)
+        self.assertFalse(report['valid'])
+        self.assertIn('模拟相机打不开', report['reason'])
 
     def test_records_command_samples_when_feedback_disabled(self):
         ids = list(range(1, 8))

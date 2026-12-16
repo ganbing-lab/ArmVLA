@@ -32,7 +32,7 @@ try:
 except ImportError:
     _HAS_PIL = False
 
-from collect.services.session import release_devices
+from collect.services.session import SaveJob, release_devices
 from collect.config import CONFIG_PATH, load_config, resolve_dataset_dir
 from collect.core.servo import load_from_config
 from collect.core.mirror import MirrorController
@@ -71,9 +71,11 @@ class App(tk.Tk):
         self._cameras                             = None
         self._camera_starting = False
         self._camera_start_result = SimpleQueue()
-        self._camera_start_state_lock = threading.Lock()
         self._camera_start_thread = None
         self._closing = False
+        self._save_job: Optional[SaveJob] = None
+        self._close_after_save = False
+        self._close_error = None
         self._recorder: Optional[EpisodeRecorder] = None
 
         self._status_msg  = tk.StringVar(value='未连接')
@@ -272,6 +274,8 @@ class App(tk.Tk):
     # ------------------------------------------------------------------
 
     def _on_connect(self):
+        if self._closing:
+            return
         if self._connected:
             self._disconnect()
             return
@@ -354,9 +358,12 @@ class App(tk.Tk):
         recorder = self.__dict__.get('_recorder')
         can_record = connected and mirroring and cameras is not None
         recording = recorder is not None
-        self._btn_record.config(state='normal' if can_record or recording else 'disabled')
+        enabled = (can_record or recording) and not self._save_job and not self._closing
+        self._btn_record.config(state='normal' if enabled else 'disabled')
 
     def _on_toggle_mirror(self):
+        if self._closing:
+            return
         if not self._connected or self._mirror is None:
             messagebox.showwarning('未连接', '请先连接串口。')
             return
@@ -388,7 +395,7 @@ class App(tk.Tk):
             self._set_status('模仿中；可开始录制，或保持录制关闭。')
 
     def _on_toggle_camera(self):
-        if self._camera_starting:
+        if self._camera_starting or self._closing:
             return
         if self._cameras is None:
             selection = {
@@ -434,7 +441,9 @@ class App(tk.Tk):
         else:
             error = self._stop_record()
             if self._recorder:
-                messagebox.showerror('请重试停止录制', str(error))
+                self._close_after_save = self._save_job is not None
+                if error:
+                    messagebox.showerror('请重试停止录制', str(error))
                 return
             try:
                 self._cameras.stop()
@@ -468,15 +477,8 @@ class App(tk.Tk):
                 error = TimeoutError(f'{exc}；相机清理失败：{cleanup}')
             else:
                 cameras = None
-        with self._camera_start_state_lock:
-            closing = self._closing
-            if not closing:
-                self._camera_start_result.put((cameras, error))
-        if closing and error is None:
-            try:
-                cameras.stop()
-            except Exception:
-                pass
+        # Always transfer ownership to Tk, even if exit was requested meanwhile.
+        self._camera_start_result.put((cameras, error))
 
     def _finish_camera_start(self):
         try:
@@ -485,6 +487,11 @@ class App(tk.Tk):
             return
         self._camera_starting = False
         self._camera_start_thread = None
+        if self._closing:
+            self._cameras = cameras
+            if cameras is not None:
+                self._btn_camera.config(text='重试关闭相机', state='normal')
+            return
         if error is not None and cameras is not None:
             self._cameras = cameras
             self._btn_camera.config(text='重试关闭相机', state='normal')
@@ -508,6 +515,8 @@ class App(tk.Tk):
         self._sync_mode_controls()
 
     def _on_toggle_record(self):
+        if self._closing or self._save_job:
+            return
         if self._recorder:
             error = self._stop_record()
             if error is not None:
@@ -543,43 +552,66 @@ class App(tk.Tk):
             )
             self._recorder.start(language=lang, task=self._task.get().strip())
         except Exception as e:
-            self._recorder = None
+            if self._recorder and self._recorder.pending_shutdown:
+                self._btn_record.config(text='重试停止', state='normal')
+            else:
+                self._recorder = None
             messagebox.showerror('录制启动失败', str(e))
             return
         self._btn_record.config(text='[] 停止录制', bg='#c0392b', state='normal')
         self._rec_state.set('[*] 录制中')
 
     def _stop_record(self):
-        error = None
         recorder = self._recorder
-        if recorder is None:
+        if recorder is None or self._save_job is not None:
             return None
-        self._recorder = None
         try:
-            recorder.stop()
+            recorder.freeze()
+            job = SaveJob(recorder)
+            job.start()
         except Exception as exc:
-            if recorder.pending_shutdown is True:
-                self._recorder = recorder
-                self._btn_record.config(text='重试停止')
-                return exc
-            error = exc
+            recorder.invalid_reason = str(exc)
+            self._btn_record.config(text='重试停止', state='normal')
+            return exc
+        self._save_job = job
+        self._rec_state.set('正在保存和校验')
+        self._btn_record.config(text='保存中…', state='disabled')
+        return None
+
+    def _finish_save(self):
+        job = self._save_job
+        if job is None or job.is_alive():
+            return
+        job.join()
+        self._save_job = None
+        close_cameras, self._close_after_save = self._close_after_save, False
+        if job.error and job.recorder.pending_shutdown is True:
+            self._closing = False
+            self._btn_record.config(text='重试停止', state='normal')
+            self._rec_state.set('停止未完成')
         else:
-            ep_dir = recorder.last_episode_dir
-            if ep_dir:
-                self._episode_list.insert(0, os.path.basename(ep_dir))
-        self._btn_record.config(text='>> 开始录制', bg='#27ae60')
-        self._rec_state.set('[ ] 未录制')
-        self._elapsed_var.set('00:00')
-        self._frame_var.set('0 帧')
-        self._sync_mode_controls()
-        return error
+            self._recorder = None
+            if not job.error and job.recorder.last_episode_dir:
+                self._episode_list.insert(0, os.path.basename(job.recorder.last_episode_dir))
+            self._btn_record.config(text='>> 开始录制', bg='#27ae60')
+            self._rec_state.set('[ ] 未录制')
+            self._elapsed_var.set('00:00')
+            self._frame_var.set('0 帧')
+            self._sync_mode_controls()
+            if close_cameras and not self._closing:
+                self._on_toggle_camera()
+        if job.error:
+            if self._closing:
+                self._close_error = job.error
+            else:
+                messagebox.showerror('录制保存失败', str(job.error))
 
     # ------------------------------------------------------------------
     # 定时刷新
     # ------------------------------------------------------------------
 
     def _fault(self, reason):
-        if self._recorder:
+        if self._recorder and self._recorder.is_recording:
             self._recorder.invalid_reason = reason
         errors = self._disconnect(report=False)
         self._set_status('故障，反馈失效，请检查并手动重连：' + reason + ' '.join(errors), error=True)
@@ -600,9 +632,12 @@ class App(tk.Tk):
                 self._fault('关节反馈过期')
             elif self._recorder and self._recorder.is_recording and not self._cameras.is_ready:
                 self._fault('相机画面过期')
-            elif self._recorder and self._recorder._sample_error:
-                self._fault('写盘失败')
+            elif self._recorder and self._recorder.is_recording and self._recorder.recording_error:
+                self._fault(self._recorder.recording_error)
         self._finish_camera_start()
+        self._finish_save()
+        if self._closing and self._finish_close():
+            return
         self._update_joints()
         self._update_preview()
         self._update_recording_stats()
@@ -660,31 +695,36 @@ class App(tk.Tk):
         self._status_label.config(fg='#ff7777' if error else '#aaaaaa')
 
     def _on_close(self):
+        if self._closing:
+            return
         if self._recorder and self._recorder.is_recording:
             if not messagebox.askyesno('录制中', '正在录制，确定退出（将自动停止录制）？'):
                 return
-        with self._camera_start_state_lock:
-            self._closing = True
-            try:
-                cameras, _error = self._camera_start_result.get_nowait()
-            except Empty:
-                cameras = None
-        if cameras is not None and self._cameras is None:
-            threading.Thread(target=cameras.stop, daemon=True, name='close_cameras').start()
+        self._closing = True
         errors = self._disconnect(report=False)
-        camera_failed = False
+        if errors:
+            self._closing = False
+            self._sync_mode_controls()
+            messagebox.showerror('退出时出错', '\n'.join(errors))
+            return
+        self._finish_close()
+
+    def _finish_close(self):
+        if self._camera_starting or self._save_job:
+            self._set_status('等待相机或录制线程结束，窗口将在资源释放后关闭。')
+            return False
         if self._cameras:
             try:
                 self._cameras.stop()
             except Exception as error:
-                camera_failed = True
-                errors.append(f'关闭相机失败: {error}')
-        if errors:
-            messagebox.showerror('退出时出错', '\n'.join(errors))
-        if self._connected or self._recorder or camera_failed:
-            self._closing = False
-            return
+                self._closing = False
+                self._sync_mode_controls()
+                messagebox.showerror('退出时出错', f'关闭相机失败，请重试：{error}')
+                return False
+        if self._close_error:
+            messagebox.showerror('录制保存失败', str(self._close_error))
         self.destroy()
+        return True
 
 
 # ---------------------------------------------------------------------------

@@ -7,7 +7,7 @@
     chest_frames.csv        frame_index, timestamp            （胸口视频逐帧时间戳）
     wrist_frames.csv        frame_index, timestamp            （腕部视频逐帧时间戳）
 
-各路时间戳都以 episode 起始时刻为零点（time.monotonic 差值）。
+各路时间戳都以 episode 起始时刻为零点（time.perf_counter 差值）。
 本模块按“最近邻 + 容差”把视频帧匹配到关节样本，替代按帧号硬对齐。
 
 典型用法（后续 to_lerobot.py 里）：
@@ -27,6 +27,7 @@ from pathlib import Path
 
 from collect.timestamps import (
     load_commands,
+    training_indices,
     DEFAULT_TOLERANCE,
     coverage,
     load_frame_timestamps,
@@ -58,25 +59,12 @@ def training_rows(ep_dir, fps=30):
         raise ValueError('配置快照哈希不匹配')
     joint_ts, joints = load_joint_table(root)
     commands, targets = load_commands(root, joint_ts)
-    cameras = {name: load_frame_timestamps(root / f'{name}_frames.csv')
+    cameras = {name: load_frame_timestamps(root / f'{name}_frames.csv', strict=True)
                for name in ('chest', 'wrist')}
     if len(joints) != meta['num_frames'] or any(
             len(times) != meta['frame_counts'][name] for name, times in cameras.items()):
         raise ValueError('采样数量与元数据不一致')
-    start = max(joint_ts[0], *(t[0] for t in cameras.values()))
-    end = min(commands[-1] - 1 / fps, *(t[-1] for t in cameras.values()))
-    for i in range(int((end - start) * fps) + 1):
-        t = start + i / fps
-        if t > end:
-            break
-        state = nearest_index(t, joint_ts)
-        action = nearest_index(t + 1 / fps, commands)
-        frames = {name: nearest_index(t, times) for name, times in cameras.items()}
-        if (commands[action] <= joint_ts[state]
-                or abs(commands[action] - t - 1 / fps) > 0.5 / fps
-                or abs(joint_ts[state] - t) > 0.5 / fps
-                or any(abs(cameras[k][v] - t) > 0.5 / fps for k, v in frames.items())):
-            continue
+    for t, state, action, frames in training_indices(joint_ts, commands, cameras, fps):
         yield dict(timestamp=t, state=joints[state], action=targets[action],
                    action_timestamp=commands[action], state_timestamp=joint_ts[state],
                    frames=frames)

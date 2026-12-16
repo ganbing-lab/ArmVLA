@@ -121,7 +121,7 @@ class MirrorController:
 
     @property
     def last_sample(self) -> Optional[Tuple[float, List[float]]]:
-        """原子读取录制用的 (采样时刻 monotonic, 关节角度)。"""
+        """原子读取录制用的 (采样时刻 perf_counter, 关节角度)。"""
         with self._lock:
             if self.read_feedback:
                 timestamp, angles = self._last_actual_ts, self._last_actual_rad
@@ -148,7 +148,12 @@ class MirrorController:
         self._running = True
         self._paused  = False
         self._thread  = threading.Thread(target=self._loop, daemon=True, name='mirror')
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception:
+            self._running = False
+            self._thread = None
+            raise
 
     def stop(self):
         """停止镜像线程"""
@@ -166,6 +171,8 @@ class MirrorController:
         self._paused = True
 
     def resume(self):
+        if self.fault:
+            raise RuntimeError("故障已锁定，请断开并重新连接") from self.fault
         self._paused = False
 
     # ------------------------------------------------------------------

@@ -7,11 +7,14 @@
 ```
 episode_YYYYMMDD_NNN/
 ├── joints.csv          # 执行臂实际关节角度时序（带采样时间戳）
+├── motion.csv          # 控制周期的指令、操控臂输入及时间戳
+├── config.json         # 采集配置快照
+├── quality.json        # 验收结果或失败原因
 ├── chest.mp4           # 胸口全景视频
 ├── wrist.mp4           # 腕部视角视频
 ├── chest_frames.csv    # 胸口视频逐帧时间戳
 ├── wrist_frames.csv    # 腕部视频逐帧时间戳
-└── meta.json           # episode元信息
+└── meta.json           # 仅验收成功时发布
 ```
 
 ### v2 原始数据与验收
@@ -19,7 +22,8 @@ episode_YYYYMMDD_NNN/
 - motion.csv 与 joints.csv 逐行对应。首列是共同的周期时间。随后依次为指令写入完成时间、按执行臂关节名排列的七个目标角度、操控臂读取完成时间、按操控臂 ID 排列的原始标定角度。目标已过限位和编码器量化。夹爪实际值与目标值分别在两份表中，旋钮角度不等同夹爪开度。
 - 队列最多缓存 4096 个完整周期，满时进入故障。缺少输入或回读的周期无法形成配对，不补造数据。关闭回读时首列使用指令时刻。
 - config.json 保存本次使用的串口、设备编号、设定分辨率、标定、夹爪和质量阈值。设备编号并非相机序列号。按配置文件的 SHA-256 归档，meta.json 另记软件版本和 Git 提交，无法读取时为 null。
-- quality.json 记录验收结果。默认每路至少两个样本，首尾与内部间隔上限 250 ms，视频平均帧率至少为标称的 80%，三路交集加一帧容差至少覆盖录制时长的 85%。相邻反馈变化默认不超过 0.8 rad。旧数据无标定时仅做 ±2π 粗筛。阈值需按实机评估。故障或文件错误可能只有失败原因。仅成功时最后发布 meta.json。
+- quality.json 记录验收结果。默认每路至少两个样本，首尾与内部间隔上限 250 ms，视频平均帧率至少为标称的 80%，三路交集加一帧容差至少覆盖录制时长的 85%。相邻反馈及指令变化默认不超过 0.8 rad。旧数据无标定时仅做 ±2π 粗筛。阈值需按实机评估。按每台相机的配置帧率计算帧率门槛和匹配容差。后台逐帧解码核对 MP4，避免只依赖容器声明的帧数。启动或收尾失败时保留已经创建的文件并尽量写入失败原因；磁盘不可写时报告也可能缺失。仅成功时最后发布 meta.json。
+- `quality.json.training_rows` 为按 `recording.fps` 可生成的候选行数。零行可以作为原始记录留存，但 `meta.json.training_candidate` 为 false。有效原始记录不代表可以直接训练。
 - 相机时间为程序收到图像的时刻。做实机标定时让两路都看到夹爪，重复开合，分别对照图像中过中点的时刻与反馈过中点的插值时刻，按方向、设备和分辨率记录偏差中位数与离散度。测量前不做固定补偿，保留原始时间。
 
 ### joints.csv
@@ -60,7 +64,7 @@ frame_index,timestamp
 - 相机实际帧率通常不是精确 30fps，还会偶发丢帧，所以**不能**用「第 i 帧 ↔ 第 i 行」的方式对齐。
 - mp4 仍按配置的标称帧率写入，容器时长与实际时间可能有偏差；对齐一律以 sidecar 时间戳为准。
 
-### meta.json
+### meta.json（节选）
 
 ```json
 {
@@ -70,7 +74,7 @@ frame_index,timestamp
   "date": "2026-11-28",
   "operator": "operator",
   "duration_sec": 8.5,
-  "num_frames": 255,
+  "num_frames": 425,
   "joint_sample_source": "encoder",
   "fps": 30,
   "cameras": ["chest", "wrist"],
@@ -143,7 +147,7 @@ lerobot/
 
 调用 train.convert.align.training_rows(ep_dir, fps=30) 可从 v2 数据生成候选样本。每个网格时刻 t 取最近的两路画面与实际反馈，动作取 t + 1/fps 附近的下发目标。每路容差为半个网格周期，动作时间必须晚于反馈时间。缺匹配就跳过，不外推。旧版和关闭反馈的调试录制不能进入此路径。
 
-这里返回绝对目标，保留夹爪角度。训练前须用已知非静止序列核对 Lingbot 是否自行偏移动作、是否仅对前六维减一次当前状态，以及夹爪是否保持绝对值。尚未验证加载器，不能直接认定输出为零或可用。
+这里返回绝对目标，保留夹爪角度。静态核对 Robbyant/lingbot-vla（非 v2）公开 main 源码：[VLADataset.get_delta_timestamps](https://github.com/Robbyant/lingbot-vla/blob/main/lingbotvla/data/vla_data/base_dataset.py) 从当前行开始取动作块，[FeatureTransform.apply](https://github.com/Robbyant/lingbot-vla/blob/main/lingbotvla/data/vla_data/utils.py) 在归一化前对开启 `subtract_state` 的特征减一次当前状态。按本项目配置，转换端不再减状态、不再平移动作，前六维由加载器计算增量，夹爪保留绝对值。网格缺行时转换器应分段，不可把间断的行拼成等间距动作块。实际训练前仍须固定依赖版本，用非静止序列联调索引、归一化与逆变换。
 > 图像列用 `align.py` 的匹配结果从视频里取帧，取不到（返回 None）的帧跳过，不能回退到按索引对齐。
 
 ### robot_config.yaml 映射
