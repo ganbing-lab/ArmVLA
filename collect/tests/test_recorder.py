@@ -160,7 +160,8 @@ class TestRecording(unittest.TestCase):
 
     def test_duplicate_samples_are_skipped(self):
         rec = self._record_with_stalled_joints(FakeCameras(chest_count=2, wrist_count=2))
-        rec.stop()
+        with self.assertRaisesRegex(RuntimeError, '样本不足'):
+            rec.stop()
         path = os.path.join(rec.last_episode_dir, 'joints.csv')
         with open(path, newline='', encoding='utf-8') as f:
             rows = list(csv.reader(f))
@@ -179,7 +180,7 @@ class TestRecording(unittest.TestCase):
 
     def test_rejects_low_coverage_in_either_camera(self):
         rec = self._record_with_stalled_joints(FakeCameras(chest_count=2, wrist_count=3))
-        with self.assertRaisesRegex(RuntimeError, r'：wrist 2/3'):
+        with self.assertRaisesRegex(RuntimeError, r'wrist 2/3'):
             rec.stop()
         self.assertFalse(os.path.exists(os.path.join(rec.last_episode_dir, 'meta.json')))
 

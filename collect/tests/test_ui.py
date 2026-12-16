@@ -1,6 +1,7 @@
 """GUI callback regressions without creating windows or opening hardware."""
 
 import unittest
+import time
 import threading
 from queue import SimpleQueue
 from copy import deepcopy
@@ -112,8 +113,8 @@ class TestCameraDeviceSelection(unittest.TestCase):
     @patch('collect.ui.app.Image.fromarray')
     def test_preview_updates_both_camera_views(self, _image, _photo, _color, _resize):
         cameras = Mock()
-        cameras.chest.grab.return_value = Mock(image='chest-frame')
-        cameras.wrist.grab.return_value = Mock(image='wrist-frame')
+        cameras.chest.grab.return_value = Mock(image='chest-frame', timestamp=time.monotonic())
+        cameras.wrist.grab.return_value = Mock(image='wrist-frame', timestamp=time.monotonic())
         self.app._cameras = cameras
         self.app._preview_images = {'chest': None, 'wrist': None}
 
@@ -148,6 +149,17 @@ class TestConnectionCleanup(unittest.TestCase):
         self.app._elapsed_var = Mock()
         self.app._frame_var = Mock()
         self.app._episode_list = Mock()
+
+    def test_stop_mirroring_precedes_finalization(self):
+        app = self.app
+        app._connected = app._mirroring = True
+        effects = Mock()
+        app._mirror = effects.mirror
+        app._stop_record = effects.save
+        effects.save.return_value = None
+        app._on_toggle_mirror()
+        self.assertEqual([call[0] for call in effects.mock_calls], ['mirror.stop', 'save'])
+        self.assertFalse(app._mirroring)
 
     @patch('collect.ui.app.messagebox.showerror')
     def test_disconnect_releases_hardware_before_failed_save_dialog(self, dialog):

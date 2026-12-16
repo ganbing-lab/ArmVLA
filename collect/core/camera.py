@@ -46,6 +46,7 @@ class Camera:
 
     def __init__(self, cfg: CameraConfig):
         self.cfg = cfg
+        self._write_lock = threading.Lock()
         self._cap: Optional[cv2.VideoCapture] = None
         self._latest: Optional[Frame] = None
         self._lock = threading.Lock()
@@ -77,6 +78,9 @@ class Camera:
         self._cap.set(cv2.CAP_PROP_BUFFERSIZE,   1)  # 减小缓冲，降低延迟
 
     def start(self):
+        if self._thread and self._thread.is_alive():
+            raise RuntimeError("相机线程尚未退出")
+        self._latest = None
         self.open()
         self._running = True
         self._thread = threading.Thread(
@@ -88,6 +92,8 @@ class Camera:
         self._running = False
         if self._thread:
             self._thread.join(timeout=2.0)
+            if self._thread.is_alive():
+                raise TimeoutError(f"{self.cfg.name} 相机线程未退出")
             self._thread = None
         try:
             self.stop_recording()
@@ -112,10 +118,11 @@ class Camera:
             frame = Frame(image=img, timestamp=ts)
             with self._lock:
                 self._latest = frame
+            with self._write_lock:
                 self._write_frame(frame)
 
     def _write_frame(self, frame: Frame):
-        """调用方需持有 self._lock。"""
+        """调用方需持有 self._write_lock。"""
         if not self._recording or frame.timestamp < self._start_epoch:
             return
         expected_shape = (self.cfg.height, self.cfg.width, 3)
@@ -129,7 +136,7 @@ class Camera:
             self._recording = False
 
     def _record_frame_timestamp(self, ts: float):
-        """调用方需持有 self._lock"""
+        """调用方需持有 self._write_lock"""
         idx = self._frame_count
         self._frame_count += 1
         rel = ts - self._start_epoch
@@ -166,7 +173,7 @@ class Camera:
         start_epoch: Optional[float] = None,
     ):
         """开始录制到 mp4，可选写逐帧时间戳 sidecar"""
-        with self._lock, ExitStack() as cleanup:
+        with self._write_lock, ExitStack() as cleanup:
             if self._writer is not None:
                 raise RuntimeError(f'[camera:{self.cfg.name}] 请先结束本次录制')
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
@@ -206,11 +213,11 @@ class Camera:
             self._validate_video()
 
     def _pause_recording(self):
-        with self._lock:
+        with self._write_lock:
             self._recording = False
 
     def _finish_recording(self) -> bool:
-        with self._lock:
+        with self._write_lock:
             self._recording = False
             writer, ts_file = self._writer, self._ts_file
             if writer is None:
@@ -320,7 +327,8 @@ class DualCamera:
     @property
     def is_ready(self) -> bool:
         """两路相机均已采到帧"""
-        return self.chest.grab() is not None and self.wrist.grab() is not None
+        return all(frame is not None and time.monotonic() - frame.timestamp <= 0.5
+                   for frame in self.grab_both())
 
 
 # ---------------------------------------------------------------------------

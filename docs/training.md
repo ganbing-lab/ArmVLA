@@ -1,5 +1,7 @@
 # Linux 训练流程
 
+> 从仓库根目录运行 python -m unittest discover -s train/tests -t train/tests，使 Linux 端能导入同仓库的 collect.timestamps。双路对齐与未来指令预处理见 [数据格式](data_format.md)。下文的 LeRobot 转换、训练启动及部署脚本为计划接口。训练前需替换配置占位路径，验证模型加载器动作索引、增量处理和小样本训练。
+
 ## 环境准备
 
 参考 Lingbot VLA 官方安装文档：

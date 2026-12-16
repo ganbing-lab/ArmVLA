@@ -3,6 +3,7 @@
 import bisect
 import csv
 import math
+import json
 import os
 from itertools import chain
 from typing import List, Optional, Sequence, Tuple
@@ -41,6 +42,18 @@ def load_frame_timestamps(path: str) -> List[float]:
     return timestamps
 
 
+DEFAULT_NAMES = ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper']
+
+
+def joint_names(config):
+    names = config.get('executor_servos', {}).get('joint_names', DEFAULT_NAMES)
+    if (not isinstance(names, list) or len(names) != 7 or
+            not all(isinstance(n, str) and n.strip() and n != 'timestamp' for n in names)
+            or len(set(names)) != 7):
+        raise ValueError("需要七个不重复的关节列名")
+    return names
+
+
 def load_joint_table(ep_dir: str) -> Tuple[List[float], List[List[float]]]:
     """读取 joints.csv，返回 (时间戳列表, 关节列表)"""
     path = os.path.join(ep_dir, 'joints.csv')
@@ -48,12 +61,40 @@ def load_joint_table(ep_dir: str) -> Tuple[List[float], List[List[float]]]:
     joints: List[List[float]] = []
     with open(path, 'r', encoding='utf-8', newline='') as f:
         reader = csv.reader(f)
-        next(reader, None)  # header
+        snapshot = os.path.join(ep_dir, 'config.json')
+        config = {}
+        if os.path.exists(snapshot):
+            with open(snapshot, encoding='utf8') as source:
+                config = json.load(source)
+        names = joint_names(config)
+        if next(reader, None) != ['timestamp', *names]:
+            raise ValueError(f'{path}: 非法关节表头')
+        step = config.get('recording', {}).get('max_step_rad', 0.8)
+        bounds = [(-math.tau, math.tau)] * 7
+        if 'servo_calibration' in config:
+            bounds = []
+            for sid in config['executor_servos']['ids']:
+                cal = config['servo_calibration'][str(sid)]
+                scale = cal['range_rad'] / cal['range_enc'] * (-1 if cal['reverse'] else 1)
+                bounds.append(sorted((cal[k] - cal['zero_pos']) * scale
+                                     for k in ('min_enc', 'max_enc')))
+            if len(bounds) != 7:
+                raise ValueError("标定数量错误")
         for row in reader:
             if not row:
                 continue
-            timestamps.append(float(row[0]))
-            joints.append([float(v) for v in row[1:]])
+            if len(row) != 8:
+                raise ValueError(f'{path}:{reader.line_num} 关节列数错误')
+            ts, *values = map(float, row)
+            if ts < 0 or (timestamps and ts <= timestamps[-1]):
+                raise ValueError(f'{path}:{reader.line_num} 关节时间戳错误')
+            for i, (value, (lo, hi)) in enumerate(zip(values, bounds)):
+                if not lo - 1e-6 <= value <= hi + 1e-6:
+                    raise ValueError(f'{path}:{reader.line_num} {names[i]} 非有限或越界')
+                if joints and abs(value - joints[-1][i]) > step:
+                    raise ValueError(f'{path}:{reader.line_num} {names[i]} 异常跳变')
+            timestamps.append(ts)
+            joints.append(values)
     _ensure_sorted(timestamps, path)
     return timestamps, joints
 
@@ -121,3 +162,33 @@ def coverage(
     hit = sum(1 for m in matches if m is not None)
     total = len(matches)
     return hit, total, (hit / total if total else 0.0)
+
+
+def load_commands(ep_dir, joint_ts):
+    """Validate the one-to-one cycle log and return command times and targets."""
+    with open(os.path.join(ep_dir, 'config.json'), encoding='utf8') as source:
+        config = json.load(source)
+    prefix = ['timestamp', 'command_timestamp', *['command_' + n for n in joint_names(config)],
+              'controller_timestamp']
+    ids = config.get('controller_servos', {}).get('ids')
+    times, targets = [], []
+    with open(os.path.join(ep_dir, 'motion.csv'), encoding='utf8', newline='') as source:
+        reader = csv.reader(source)
+        header = next(reader, [])
+        suffix = [f'controller_{i}' for i in ids] if ids else header[len(prefix):]
+        if not suffix or header != prefix + suffix:
+            raise ValueError('motion.csv 表头错误')
+        for index, row in enumerate(reader):
+            values = list(map(float, row))
+            if len(values) != len(header) or not all(map(math.isfinite, values)):
+                raise ValueError('motion.csv 列数或数值错误')
+            stamp, command = values[:2]
+            if (index >= len(joint_ts) or stamp != joint_ts[index]
+                    or not 0 <= values[9] <= command <= stamp
+                    or (index and values[9] <= joint_ts[index - 1])):
+                raise ValueError('motion.csv 与关节采样周期不一致')
+            times.append(command)
+            targets.append(values[2:9])
+    if len(times) != len(joint_ts):
+        raise ValueError('motion.csv 样本缺失')
+    return times, targets

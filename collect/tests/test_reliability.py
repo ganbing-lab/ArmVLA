@@ -1,0 +1,115 @@
+import csv
+import json
+import shutil
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from collect.config import load_config
+from collect.core.mirror import MirrorController
+from collect.core.recorder import EpisodeRecorder
+from collect.services.session import Cycle, release_devices
+from collect.services.validation import inspect_streams
+from collect.tests.test_mirror import FakeArm
+from collect.tests.test_recorder import FakeCameras, make_temp_dir
+from collect.timestamps import DEFAULT_NAMES, load_joint_table
+
+
+class TestReliability(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(make_temp_dir('_quality_'))
+        self.addCleanup(shutil.rmtree, self.root)
+        ids = list(range(1, 8))
+        self.mirror = MirrorController(FakeArm(ids), FakeArm(ids), {i: i for i in ids})
+
+    def test_consecutive_misses_latch_fault(self):
+        event = threading.Event()
+        self.mirror.on_error = lambda exc: event.set()
+        self.mirror.controller_arm.fail = True
+        self.mirror.start()
+        self.addCleanup(self.mirror.stop)
+        self.assertTrue(event.wait(2))
+        self.mirror.controller_arm.fail = False
+        with self.assertRaises(RuntimeError):
+            self.mirror.start()
+        self.assertFalse(self.mirror.executor_arm.written)
+
+    def test_timeout_retains_thread_and_bus(self):
+        worker = self.mirror._thread = Mock()
+        worker.is_alive.return_value = True
+        bus = Mock()
+        with self.assertRaises(TimeoutError):
+            release_devices(self.mirror, None, None, bus)
+        self.assertIs(self.mirror._thread, worker)
+        bus.close.assert_not_called()
+        with self.assertRaises(RuntimeError):
+            self.mirror.start()
+
+    def test_joint_csv_rejects_bad_header_columns_range_and_jump(self):
+        header = ['timestamp', *DEFAULT_NAMES]
+        for rows in [
+            [['time', *DEFAULT_NAMES], [0] * 8],
+            [header, [0, 'nan', 2]], [header, [0, 'nan', *([0] * 6)]],
+            [header, [0, 'inf', *([0] * 6)]], [header, [0] + [10] * 7],
+            [header, [0] * 8, [0.02] + [1] * 7],
+            [header, [0] * 8, [0] * 8],
+        ]:
+            with self.subTest(rows=rows):
+                with (self.root / 'joints.csv').open('w', newline='') as dest:
+                    csv.writer(dest).writerows(rows)
+                with self.assertRaises(ValueError):
+                    load_joint_table(self.root)
+
+    def test_interruption_and_slow_video(self):
+        full = [i / 30 for i in range(300)]
+        for times in (full[:1], full[::2], full[:90] + full[103:], full[:-30]):
+            report = inspect_streams(full, {'chest': full, 'wrist': times}, 10, 30, {})
+            self.assertTrue(report['errors'])
+        self.assertTrue(inspect_streams(full[:70] + full[90:], {'chest': full}, 10, 30, {})['errors'])
+
+    def record(self, wrist_count):
+        config = load_config()
+        config['controller_servos']['ids'] = self.mirror.controller_arm.ids
+        config['executor_servos']['joint_names'][0] = 'base'
+        rec = EpisodeRecorder(self.mirror, FakeCameras(300, wrist_count), self.root, config=config)
+        with patch('collect.core.recorder.time', wraps=time) as clock:
+            clock.monotonic.return_value = 100
+            rec.start()
+            for i in range(500):
+                t = 100 + i / 50
+                self.mirror.samples.publish(Cycle(t + .002, (0,) * 7, t + .001,
+                                                  (.1,) * 7, t, (.2,) * 7))
+            clock.monotonic.return_value = 110
+            rec.stop()
+        return Path(rec.last_episode_dir)
+
+    def test_full_rate_queue_and_config(self):
+        ep = self.record(300)
+        meta = json.loads((ep / 'meta.json').read_text(encoding='utf8'))
+        self.assertTrue(meta['training_candidate'])
+        self.assertEqual(len(meta['config_sha256']), 64)
+        self.assertEqual(len(load_joint_table(ep)[0]), 500)
+        with (ep / 'motion.csv').open() as source:
+            rows = list(csv.DictReader(source))
+        self.assertEqual(len(rows), 500)
+        from train.convert.align import training_rows
+        samples = list(training_rows(ep))
+        self.assertGreater(len(samples), 290)
+        self.assertTrue(all(r['action_timestamp'] > r['state_timestamp'] for r in samples))
+        self.assertEqual(samples[0]['action'], [.1] * 7)
+        self.assertEqual(samples[0]['state'], [0] * 7)
+        (ep / 'config.json').write_text('{}')
+        with self.assertRaises(ValueError):
+            list(training_rows(ep))
+        self.assertEqual(float(rows[-1]['command_base']), .1)
+        self.assertEqual(float(rows[-1]['controller_1']), .2)
+
+    def test_single_wrist_frame_never_published(self):
+        with self.assertRaisesRegex(RuntimeError, 'wrist'):
+            self.record(1)
+        ep = next(self.root.iterdir())
+        self.assertFalse((ep / 'meta.json').exists())
+        self.assertTrue((ep / 'motion.csv').exists())
+        self.assertFalse(json.loads((ep / 'quality.json').read_text(encoding='utf8'))['valid'])

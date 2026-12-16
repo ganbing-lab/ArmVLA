@@ -30,6 +30,7 @@ gripper_control:
   controller_servo_id: 17
   executor_servo_id: 7
   increasing_opens: true
+  encoder_period: 4096  # 物理编码器周期
   controller_counts_per_turn: 4096
 
 # 各关节的编码器→弧度换算参数
@@ -76,6 +77,10 @@ recording:
   # 是否回读执行臂实际位置作为录制数据（true=录实际角度，推荐）
   # false 时只用操控臂映射出的指令目标值，仅用于无反馈调试
   read_executor_feedback: true
+  max_step_rad: 0.8  # 相邻实际关节样本的最大变化，需实机标定
+  max_gap_sec: 0.25
+  min_fps_ratio: 0.8
+  min_overlap_ratio: 0.85
 
 # 镜像时对操控臂角度的钳位范围（弧度）
 # 只对需要钳位的关节配置，键为操控臂舵机ID

@@ -4,7 +4,7 @@
 布局：
   左栏  -- 系统状态 + 连接控制
   中栏  -- 实时关节角度显示
-  右栏  -- 相机预览（chest / wrist 切换）
+  右栏  -- 相机预览（chest / wrist 并排）
   底栏  -- 语言指令输入 + 录制按钮 + episode 列表
 
 运行：python -m collect.ui.app
@@ -32,6 +32,7 @@ try:
 except ImportError:
     _HAS_PIL = False
 
+from collect.services.session import release_devices
 from collect.config import CONFIG_PATH, load_config, resolve_dataset_dir
 from collect.core.servo import load_from_config
 from collect.core.mirror import MirrorController
@@ -97,8 +98,9 @@ class App(tk.Tk):
         # --- 顶部状态栏 ---
         topbar = tk.Frame(self, bg='#2d2d2d', pady=4)
         topbar.pack(fill='x', side='top')
-        tk.Label(topbar, textvariable=self._status_msg,
-                 bg='#2d2d2d', fg='#aaaaaa', font=('Consolas', 10)).pack(side='left', padx=12)
+        self._status_label = tk.Label(topbar, textvariable=self._status_msg,
+                 bg='#2d2d2d', fg='#aaaaaa', font=('Consolas', 10))
+        self._status_label.pack(side='left', padx=12)
         tk.Label(topbar, textvariable=self._rec_state,
                  bg='#2d2d2d', fg='#ff5555', font=('Consolas', 10, 'bold')).pack(side='right', padx=12)
 
@@ -275,7 +277,8 @@ class App(tk.Tk):
             return
         port = self._port_var.get().strip()
         try:
-            bus, executor, controller, mirror_map, clamp = load_from_config(CONFIG_PATH, port=port)
+            bus, executor, controller, mirror_map, clamp = load_from_config(CONFIG_PATH, port=port, config=self.cfg)
+            self._active_port = port
             self._bus          = bus
             self._executor     = executor
             self._controller   = controller
@@ -308,23 +311,15 @@ class App(tk.Tk):
             messagebox.showerror('连接失败', '\n'.join(errors))
 
     def _release_connection(self, *, connection_failed=False):
-        errors = []
-        operations = []
-        if self._mirror is not None:
-            operations.append(('停止镜像', self._mirror.stop))
-        if self._executor is not None:
-            operations.append(('关闭执行臂扭矩', self._executor.disable_torque))
-        if connection_failed and self._controller is not None:
-            operations.append(('关闭操控臂扭矩', self._controller.disable_torque))
-        if self._bus is not None:
-            operations.append(('关闭串口', self._bus.close))
-
-        for label, operation in operations:
-            try:
-                operation()
-            except Exception as error:
-                errors.append(f'{label}失败: {error}')
-
+        try:
+            errors = release_devices(self._mirror, self._executor,
+                                     self._controller if connection_failed else None, self._bus)
+        except TimeoutError as exc:
+            self._mirroring = False
+            self._sync_mode_controls()
+            return [str(exc)]
+        for var in self.__dict__.get('_joint_vars', []):
+            var.set('-')
         self._mirror = self._executor = self._controller = self._bus = self._mirror_map = None
         self._connected = False
         self._mirroring = False
@@ -358,7 +353,7 @@ class App(tk.Tk):
                 mirror_button.config(text='开始模仿', bg='#27ae60')
         recorder = self.__dict__.get('_recorder')
         can_record = connected and mirroring and cameras is not None
-        recording = recorder is not None and recorder.is_recording
+        recording = recorder is not None
         self._btn_record.config(state='normal' if can_record or recording else 'disabled')
 
     def _on_toggle_mirror(self):
@@ -366,8 +361,12 @@ class App(tk.Tk):
             messagebox.showwarning('未连接', '请先连接串口。')
             return
         if self._mirroring:
+            try:
+                self._mirror.stop()
+            except TimeoutError as exc:
+                self._fault(str(exc))
+                return
             error = self._stop_record()
-            self._mirror.stop()
             self._mirroring = False
             self._sync_mode_controls()
             self._set_status('模仿已停止；串口仍保持连接。')
@@ -407,6 +406,7 @@ class App(tk.Tk):
                     for name, device_id in selection.items()
                 }
                 cameras = dual_camera_from_config(camera_cfg)
+                self._active_cameras = camera_cfg
             except (KeyError, TypeError, ValueError) as error:
                 messagebox.showerror('相机配置错误', f'请检查相机配置（{error}）。')
                 return
@@ -433,12 +433,16 @@ class App(tk.Tk):
                 messagebox.showerror('相机错误', f'无法启动相机连接：{error}')
         else:
             error = self._stop_record()
-            camera_error = None
+            if self._recorder:
+                messagebox.showerror('请重试停止录制', str(error))
+                return
             try:
                 self._cameras.stop()
             except Exception as exc:
-                camera_error = exc
-            finally:
+                self._set_status(f'关闭相机失败，请重试：{exc}', error=True)
+                self._sync_mode_controls()
+                return
+            else:
                 self._cameras = None
                 self._btn_camera.config(text='开启相机', bg='#444444')
                 for label in self._preview_labels.values():
@@ -446,9 +450,7 @@ class App(tk.Tk):
                 self._preview_images.clear()
             if error is not None:
                 messagebox.showerror('录制保存失败', str(error))
-            if camera_error is not None:
-                messagebox.showerror('关闭相机失败', str(camera_error))
-            elif error is None:
+            else:
                 self._set_status('相机已关闭，可以重新选择设备编号。')
             for selector in self._camera_device_selectors.values():
                 selector.config(state='readonly')
@@ -462,12 +464,14 @@ class App(tk.Tk):
             error = exc
             try:
                 cameras.stop()
-            except Exception:
-                pass
+            except Exception as cleanup:
+                error = TimeoutError(f'{exc}；相机清理失败：{cleanup}')
+            else:
+                cameras = None
         with self._camera_start_state_lock:
             closing = self._closing
             if not closing:
-                self._camera_start_result.put((cameras if error is None else None, error))
+                self._camera_start_result.put((cameras, error))
         if closing and error is None:
             try:
                 cameras.stop()
@@ -481,6 +485,11 @@ class App(tk.Tk):
             return
         self._camera_starting = False
         self._camera_start_thread = None
+        if error is not None and cameras is not None:
+            self._cameras = cameras
+            self._btn_camera.config(text='重试关闭相机', state='normal')
+            self._set_status(str(error), error=True)
+            return
         if error is not None:
             self._btn_camera.config(text='开启相机', state='normal', bg='#444444')
             for selector in self._camera_device_selectors.values():
@@ -499,7 +508,7 @@ class App(tk.Tk):
         self._sync_mode_controls()
 
     def _on_toggle_record(self):
-        if self._recorder and self._recorder.is_recording:
+        if self._recorder:
             error = self._stop_record()
             if error is not None:
                 messagebox.showerror('录制保存失败', str(error))
@@ -516,18 +525,22 @@ class App(tk.Tk):
         if self._cameras is None:
             messagebox.showwarning('相机未开', '录制需要相机；如果只想模仿，可以保持录制关闭。')
             return
+        if not self._cameras.is_ready or self._mirror.fault:
+            messagebox.showwarning('设备未就绪', '请确认两路相机和关节反馈正常')
+            return
         lang = self._language.get().strip()
         if not lang:
             messagebox.showwarning('缺少指令', '请输入语言指令')
             return
 
-        self._recorder = EpisodeRecorder(
-            mirror=self._mirror,
-            cameras=self._cameras,
-            output_dir=resolve_dataset_dir(self.cfg, CONFIG_PATH),
-            fps=self.cfg['recording']['fps'],
-        )
         try:
+            config = {**self.cfg, 'cameras': self._active_cameras,
+                      'serial': {**self.cfg['serial'], 'port': self._active_port}}
+            self._recorder = EpisodeRecorder(
+                mirror=self._mirror, cameras=self._cameras, config=config,
+                output_dir=resolve_dataset_dir(self.cfg, CONFIG_PATH),
+                fps=self.cfg['recording']['fps'],
+            )
             self._recorder.start(language=lang, task=self._task.get().strip())
         except Exception as e:
             self._recorder = None
@@ -545,6 +558,10 @@ class App(tk.Tk):
         try:
             recorder.stop()
         except Exception as exc:
+            if isinstance(exc, TimeoutError) and recorder._thread:
+                self._recorder = recorder
+                self._btn_record.config(text='重试停止')
+                return exc
             error = exc
         else:
             ep_dir = recorder.last_episode_dir
@@ -561,6 +578,12 @@ class App(tk.Tk):
     # 定时刷新
     # ------------------------------------------------------------------
 
+    def _fault(self, reason):
+        if self._recorder:
+            self._recorder.invalid_reason = reason
+        errors = self._disconnect(report=False)
+        self._set_status('故障，反馈失效，请检查并手动重连：' + reason + ' '.join(errors), error=True)
+
     def _tick(self):
         latest_error = None
         while True:
@@ -568,8 +591,17 @@ class App(tk.Tk):
                 latest_error = self._mirror_errors.get_nowait()
             except Empty:
                 break
-        if latest_error is not None and self._connected:
-            self._set_status(f'镜像错误: {latest_error}', error=True)
+        if self._connected and self._mirroring:
+            sample = self._mirror.last_sample
+            last = sample[0] if sample else self._mirror.started_at
+            if latest_error or self._mirror.fault:
+                self._fault(str(latest_error or self._mirror.fault))
+            elif time.monotonic() - last > max(0.25, 3 * self._mirror.interval):
+                self._fault('关节反馈过期')
+            elif self._recorder and self._recorder.is_recording and not self._cameras.is_ready:
+                self._fault('相机画面过期')
+            elif self._recorder and self._recorder._sample_error:
+                self._fault('写盘失败')
         self._finish_camera_start()
         self._update_joints()
         self._update_preview()
@@ -577,7 +609,9 @@ class App(tk.Tk):
         self.after(self.UPDATE_MS, self._tick)
 
     def _update_joints(self):
-        if not self._connected or self._mirror is None:
+        if not self._connected or not self._mirroring or self._mirror is None:
+            for var in self._joint_vars:
+                var.set('-')
             return
         sample = self._mirror.last_sample
         angles = sample[1] if sample is not None else None
@@ -595,6 +629,10 @@ class App(tk.Tk):
             camera = getattr(self._cameras, name)
             frame = camera.grab()
             label = self._preview_labels[name]
+            if frame is not None and time.monotonic() - frame.timestamp > 0.5:
+                label.config(image='', text=f'{self.CAMERA_ROLES[name]}画面过期')
+                self._preview_images[name] = None
+                continue
             if frame is None:
                 if self._preview_images.get(name) is not None:
                     label.config(image='', text=f'等待{self.CAMERA_ROLES[name]}相机画面')
@@ -619,6 +657,7 @@ class App(tk.Tk):
 
     def _set_status(self, msg: str, error: bool = False):
         self._status_msg.set(msg)
+        self._status_label.config(fg='#ff7777' if error else '#aaaaaa')
 
     def _on_close(self):
         if self._recorder and self._recorder.is_recording:
@@ -633,13 +672,18 @@ class App(tk.Tk):
         if cameras is not None and self._cameras is None:
             threading.Thread(target=cameras.stop, daemon=True, name='close_cameras').start()
         errors = self._disconnect(report=False)
+        camera_failed = False
         if self._cameras:
             try:
                 self._cameras.stop()
             except Exception as error:
+                camera_failed = True
                 errors.append(f'关闭相机失败: {error}')
         if errors:
             messagebox.showerror('退出时出错', '\n'.join(errors))
+        if self._connected or self._recorder or camera_failed:
+            self._closing = False
+            return
         self.destroy()
 
 
