@@ -32,7 +32,7 @@ class FeetechBus:
     """串口总线，所有舵机共用一个实例"""
 
     def __init__(self, port: str, baudrate: int = 1_000_000, timeout: float = 0.5):
-        self.ser = serial.Serial(port, baudrate, timeout=timeout)
+        self.ser = serial.Serial(port, baudrate, timeout=timeout, write_timeout=timeout)
         self._lock = __import__('threading').Lock()
 
     def close(self):
@@ -49,7 +49,8 @@ class FeetechBus:
     def _write_packet(self, packet: list):
         chk = self._checksum(packet)
         packet.append(chk)
-        self.ser.write(bytes(packet))
+        if self.ser.write(bytes(packet)) != len(packet):
+            raise OSError('串口未完整写入指令')
 
     # ------------------------------------------------------------------
     # 单舵机写
@@ -145,10 +146,7 @@ class FeetechBus:
             while time.perf_counter() < deadline and len(got) < len(ids):
                 waiting = self.ser.in_waiting
                 if waiting:
-                    try:
-                        buf += self.ser.read(waiting)
-                    except Exception:
-                        break
+                    buf += self.ser.read(waiting)
                 while len(buf) >= 8:
                     if (buf[:2] != b'\xff\xff' or buf[3] != 4
                             or buf[7] != self._checksum(buf[:7])):
@@ -291,6 +289,7 @@ class ArmServos:
         """发送目标角度，rad_dict: {servo_id: rad}"""
         enc_dict = self.cal.rad_dict_to_enc(rad_dict)
         self.bus.sync_write_positions(enc_dict, speed=speed)
+        return self.cal.enc_dict_to_rad(enc_dict)
 
     def read_as_list(self, *, timeout: float = 0.05) -> Optional[List[float]]:
         """
@@ -308,7 +307,7 @@ class ArmServos:
 # 工厂函数：从 config.yaml 创建实例
 # ---------------------------------------------------------------------------
 
-def load_from_config(config_path: Optional[str] = None, *, port: Optional[str] = None) -> tuple:
+def load_from_config(config_path: Optional[str] = None, *, port: Optional[str] = None, config=None) -> tuple:
     """
     返回 (bus, executor_arm, controller_arm, mirror_map, clamp)
     executor_arm / controller_arm: ArmServos 实例
@@ -316,7 +315,7 @@ def load_from_config(config_path: Optional[str] = None, *, port: Optional[str] =
     clamp: {controller_id: (min_rad, max_rad)}，可直接传给 MirrorController
     port: 可选，由界面传入以覆盖配置里的串口号。
     """
-    cfg = load_config(CONFIG_PATH if config_path is None else config_path)
+    cfg = config if config is not None else load_config(CONFIG_PATH if config_path is None else config_path)
     serial_cfg = cfg['serial']
     selected_port = serial_cfg['port'] if port is None else port
     cal = ServoCalibration(cfg['servo_calibration'])

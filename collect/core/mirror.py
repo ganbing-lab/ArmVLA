@@ -5,9 +5,11 @@
 - 支持对指定关节做角度钳位（如操控臂11/12为180度但只用中间90度）
 - 线程安全，可随时暂停/恢复
 
-时间戳统一使用 time.monotonic()，便于与视频帧时间戳做相对对齐。
+时间戳统一使用 sample_clock()，便于与视频帧时间戳做相对对齐。
 """
 
+from ..services.session import Cycle, SampleChannel
+from time import perf_counter as sample_clock
 import threading
 import time
 from typing import Dict, Optional, Callable, List, Tuple
@@ -57,6 +59,8 @@ class MirrorController:
         self.on_error       = on_error
         self.gripper_control = gripper_control
 
+        self.samples = SampleChannel()
+        self.fault = None
         self._running   = False
         self._paused    = False
         self._thread: Optional[threading.Thread] = None
@@ -107,7 +111,7 @@ class MirrorController:
 
     @property
     def last_actual_timestamp(self) -> float:
-        """上次实际角度采样时刻（time.monotonic()）"""
+        """上次实际角度采样时刻（sample_clock()）"""
         with self._lock:
             return self._last_actual_ts
 
@@ -117,7 +121,7 @@ class MirrorController:
 
     @property
     def last_sample(self) -> Optional[Tuple[float, List[float]]]:
-        """原子读取录制用的 (采样时刻 monotonic, 关节角度)。"""
+        """原子读取录制用的 (采样时刻 perf_counter, 关节角度)。"""
         with self._lock:
             if self.read_feedback:
                 timestamp, angles = self._last_actual_ts, self._last_actual_rad
@@ -131,14 +135,25 @@ class MirrorController:
 
     def start(self):
         """启动镜像线程（操控臂已扭矩关闭，执行臂已扭矩开启）"""
+        if self.fault:
+            raise RuntimeError("故障已锁定，请断开并重新连接") from self.fault
         if self._running:
             return
+        if self._thread and self._thread.is_alive():
+            raise RuntimeError("上次镜像尚未停止")
+        self._last_actual_rad = self._last_command_rad = None
+        self.started_at = sample_clock()
         self._last_gripper_knob_enc = None
         self._gripper_target_enc = None
         self._running = True
         self._paused  = False
         self._thread  = threading.Thread(target=self._loop, daemon=True, name='mirror')
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception:
+            self._running = False
+            self._thread = None
+            raise
 
     def stop(self):
         """停止镜像线程"""
@@ -146,6 +161,9 @@ class MirrorController:
         self._running = False
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
+            if self._thread.is_alive():
+                self.fault = TimeoutError("镜像线程未退出，请重试断开")
+                raise self.fault
         self._thread = None
 
     def pause(self):
@@ -153,6 +171,8 @@ class MirrorController:
         self._paused = True
 
     def resume(self):
+        if self.fault:
+            raise RuntimeError("故障已锁定，请断开并重新连接") from self.fault
         self._paused = False
 
     # ------------------------------------------------------------------
@@ -160,11 +180,18 @@ class MirrorController:
     # ------------------------------------------------------------------
 
     def _loop(self):
+        misses = 0
         while self._running:
             t0 = time.perf_counter()
             try:
-                self._tick(deadline=t0 + self.interval)
+                complete = self._tick(deadline=t0 + self.interval)
+                misses = 0 if complete or self._paused else misses + 1
+                if misses >= 3:
+                    raise RuntimeError("连续三个控制周期缺少完整反馈")
             except Exception as e:
+                self._paused = True
+                self._running = False
+                self.fault = e
                 if self.on_error:
                     self.on_error(e)
                 else:
@@ -180,10 +207,15 @@ class MirrorController:
             deadline = time.perf_counter() + self.interval
         # Keep raw encoder counts so circular knob wrap can be treated as a delta.
         ctrl_enc = self.controller_arm.read_positions_enc()
+        controller_time = sample_clock()
+        if self._running and controller_time - (self.last_sample or (self.started_at,))[0] > max(0.25, 3 * self.interval):
+            raise TimeoutError("关节反馈过期")
+        sent = False
+        actual = None
         ctrl_rad = self.controller_arm.cal.enc_dict_to_rad(ctrl_enc)
-        if not any(v is None for v in ctrl_rad.values()):
+        if all(ctrl_rad.get(i) is not None for i in self.controller_arm.ids):
             self._update_gripper_target(ctrl_enc)
-            self._apply_mirror(ctrl_rad)
+            sent = self._apply_mirror(ctrl_rad)
 
         # 2. 回读执行臂实际位置（录制/界面使用）
         # 两臂共用串口，回读最多使用本周期剩余时间，且不会等待完整的串口超时。
@@ -191,10 +223,20 @@ class MirrorController:
         if self.read_feedback and remaining > 0:
             actual = self.executor_arm.read_as_list(timeout=remaining)
             if actual is not None:
-                ts = time.monotonic()
+                ts = sample_clock()
                 with self._lock:
                     self._last_actual_rad = actual
                     self._last_actual_ts = ts
+
+        if not sent or (self.read_feedback and actual is None):
+            return False
+        self.samples.publish(Cycle(
+            ts if self.read_feedback else self._last_command_ts,
+            tuple(actual if self.read_feedback else self._last_command_rad),
+            self._last_command_ts, tuple(self._last_command_rad),
+            controller_time, tuple(ctrl_rad[i] for i in self.controller_arm.ids),
+        ))
+        return True
 
     def _update_gripper_target(self, ctrl_enc: Dict[int, Optional[int]]):
         if not self.gripper_control:
@@ -217,10 +259,13 @@ class MirrorController:
 
         delta = knob_enc - self._last_gripper_knob_enc
         self._last_gripper_knob_enc = knob_enc
-        if delta > 2048:
-            delta -= 4096
-        elif delta < -2048:
-            delta += 4096
+        period = int(self.gripper_control.get('encoder_period', 4096))
+        if period <= 1:
+            raise ValueError("encoder_period must exceed one")
+        if delta > period / 2:
+            delta -= period
+        elif delta < -period / 2:
+            delta += period
 
         counts_per_turn = int(self.gripper_control.get('controller_counts_per_turn', 4096))
         if counts_per_turn <= 0:
@@ -251,13 +296,11 @@ class MirrorController:
                     exec_id, round(self._gripper_target_enc)
                 )
 
-        # 更新指令目标（按 executor_arm.ids 顺序）
-        ordered = [exec_target.get(sid) for sid in self.executor_arm.ids]
-        if not any(v is None for v in ordered):
-            with self._lock:
-                self._last_command_rad = ordered  # type: ignore[assignment]
-                self._last_command_ts = time.monotonic()
-
-        # 若未暂停，写执行臂
-        if not self._paused and exec_target:
-            self.executor_arm.write_positions_rad(exec_target, speed=self.speed)
+        if self._paused or not all(i in exec_target for i in self.executor_arm.ids):
+            return False
+        applied = self.executor_arm.write_positions_rad(exec_target, speed=self.speed)
+        target = applied if applied is not None else exec_target
+        with self._lock:
+            self._last_command_rad = [target[i] for i in self.executor_arm.ids]
+            self._last_command_ts = sample_clock()
+        return True

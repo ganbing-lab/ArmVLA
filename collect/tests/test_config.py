@@ -29,7 +29,8 @@ class TestSerialPort(unittest.TestCase):
         selected_port = 'COM42' if config['port'] != 'COM42' else 'COM43'
         load_from_config(port=selected_port)
         serial_open.assert_called_once_with(
-            selected_port, config['baudrate'], timeout=config['timeout']
+            selected_port, config['baudrate'], timeout=config['timeout'],
+            write_timeout=config['timeout']
         )
 
     @patch('collect.core.servo.serial.Serial')
@@ -37,5 +38,6 @@ class TestSerialPort(unittest.TestCase):
         config = load_config()['serial']
         load_from_config()
         serial_open.assert_called_once_with(
-            config['port'], config['baudrate'], timeout=config['timeout']
+            config['port'], config['baudrate'], timeout=config['timeout'],
+            write_timeout=config['timeout']
         )

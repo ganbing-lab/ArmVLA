@@ -37,7 +37,7 @@ class FakeMirror:
     @property
     def last_sample(self):
         self.value += 0.1
-        return time.monotonic(), [self.value] * 7
+        return time.perf_counter(), [self.value] * 7
 
 
 class StuckMirror:
@@ -92,6 +92,9 @@ class FakeCameras:
     def start_recording(self, chest_path, wrist_path, start_epoch=None):
         self.chest.start_recording(chest_path, chest_path.replace('.mp4', '_frames.csv'), start_epoch)
         self.wrist.start_recording(wrist_path, wrist_path.replace('.mp4', '_frames.csv'), start_epoch)
+
+    def pause_recording(self):
+        pass
 
     def stop_recording(self):
         self.chest.stop_recording()
@@ -152,7 +155,7 @@ class TestRecording(unittest.TestCase):
         mirror = StuckMirror(epoch)
         rec = EpisodeRecorder(mirror, cameras, self.tmp)
         with patch('collect.core.recorder.time', wraps=time) as recorder_clock:
-            recorder_clock.monotonic.return_value = epoch
+            recorder_clock.perf_counter.return_value = epoch
             rec.start()
             self.addCleanup(rec.stop)
             self.assertTrue(mirror.repeated_sample.wait(2), '录制线程应已收到重复样本')
@@ -160,7 +163,8 @@ class TestRecording(unittest.TestCase):
 
     def test_duplicate_samples_are_skipped(self):
         rec = self._record_with_stalled_joints(FakeCameras(chest_count=2, wrist_count=2))
-        rec.stop()
+        with self.assertRaisesRegex(RuntimeError, '样本不足'):
+            rec.stop()
         path = os.path.join(rec.last_episode_dir, 'joints.csv')
         with open(path, newline='', encoding='utf-8') as f:
             rows = list(csv.reader(f))
@@ -179,7 +183,7 @@ class TestRecording(unittest.TestCase):
 
     def test_rejects_low_coverage_in_either_camera(self):
         rec = self._record_with_stalled_joints(FakeCameras(chest_count=2, wrist_count=3))
-        with self.assertRaisesRegex(RuntimeError, r'：wrist 2/3'):
+        with self.assertRaisesRegex(RuntimeError, r'wrist 2/3'):
             rec.stop()
         self.assertFalse(os.path.exists(os.path.join(rec.last_episode_dir, 'meta.json')))
 
@@ -204,11 +208,17 @@ class TestRecording(unittest.TestCase):
         self.assertTrue(rec1.last_episode_dir.endswith('_001'))
         self.assertTrue(rec2.last_episode_dir.endswith('_002'))
 
-    def test_failed_start_leaves_no_partial_episode(self):
+    def test_failed_start_preserves_files_without_success_marker(self):
         rec = EpisodeRecorder(FakeMirror(), FailingCameras(), self.tmp, fps=30)
         with self.assertRaises(RuntimeError):
             rec.start(language='x')
-        self.assertEqual(os.listdir(self.tmp), [])
+        ep = rec.last_episode_dir
+        self.assertTrue(os.path.isfile(os.path.join(ep, 'joints.csv')))
+        self.assertFalse(os.path.exists(os.path.join(ep, 'meta.json')))
+        with open(os.path.join(ep, 'quality.json'), encoding='utf8') as source:
+            report = json.load(source)
+        self.assertFalse(report['valid'])
+        self.assertIn('模拟相机打不开', report['reason'])
 
     def test_records_command_samples_when_feedback_disabled(self):
         ids = list(range(1, 8))

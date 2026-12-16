@@ -39,13 +39,13 @@ Arm/
 │   │   ├── robot_config.yaml   # Lingbot机器人配置（关节/相机映射）
 │   │   └── train_config.yaml   # 训练超参配置（基于real_load20000h.yaml修改）
 │   ├── scripts/
-│   │   ├── compute_norm.sh     # 计算归一化统计量
-│   │   └── train.sh            # 启动训练
+│   │   ├── compute_norm.sh     # （计划）计算归一化统计量
+│   │   └── train.sh            # （计划）启动训练
 │   └── tests/
 │       └── test_align.py       # 时间戳对齐测试
 │
 ├── deploy/                     # 【Linux→Windows】部署与推理
-│   └── run_policy.py           # 加载checkpoint，推理→发送关节角度给执行臂
+│   └── run_policy.py           # （计划）加载checkpoint，推理→发送关节角度给执行臂
 │
 ├── dataset/                    # 数据存储（不入git）
 │   ├── raw/                    # Windows采集的原始数据
@@ -99,15 +99,17 @@ Arm/
 
 原始数据以 episode 为单位存储在 `dataset/raw/`，每个 episode 一个目录，命名 `episode_YYYYMMDD_NNN`（当天递增序号）。
 
-`joints.csv` 每行一个**执行臂实际角度**样本（编码器回读，不是指令目标值），约 30Hz：
+采集 v2 在每个完整控制周期同时保存反馈和指令。详见 [数据格式与质量检查](docs/data_format.md)。停止模仿会先停止发送新目标，再保存视频。连续三个周期失败会锁定故障，需检查设备并手动重连。软件停止无法撤销已经发送的运动目标。
+
+`joints.csv` 每行一个**执行臂实际角度**样本（编码器回读，不是指令目标值），按控制周期记录，目标 50 Hz：
 
 ```
 timestamp, j1, j2, j3, j4, j5, j6, gripper
-0.000,     1.23, -0.45, 0.78, ...
-0.0334,    ...
+0.000,     0.23, -0.45, 0.78, ...
+0.0201,    ...
 ```
 
-- `timestamp`：相对 episode 起始时刻的秒数（`time.monotonic()` 差值），每行是**实际采样时刻**，因此行间距有轻微抖动，不保证严格 1/30s。
+- `timestamp`：相对 episode 起始时刻的秒数（`time.perf_counter()` 差值），每行是**实际采样时刻**，因此行间距有轻微抖动，不保证严格 1/50s。
 - 关节角度单位：**弧度**，由舵机编码器原始值（0-4095）线性映射到关节物理范围。
 
 每个 episode 还有两份逐帧时间戳 sidecar：
@@ -117,9 +119,11 @@ chest_frames.csv    frame_index,timestamp     # 与 chest.mp4 帧顺序一一对
 wrist_frames.csv    frame_index,timestamp     # 与 wrist.mp4 帧顺序一一对应
 ```
 
-转换时用 `train/convert/align.py` 按时间戳把视频帧匹配到最近的关节样本，**不要按帧号硬对齐**（相机和 30Hz 采样会漂移）。
+转换时用 `train/convert/align.py` 按时间戳把视频帧匹配到最近的关节样本，**不要按帧号硬对齐**（相机和关节采样会漂移）。
 
-`meta.json` 示例：
+停止录制后，后台线程会排空控制周期队列、解码核对两路视频并写入 `quality.json`。等待保存完成再开始下一段。失败时保留现场，只有成功的目录才有 `meta.json`。若提示“重试停止”，请先重试，勿直接结束进程。
+
+`meta.json` 示例（节选）：
 
 ```json
 {
@@ -129,7 +133,7 @@ wrist_frames.csv    frame_index,timestamp     # 与 wrist.mp4 帧顺序一一对
   "date": "2026-11-28",
   "operator": "operator",
   "duration_sec": 8.5,
-  "num_frames": 255,
+  "num_frames": 425,
   "fps": 30,
   "cameras": ["chest", "wrist"],
   "frame_counts": {"chest": 255, "wrist": 254},
@@ -208,12 +212,14 @@ cd E:\ORCA\Arm
 
 ```bash
 cd train
-python convert/to_lerobot.py --input ../../dataset/raw --output ../../dataset/lerobot
+# 计划接口，尚未实现
+python convert/to_lerobot.py --input ../dataset/raw --output ../dataset/lerobot
 ```
 
 **训练（Linux）**
 
 ```bash
+# 计划接口，尚未实现
 bash scripts/train.sh
 ```
 
