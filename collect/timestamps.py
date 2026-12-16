@@ -185,7 +185,7 @@ def load_commands(ep_dir, joint_ts):
             stamp, command = values[:2]
             if (index >= len(joint_ts) or stamp != joint_ts[index]
                     or not 0 <= values[9] <= command <= stamp
-                    or (index and values[9] <= joint_ts[index - 1])):
+                    or (index and values[9] < joint_ts[index - 1])):
                 raise ValueError('motion.csv 与关节采样周期不一致')
             times.append(command)
             targets.append(values[2:9])

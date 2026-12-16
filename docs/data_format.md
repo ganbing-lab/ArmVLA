@@ -35,7 +35,7 @@ timestamp,j1,j2,j3,j4,j5,j6,gripper
 
 | 列 | 说明 | 单位 |
 |----|------|------|
-| timestamp | 相对 episode 起始时刻的时间戳（`time.monotonic()` 差值，非墙钟） | 秒 |
+| timestamp | 相对 episode 起始时刻的时间戳（`time.perf_counter()` 差值，非墙钟） | 秒 |
 | j1–j6 | 执行臂 6 个关节角度（舵机 1–6） | 弧度 |
 | gripper | 夹爪开合（舵机 7） | 弧度（0=全闭，max=全开） |
 

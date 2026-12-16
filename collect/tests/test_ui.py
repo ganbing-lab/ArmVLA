@@ -113,8 +113,8 @@ class TestCameraDeviceSelection(unittest.TestCase):
     @patch('collect.ui.app.Image.fromarray')
     def test_preview_updates_both_camera_views(self, _image, _photo, _color, _resize):
         cameras = Mock()
-        cameras.chest.grab.return_value = Mock(image='chest-frame', timestamp=time.monotonic())
-        cameras.wrist.grab.return_value = Mock(image='wrist-frame', timestamp=time.monotonic())
+        cameras.chest.grab.return_value = Mock(image='chest-frame', timestamp=time.perf_counter())
+        cameras.wrist.grab.return_value = Mock(image='wrist-frame', timestamp=time.perf_counter())
         self.app._cameras = cameras
         self.app._preview_images = {'chest': None, 'wrist': None}
 
@@ -149,6 +149,12 @@ class TestConnectionCleanup(unittest.TestCase):
         self.app._elapsed_var = Mock()
         self.app._frame_var = Mock()
         self.app._episode_list = Mock()
+
+    def test_secondary_disk_error_cannot_drop_an_unjoined_writer(self):
+        recorder = self.app._recorder = Mock(pending_shutdown=True)
+        recorder.stop.side_effect = OSError('quality report failed')
+        self.assertIsInstance(self.app._stop_record(), OSError)
+        self.assertIs(self.app._recorder, recorder)
 
     def test_stop_mirroring_precedes_finalization(self):
         app = self.app

@@ -558,7 +558,7 @@ class App(tk.Tk):
         try:
             recorder.stop()
         except Exception as exc:
-            if isinstance(exc, TimeoutError) and recorder._thread:
+            if recorder.pending_shutdown is True:
                 self._recorder = recorder
                 self._btn_record.config(text='重试停止')
                 return exc
@@ -596,7 +596,7 @@ class App(tk.Tk):
             last = sample[0] if sample else self._mirror.started_at
             if latest_error or self._mirror.fault:
                 self._fault(str(latest_error or self._mirror.fault))
-            elif time.monotonic() - last > max(0.25, 3 * self._mirror.interval):
+            elif time.perf_counter() - last > max(0.25, 3 * self._mirror.interval):
                 self._fault('关节反馈过期')
             elif self._recorder and self._recorder.is_recording and not self._cameras.is_ready:
                 self._fault('相机画面过期')
@@ -629,7 +629,7 @@ class App(tk.Tk):
             camera = getattr(self._cameras, name)
             frame = camera.grab()
             label = self._preview_labels[name]
-            if frame is not None and time.monotonic() - frame.timestamp > 0.5:
+            if frame is not None and time.perf_counter() - frame.timestamp > 0.5:
                 label.config(image='', text=f'{self.CAMERA_ROLES[name]}画面过期')
                 self._preview_images[name] = None
                 continue

@@ -37,7 +37,7 @@ class FakeMirror:
     @property
     def last_sample(self):
         self.value += 0.1
-        return time.monotonic(), [self.value] * 7
+        return time.perf_counter(), [self.value] * 7
 
 
 class StuckMirror:
@@ -92,6 +92,9 @@ class FakeCameras:
     def start_recording(self, chest_path, wrist_path, start_epoch=None):
         self.chest.start_recording(chest_path, chest_path.replace('.mp4', '_frames.csv'), start_epoch)
         self.wrist.start_recording(wrist_path, wrist_path.replace('.mp4', '_frames.csv'), start_epoch)
+
+    def pause_recording(self):
+        pass
 
     def stop_recording(self):
         self.chest.stop_recording()
@@ -152,7 +155,7 @@ class TestRecording(unittest.TestCase):
         mirror = StuckMirror(epoch)
         rec = EpisodeRecorder(mirror, cameras, self.tmp)
         with patch('collect.core.recorder.time', wraps=time) as recorder_clock:
-            recorder_clock.monotonic.return_value = epoch
+            recorder_clock.perf_counter.return_value = epoch
             rec.start()
             self.addCleanup(rec.stop)
             self.assertTrue(mirror.repeated_sample.wait(2), '录制线程应已收到重复样本')

@@ -6,7 +6,7 @@ Episode 录制器
 - episode 命名：episode_YYYYMMDD_NNN（当天递增序号，与文档一致）
 - meta.json 记录帧数、sidecar 文件名，便于转换脚本按时间戳对齐
 
-时间基准：time.monotonic()，所有相对时间戳都减去 episode 起始时刻。
+时间基准：time.perf_counter()，所有相对时间戳都减去 episode 起始时刻。
 """
 
 import csv
@@ -90,7 +90,7 @@ class EpisodeRecorder:
         """当前录制时长（秒），未录制时返回 0"""
         if not self._recording:
             return 0.0
-        return time.monotonic() - self._start_time
+        return time.perf_counter() - self._start_time
 
     @property
     def frame_count(self) -> int:
@@ -163,7 +163,7 @@ class EpisodeRecorder:
                     'timestamp', 'command_timestamp', *['command_' + n for n in self.names],
                     'controller_timestamp', *[f'controller_{i}' for i in self.mirror.controller_arm.ids]])
                 self._queue = self.channel.attach()
-            self._start_time = time.monotonic()
+            self._start_time = time.perf_counter()
             self._csv_file.flush()
             # 开始视频录制（同时写 *_frames.csv 时间戳）
             self.cameras.start_recording(
@@ -226,7 +226,13 @@ class EpisodeRecorder:
                       {**getattr(self, '_report', {}), 'valid': False, 'reason': str(exc)})
             raise
 
+    @property
+    def pending_shutdown(self):
+        return self._thread is not None and not self._recording
+
     def _finish(self):
+        # Freeze both video streams before waiting for queued joint samples.
+        self.cameras.pause_recording()
         if self._thread:
             self._thread.join(timeout=3.0)
             if self._thread.is_alive():
@@ -320,7 +326,7 @@ class EpisodeRecorder:
 
     def _poll_legacy(self):
         while self._recording:
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
 
             sample = self.mirror.last_sample
             if sample is not None:
@@ -339,7 +345,7 @@ class EpisodeRecorder:
                         self._last_row_ts = rel
                     self._last_sample_ts = sample_ts
 
-            elapsed = time.monotonic() - t0
+            elapsed = time.perf_counter() - t0
             sleep_t = self.interval - elapsed
             if sleep_t > 0:
                 time.sleep(sleep_t)

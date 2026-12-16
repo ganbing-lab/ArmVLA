@@ -14,7 +14,7 @@ from collect.services.session import Cycle, release_devices
 from collect.services.validation import inspect_streams
 from collect.tests.test_mirror import FakeArm
 from collect.tests.test_recorder import FakeCameras, make_temp_dir
-from collect.timestamps import DEFAULT_NAMES, load_joint_table
+from collect.timestamps import DEFAULT_NAMES, load_joint_table, load_commands
 
 
 class TestReliability(unittest.TestCase):
@@ -75,15 +75,39 @@ class TestReliability(unittest.TestCase):
         config['executor_servos']['joint_names'][0] = 'base'
         rec = EpisodeRecorder(self.mirror, FakeCameras(300, wrist_count), self.root, config=config)
         with patch('collect.core.recorder.time', wraps=time) as clock:
-            clock.monotonic.return_value = 100
+            clock.perf_counter.return_value = 100
             rec.start()
             for i in range(500):
                 t = 100 + i / 50
                 self.mirror.samples.publish(Cycle(t + .002, (0,) * 7, t + .001,
                                                   (.1,) * 7, t, (.2,) * 7))
-            clock.monotonic.return_value = 110
+            clock.perf_counter.return_value = 110
             rec.stop()
         return Path(rec.last_episode_dir)
+
+    def test_adjacent_ticks_can_share_a_clock_reading(self):
+        ep = self.record(300)
+        times, _ = load_joint_table(ep)
+        with (ep / 'motion.csv').open() as source:
+            rows = list(csv.reader(source))
+        rows[2][9] = rows[1][0]
+        with (ep / 'motion.csv').open('w', newline='') as dest:
+            csv.writer(dest).writerows(rows)
+        self.assertEqual(len(load_commands(ep, times)[0]), 500)
+
+    def test_freeze_video_before_join_and_keep_timed_out_writer(self):
+        effects = Mock()
+        rec = EpisodeRecorder(self.mirror, effects.camera, self.root)
+        rec._thread = effects.worker
+        rec._episode_dir = self.root
+        effects.worker.is_alive.return_value = True
+        effects.camera.stop_recording.side_effect = OSError('video failure')
+        with self.assertRaises(OSError):
+            rec.stop()
+        self.assertTrue(rec.pending_shutdown)
+        self.assertIs(rec._thread, effects.worker)
+        self.assertEqual([call[0] for call in effects.mock_calls][:2],
+                         ['camera.pause_recording', 'worker.join'])
 
     def test_full_rate_queue_and_config(self):
         ep = self.record(300)

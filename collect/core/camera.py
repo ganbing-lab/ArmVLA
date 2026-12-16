@@ -1,6 +1,6 @@
 """
 双相机采集与同步
-- 两个线程各自采集，以 time.monotonic() 时间戳标记每帧
+- 两个线程各自采集，以 time.perf_counter() 时间戳标记每帧
 - 外部调用 grab() 获取当前最新帧（线程安全）
 - 录制时逐帧写 mp4，同时把每帧时间戳写进 sidecar CSV（chest_frames.csv /
   wrist_frames.csv）。后续转换按时间戳把视频帧和关节数据做最近邻匹配，
@@ -38,7 +38,7 @@ class CameraConfig:
 @dataclass
 class Frame:
     image: np.ndarray
-    timestamp: float     # time.monotonic()
+    timestamp: float     # time.perf_counter()
 
 
 class Camera:
@@ -114,7 +114,7 @@ class Camera:
             if not ret:
                 time.sleep(0.005)
                 continue
-            ts = time.monotonic()
+            ts = time.perf_counter()
             frame = Frame(image=img, timestamp=ts)
             with self._lock:
                 self._latest = frame
@@ -202,7 +202,7 @@ class Camera:
             self._frame_count = 0
             self._frame_timestamps = []
             self._start_epoch = (
-                start_epoch if start_epoch is not None else time.monotonic()
+                start_epoch if start_epoch is not None else time.perf_counter()
             )
             self._recording = True
             cleanup.pop_all()
@@ -301,10 +301,12 @@ class DualCamera:
             self.chest.stop_recording(validate=False)
             raise
 
-    def stop_recording(self):
-        # 先停止两路写帧，再封装和校验。一路失败也要关闭另一路。
+    def pause_recording(self):
         self.chest._pause_recording()
         self.wrist._pause_recording()
+
+    def stop_recording(self):
+        self.pause_recording()
         try:
             chest_finished = self.chest._finish_recording()
         finally:
@@ -327,7 +329,7 @@ class DualCamera:
     @property
     def is_ready(self) -> bool:
         """两路相机均已采到帧"""
-        return all(frame is not None and time.monotonic() - frame.timestamp <= 0.5
+        return all(frame is not None and time.perf_counter() - frame.timestamp <= 0.5
                    for frame in self.grab_both())
 
 

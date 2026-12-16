@@ -5,10 +5,11 @@
 - 支持对指定关节做角度钳位（如操控臂11/12为180度但只用中间90度）
 - 线程安全，可随时暂停/恢复
 
-时间戳统一使用 time.monotonic()，便于与视频帧时间戳做相对对齐。
+时间戳统一使用 sample_clock()，便于与视频帧时间戳做相对对齐。
 """
 
 from ..services.session import Cycle, SampleChannel
+from time import perf_counter as sample_clock
 import threading
 import time
 from typing import Dict, Optional, Callable, List, Tuple
@@ -110,7 +111,7 @@ class MirrorController:
 
     @property
     def last_actual_timestamp(self) -> float:
-        """上次实际角度采样时刻（time.monotonic()）"""
+        """上次实际角度采样时刻（sample_clock()）"""
         with self._lock:
             return self._last_actual_ts
 
@@ -141,7 +142,7 @@ class MirrorController:
         if self._thread and self._thread.is_alive():
             raise RuntimeError("上次镜像尚未停止")
         self._last_actual_rad = self._last_command_rad = None
-        self.started_at = time.monotonic()
+        self.started_at = sample_clock()
         self._last_gripper_knob_enc = None
         self._gripper_target_enc = None
         self._running = True
@@ -199,7 +200,7 @@ class MirrorController:
             deadline = time.perf_counter() + self.interval
         # Keep raw encoder counts so circular knob wrap can be treated as a delta.
         ctrl_enc = self.controller_arm.read_positions_enc()
-        controller_time = time.monotonic()
+        controller_time = sample_clock()
         if self._running and controller_time - (self.last_sample or (self.started_at,))[0] > max(0.25, 3 * self.interval):
             raise TimeoutError("关节反馈过期")
         sent = False
@@ -215,7 +216,7 @@ class MirrorController:
         if self.read_feedback and remaining > 0:
             actual = self.executor_arm.read_as_list(timeout=remaining)
             if actual is not None:
-                ts = time.monotonic()
+                ts = sample_clock()
                 with self._lock:
                     self._last_actual_rad = actual
                     self._last_actual_ts = ts
@@ -294,5 +295,5 @@ class MirrorController:
         target = applied if applied is not None else exec_target
         with self._lock:
             self._last_command_rad = [target[i] for i in self.executor_arm.ids]
-            self._last_command_ts = time.monotonic()
+            self._last_command_ts = sample_clock()
         return True

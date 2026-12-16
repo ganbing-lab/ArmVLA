@@ -109,7 +109,7 @@ timestamp, j1, j2, j3, j4, j5, j6, gripper
 0.0334,    ...
 ```
 
-- `timestamp`：相对 episode 起始时刻的秒数（`time.monotonic()` 差值），每行是**实际采样时刻**，因此行间距有轻微抖动，不保证严格 1/30s。
+- `timestamp`：相对 episode 起始时刻的秒数（`time.perf_counter()` 差值），每行是**实际采样时刻**，因此行间距有轻微抖动，不保证严格 1/30s。
 - 关节角度单位：**弧度**，由舵机编码器原始值（0-4095）线性映射到关节物理范围。
 
 每个 episode 还有两份逐帧时间戳 sidecar：
