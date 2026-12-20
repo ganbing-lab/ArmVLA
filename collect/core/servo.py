@@ -69,8 +69,18 @@ class FeetechBus:
             return
         try:
             viewer = self._simulation
-            if viewer is not None and time.perf_counter() - viewer.last_read >= 0.06:
-                self.sync_read_positions(viewer.ids, timeout=0.008)
+            if viewer is None or time.perf_counter() - viewer.last_read < 0.06:
+                return
+            # 补读不能沿用前台的长写超时。持锁到恢复原配置，避免影响控制写入。
+            previous = self.ser.write_timeout
+            try:
+                if previous is None or previous > 0.004:
+                    self.ser.write_timeout = 0.004
+                # STS 位置后紧邻速度。多读两字节来区分迟到的补读回复，不使用速度。
+                self._read_positions(viewer.ids, timeout=0.008, errors=None, data_len=4)
+            finally:
+                if self.ser.write_timeout != previous:
+                    self.ser.write_timeout = previous
         finally:
             self._lock.release()
 
@@ -158,6 +168,9 @@ class FeetechBus:
         """
         返回 {servo_id: encoder_value}，读取失败的返回 None
         """
+        return self._read_positions(servo_ids, timeout, errors, data_len=2)
+
+    def _read_positions(self, servo_ids, timeout, errors, *, data_len):
         ids = [int(i) for i in servo_ids]
         results: Dict[int, Optional[int]] = {sid: None for sid in ids}
         if not ids:
@@ -165,7 +178,7 @@ class FeetechBus:
 
         # 构造 SYNC READ 包
         packet = [0xFF, 0xFF, 0xFE, len(ids) + 4,
-                  INST_SYNC_READ, REG_PRESENT_POSITION, 0x02]
+                  INST_SYNC_READ, REG_PRESENT_POSITION, data_len]
         packet.extend(ids)
 
         deadline = time.perf_counter() + timeout
@@ -175,7 +188,7 @@ class FeetechBus:
             self.ser.reset_input_buffer()
             self._write_packet(packet)
 
-            # 收包：每个舵机响应 FF FF ID 04 00 D0 D1 CHK（8字节）
+            # FF FF ID LEN STATUS POS_L POS_H [SPEED_L SPEED_H] CHK
             # 只轮询 in_waiting，不做阻塞 read——串口 timeout=0.5s 时
             # 一次没数据的 read 会把 50Hz 控制循环卡住半秒。
             got = set()
@@ -185,18 +198,25 @@ class FeetechBus:
                 if waiting:
                     buf += self.ser.read(waiting)
                 while len(buf) >= 8:
-                    if (buf[:2] != b'\xff\xff' or buf[3] != 4
-                            or buf[7] != self._checksum(buf[:7])):
+                    if buf[:2] != b'\xff\xff' or buf[2] >= 254 or buf[3] not in (4, 6):
+                        buf = buf[1:]
+                        continue
+                    size = buf[3] + 4
+                    if len(buf) < size:
+                        break
+                    if buf[size - 1] != self._checksum(buf[:size - 1]):
                         # 错位或损坏的候选帧不能吞掉后面可能有效的帧头。
                         buf = buf[1:]
                         continue
-                    sid = buf[2]
-                    if buf[4] and sid in results and errors is not None:
-                        errors[sid] = buf[4]
-                    if buf[4] == 0 and sid in results and sid not in got:
-                        results[sid] = buf[5] | (buf[6] << 8)
+                    frame, buf = buf[:size], buf[size:]
+                    if size != data_len + 6:
+                        continue  # 完整丢弃另一种请求的迟到帧，即使 ID 相同。
+                    sid = frame[2]
+                    if frame[4] and sid in results and errors is not None:
+                        errors[sid] = frame[4]
+                    if frame[4] == 0 and sid in results and sid not in got:
+                        results[sid] = frame[5] | (frame[6] << 8)
                         got.add(sid)
-                    buf = buf[8:]
                 if not waiting:
                     remaining = deadline - time.perf_counter()
                     if remaining > 0:

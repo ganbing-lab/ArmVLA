@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -12,9 +13,18 @@ from collect.core.simulation import FeedbackViewer, simulation_directory
 from collect.tests.test_servo import FakeSerial, response
 
 
+def poll_response(sid, position):
+    frame = bytearray(response(sid, position)[:-1])
+    frame[3] = 6
+    frame.extend([0x12, 0x34])  # 速度不是位置
+    frame.append(FeetechBus._checksum(frame))
+    return bytes(frame)
+
+
 class TestSimulation(unittest.TestCase):
     def setUp(self):
         self.serial = FakeSerial()
+        self.serial.write_timeout = 0.5
         self.open = self.enterContext(patch('collect.core.servo.serial.Serial', return_value=self.serial))
         self.cfg = load_config()
 
@@ -47,12 +57,16 @@ class TestSimulation(unittest.TestCase):
         cfg = Path.cwd() / 'custom' / 'settings.yaml'
         self.assertEqual(simulation_directory('../external', cfg), Path.cwd() / 'external')
 
-    def test_reuses_only_whole_executor_reads_and_skips_busy_bus(self):
+    def manual_poll_bus(self):
         self.cfg.pop('simulation', None)  # 旧配置默认开启
         self.enterContext(patch.object(FeedbackViewer, 'start'))
         self.enterContext(patch.object(FeedbackViewer, 'stop'))
         bus, executor, *_ = load_from_config(config=self.cfg)
         self.addCleanup(bus.close)
+        return bus, executor
+
+    def test_reuses_only_whole_executor_reads_and_skips_busy_bus(self):
+        bus, executor = self.manual_poll_bus()
         viewer = bus._simulation
         self.serial._responses.append(b''.join(response(i, 2047+i) for i in reversed(executor.ids)))
         executor.read_positions_enc()
@@ -76,9 +90,59 @@ class TestSimulation(unittest.TestCase):
             self.assertFalse(poller.is_alive())
         self.assertEqual(len(self.serial.written), 4)
 
+    def test_late_poll_cannot_supply_foreground_feedback_or_reverse(self):
+        bus, executor = self.manual_poll_bus()
+        viewer = bus._simulation
+        viewer.last_read -= 1
+        bus._poll_simulation()  # 全部超时，补读回复在前台开始读夹爪后到达
+        late = poll_response(7, 2100)
+        self.serial._responses.extend([late[:8], late[8:] + response(7, 2400)])
+        self.assertEqual(executor.read_positions_enc([7]), {7: 2400})
+        self.assertIsNone(viewer.latest)
+        viewer.last_read -= 1
+        self.serial._responses.append(response(7, 2300) + b''.join(
+            poll_response(i, 2200+i) for i in executor.ids))
+        bus._poll_simulation()
+        self.assertEqual(viewer.latest[1][-1], 2207)
+        self.assertEqual(executor.last_positions_enc, {7: 2400})
+        self.assertEqual(self.serial.write_timeout, 0.5)
+
+    def test_stalled_poll_write_is_bounded_and_restores_foreground_timeout(self):
+        bus, _ = self.manual_poll_bus()
+        bus._simulation.last_read -= 1
+        started = threading.Event()
+        timeouts = []
+
+        def write(data):
+            timeouts.append(self.serial.write_timeout)
+            if data[4] == INST_SYNC_READ:
+                started.set()
+                time.sleep(self.serial.write_timeout)
+                raise TimeoutError('poll write')
+            return len(data)
+
+        self.serial.write = write
+        errors = []
+
+        def poll():
+            try:
+                bus._poll_simulation()
+            except TimeoutError as exc:
+                errors.append(str(exc))
+
+        worker = threading.Thread(target=poll)
+        worker.start()
+        self.assertTrue(started.wait(1))
+        before = time.perf_counter()
+        bus.set_torque(1, False)
+        self.assertLess(time.perf_counter() - before, 0.25)
+        worker.join(1)
+        self.assertEqual(errors, ['poll write'])
+        self.assertEqual(timeouts, [0.004, 0.5])
+
     def test_idle_poll_sends_calibrated_feedback_then_stops_on_close(self):
         self.cfg['executor_servos']['ids'] = [3, 2, 1, 4, 5, 6, 7]
-        self.serial._responses.append(b''.join(response(i, 2100+i) for i in range(1, 8)))
+        self.serial._responses.append(b''.join(poll_response(i, 2100+i) for i in range(1, 8)))
         child = Mock()
         child.poll.return_value = None
         written = threading.Event()
@@ -91,7 +155,7 @@ class TestSimulation(unittest.TestCase):
                 launch.assert_called_once()
                 self.open.assert_called_once()
                 for packet in self.serial.written:
-                    self.assertEqual(list(packet[4:-1]), [INST_SYNC_READ, REG_PRESENT_POSITION, 2, *executor.ids])
+                    self.assertEqual(list(packet[4:-1]), [INST_SYNC_READ, REG_PRESENT_POSITION, 4, *executor.ids])
                 _, angles = json.loads(child.stdin.write.call_args.args[0])
                 self.assertEqual(angles, [executor.cal.enc_to_rad(i, 2100+i) for i in executor.ids])
                 self.assertLess(angles[1], 0)  # J2 只反向一次
