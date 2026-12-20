@@ -34,6 +34,7 @@ except ImportError:
 
 from collect.services.session import RecordingJob, release_devices
 from collect.config import CONFIG_PATH, load_config, resolve_dataset_dir
+from collect.ui.serial_port import port_selector
 from collect.core.servo import load_from_config
 from collect.core.mirror import MirrorController
 from collect.core.camera import dual_camera_from_config
@@ -126,9 +127,8 @@ class App(tk.Tk):
         tk.Label(frm, text='串口', bg='#1e1e1e', fg='#888888',
                  font=('Consolas', 9)).grid(row=0, column=0, sticky='w', padx=8, pady=(8,2))
         self._port_var = tk.StringVar(value=self.cfg['serial']['port'])
-        tk.Entry(frm, textvariable=self._port_var, width=10,
-                 bg='#2d2d2d', fg='white', insertbackground='white',
-                 relief='flat').grid(row=0, column=1, padx=8, pady=(8,2))
+        self._port_selector = port_selector(frm, self._port_var, width=10)
+        self._port_selector.grid(row=0, column=1, padx=8, pady=(8,2))
 
         # 连接按钮
         self._btn_connect = tk.Button(
@@ -280,6 +280,9 @@ class App(tk.Tk):
             self._disconnect()
             return
         port = self._port_var.get().strip()
+        if not port:
+            messagebox.showwarning('串口未填写', '请选择或输入串口号，例如 COM7。', parent=self)
+            return
         try:
             bus, executor, controller, mirror_map, clamp = load_from_config(CONFIG_PATH, port=port, config=self.cfg)
             self._active_port = port
@@ -306,6 +309,7 @@ class App(tk.Tk):
             )
             self._mirroring = False
             self._connected = True
+            self._port_selector.configure(state='disabled')
             self._btn_connect.config(text='断开', bg='#c0392b')
             self._sync_mode_controls()
             self._set_status(f'已连接 {port}；摄像头可保持关闭，点击“开始模仿”即可控制机械臂，不会录制数据。')
@@ -327,6 +331,7 @@ class App(tk.Tk):
         self._mirror = self._executor = self._controller = self._bus = self._mirror_map = None
         self._connected = False
         self._mirroring = False
+        self._port_selector.configure(state='normal')
         self._btn_connect.config(text='连接', bg='#3a7bd5')
         mirror_button = self.__dict__.get('_btn_mirror')
         if mirror_button is not None:

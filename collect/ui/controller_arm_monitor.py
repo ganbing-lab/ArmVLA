@@ -17,6 +17,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from collect.config import CONFIG_PATH, load_config
+from collect.ui.serial_port import port_selector
 from collect.core.servo import ArmServos, FeetechBus, load_from_config
 
 
@@ -61,7 +62,8 @@ class ControllerArmMonitor(tk.Tk):
         controls = ttk.Frame(self, padding=(14, 12, 14, 8))
         controls.pack(fill='x')
         ttk.Label(controls, text='串口').pack(side='left')
-        ttk.Entry(controls, textvariable=self._port, width=12).pack(
+        self._port_selector = port_selector(controls, self._port, width=12)
+        self._port_selector.pack(
             side='left', padx=(6, 12)
         )
         self._connect_button = ttk.Button(
@@ -143,6 +145,7 @@ class ControllerArmMonitor(tk.Tk):
         self.bus, self.arm = bus, arm
         self._connected = True
         self._connect_button.configure(state='disabled')
+        self._port_selector.configure(state='disabled')
         self._refresh_button.configure(state='normal')
         self._disconnect_button.configure(state='normal')
         self._status.set(f'已连接 {port}；11–17 号舵机扭矩已关闭，正在只读角度。')
@@ -197,6 +200,7 @@ class ControllerArmMonitor(tk.Tk):
         self.arm = self.bus = None
         self._connected = False
         self._connect_button.configure(state='normal')
+        self._port_selector.configure(state='normal')
         self._refresh_button.configure(state='disabled')
         self._disconnect_button.configure(state='disabled')
         if errors:

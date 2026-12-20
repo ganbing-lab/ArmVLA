@@ -142,6 +142,7 @@ class TestConnectionCleanup(unittest.TestCase):
         self.app._camera_start_result = SimpleQueue()
         self.app._closing = False
         self.app._cameras = None
+        self.app._port_selector = Mock()
         self.app._port_var = Mock()
         self.app._port_var.get.return_value = 'COM42'
         self.app.cfg = {'recording': {'mirror_hz': 50}}
@@ -168,6 +169,14 @@ class TestConnectionCleanup(unittest.TestCase):
         self.finish_job()
         dialog.assert_called_once()
         self.assertIs(self.app._recorder, recorder)
+
+    @patch('collect.ui.app.load_from_config')
+    @patch('collect.ui.app.messagebox.showwarning')
+    def test_empty_port_does_not_connect_to_configured_default(self, warning, load):
+        self.app._port_var.get.return_value = '  '
+        self.app._on_connect()
+        warning.assert_called_once()
+        load.assert_not_called()
 
     def test_stop_mirroring_precedes_finalization(self):
         app = self.app

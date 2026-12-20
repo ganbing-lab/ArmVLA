@@ -16,6 +16,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from collect.config import CONFIG_PATH, load_config
+from collect.ui.serial_port import port_selector
 from collect.core.servo import ArmServos, FeetechBus, load_from_config
 
 
@@ -57,7 +58,8 @@ class ServoSliderTest(tk.Tk):
         connection = ttk.Frame(self, padding=(14, 12, 14, 5))
         connection.pack(fill='x')
         ttk.Label(connection, text='串口').pack(side='left')
-        ttk.Entry(connection, textvariable=self._port, width=12).pack(side='left', padx=(6, 12))
+        self._port_selector = port_selector(connection, self._port, width=12)
+        self._port_selector.pack(side='left', padx=(6, 12))
         self._connect_button = ttk.Button(connection, text='连接并读取位置', command=self._connect)
         self._connect_button.pack(side='left')
         self._torque_button = ttk.Button(
@@ -194,6 +196,7 @@ class ServoSliderTest(tk.Tk):
             if any(not lo <= angle <= hi for angle in self.current_positions.values()):
                 self._bounds_applied = False
         self._connect_button.configure(state='disabled')
+        self._port_selector.configure(state='disabled')
         self._disconnect_button.configure(state='normal')
         self._apply_bounds_button.configure(state='normal')
         self._update_controls()
@@ -287,6 +290,7 @@ class ServoSliderTest(tk.Tk):
         self._bounds_applied = False
         self.current_positions.clear()
         self._connect_button.configure(state='normal')
+        self._port_selector.configure(state='normal')
         self._disconnect_button.configure(state='disabled')
         self._apply_bounds_button.configure(state='normal')
         self._torque_button.configure(state='disabled')
