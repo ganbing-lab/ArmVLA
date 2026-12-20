@@ -1,0 +1,93 @@
+"""Hardware-free checks for the Skydive command path."""
+
+import unittest
+from unittest.mock import patch
+
+from collect.config import CONFIG_PATH, load_config
+from collect.core.skydive import SkydiveArm
+
+
+class TestSkydiveArm(unittest.TestCase):
+    def setUp(self):
+        self.config = load_config()
+        self.control = SkydiveArm(self.config, CONFIG_PATH)
+        self.control.connect()
+        self.addCleanup(self.control.disconnect)
+        self.bus = self.control.arm.bus
+
+    def test_one_step_from_feedback_and_no_queue(self):
+        self.control.enable()
+        self.bus.positions[2] = 2150
+        self.control.jog(2, 1, 2)
+        self.assertLess(self.bus.positions[2], 2150)  # J2 has reverse calibration.
+        j3 = self.bus.positions[3]
+        self.control.jog(3, 1, 2)
+        self.assertEqual(self.bus.positions[3], j3)
+        self.assertEqual(self.control.poll(), '单步完成。')
+        self.control.jog(3, 1, 2)
+        self.assertGreater(self.bus.positions[3], j3)
+
+    def test_jog_clamps_at_encoder_limit(self):
+        self.control.enable()
+        hi = self.control.cal.encoder_limits(1)[1]
+        self.bus.positions[1] = hi - 1
+        self.control.jog(1, 1, 5)
+        self.assertEqual(self.bus.positions[1], hi)
+        self.control.poll()
+        self.assertEqual(self.control.jog(1, 1, 5), '已到该方向的配置限位。')
+        self.assertIsNone(self.control.move)
+
+    def test_gripper_respects_close_lead_and_encoder_direction(self):
+        self.config['servo_calibration'][7]['reverse'] = True
+        self.config['gripper_control']['increasing_opens'] = False
+        control = SkydiveArm(self.config, CONFIG_PATH)
+        control.connect()
+        self.addCleanup(control.disconnect)
+        control.enable()
+        bus = control.arm.bus
+        current = bus.positions[7]
+        control.jog(7, 1, 5)
+        self.assertEqual(bus.positions[7], current + 16)
+        control.poll()
+        control.jog(7, -1, 5)
+        self.assertLess(bus.positions[7], current)
+
+    def test_pause_replaces_only_active_target_with_feedback(self):
+        self.control.enable()
+        self.control.jog(4, 1, 5)
+        self.bus.positions[4] -= 10
+        with patch.object(self.bus, 'sync_write_positions', wraps=self.bus.sync_write_positions) as send:
+            self.control.pause()
+            send.assert_called_once_with({4: self.bus.positions[4]}, speed=120)
+            self.control.jog(3, 1, 2)
+            self.assertEqual(send.call_count, 1)
+        self.assertTrue(self.control.torque_requested)
+        self.assertFalse(self.control.enabled)
+
+    def test_feedback_failure_latches_fault(self):
+        self.control.enable()
+        self.bus.positions[1] = None
+        with self.assertRaisesRegex(RuntimeError, 'ID 1'):
+            self.control.poll()
+        self.assertTrue(self.control.fault)
+        self.assertFalse(self.control.enabled)
+        self.assertEqual(self.control.positions, {})
+        with self.assertRaises(RuntimeError):
+            self.control.enable()
+
+    def test_joint_timeout_holds_measured_position_and_locks(self):
+        self.control.enable()
+        before = self.bus.positions[3]
+        self.control.jog(3, 1, 5)
+        self.bus.positions[3] = before
+        with patch('collect.core.skydive.monotonic', return_value=self.control.move.deadline + 1):
+            with patch.object(self.bus, 'sync_write_positions', wraps=self.bus.sync_write_positions) as send:
+                with self.assertRaisesRegex(RuntimeError, 'ID 3'):
+                    self.control.poll()
+                send.assert_called_once_with({3: before}, speed=120)
+        self.assertTrue(self.control.fault)
+        self.assertFalse(self.control.enabled)
+
+
+if __name__ == '__main__':
+    unittest.main()
