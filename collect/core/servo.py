@@ -78,6 +78,9 @@ class FeetechBus:
                     self.ser.write_timeout = 0.004
                 # STS 位置后紧邻速度。多读两字节来区分迟到的补读回复，不使用速度。
                 self._read_positions(viewer.ids, timeout=0.008, errors=None, data_len=4)
+            except (serial.SerialTimeoutException, TimeoutError):
+                # 写超时不代表串口已断开；保留最后实测帧，等下个补读周期再试。
+                viewer.last_read = time.perf_counter()
             finally:
                 if self.ser.write_timeout != previous:
                     self.ser.write_timeout = previous

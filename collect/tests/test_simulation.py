@@ -7,6 +7,8 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from serial import SerialTimeoutException
+
 from collect.config import load_config
 from collect.core.servo import FeetechBus, INST_SYNC_READ, REG_PRESENT_POSITION, load_from_config
 from collect.core.simulation import FeedbackViewer, simulation_directory
@@ -137,8 +139,37 @@ class TestSimulation(unittest.TestCase):
         bus.set_torque(1, False)
         self.assertLess(time.perf_counter() - before, 0.25)
         worker.join(1)
-        self.assertEqual(errors, ['poll write'])
+        self.assertFalse(errors)
         self.assertEqual(timeouts, [0.004, 0.5])
+
+    def test_transient_poll_timeout_keeps_window_and_recovers_with_feedback(self):
+        child = Mock()
+        child.poll.return_value = None
+        received = threading.Event()
+        child.stdin.write.side_effect = lambda line: received.set()
+        original_write = self.serial.write
+        attempts = []
+
+        def write(data):
+            attempts.append(data)
+            if len(attempts) == 1:
+                raise SerialTimeoutException('poll timed out')
+            self.serial._responses.append(b''.join(poll_response(i, 2100+i) for i in data[7:-1]))
+            return original_write(data)
+
+        self.serial.write = write
+        with patch.object(Path, 'is_file', return_value=True), \
+                patch('collect.core.simulation.subprocess.Popen', return_value=child) as launch:
+            bus = FeetechBus('test', config=self.cfg)
+            try:
+                self.assertTrue(received.wait(2))
+                self.assertGreaterEqual(len(attempts), 2)
+                launch.assert_called_once()
+                child.stdin.close.assert_not_called()
+                self.assertEqual(bus._simulation.latest[1][-1], 2107)
+            finally:
+                bus.close()
+            child.stdin.close.assert_called_once()
 
     def test_idle_poll_sends_calibrated_feedback_then_stops_on_close(self):
         self.cfg['executor_servos']['ids'] = [3, 2, 1, 4, 5, 6, 7]
