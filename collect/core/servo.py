@@ -117,7 +117,8 @@ class FeetechBus:
     # ------------------------------------------------------------------
 
     def sync_read_positions(self, servo_ids: List[int],
-                            timeout: float = 0.05) -> Dict[int, Optional[int]]:
+                            timeout: float = 0.05, *,
+                            errors: Optional[Dict[int, int]] = None) -> Dict[int, Optional[int]]:
         """
         返回 {servo_id: encoder_value}，读取失败的返回 None
         """
@@ -154,6 +155,8 @@ class FeetechBus:
                         buf = buf[1:]
                         continue
                     sid = buf[2]
+                    if buf[4] and sid in results and errors is not None:
+                        errors[sid] = buf[4]
                     if buf[4] == 0 and sid in results and sid not in got:
                         results[sid] = buf[5] | (buf[6] << 8)
                         got.add(sid)
@@ -249,6 +252,8 @@ class ArmServos:
         self.bus = bus
         self.ids = ids
         self.cal = calibration
+        self.last_read_issue = ''
+        self.last_positions_enc = {}
 
     def enable_torque(self):
         for sid in self.ids:
@@ -278,7 +283,14 @@ class ArmServos:
         unknown = set(ids) - set(self.ids)
         if unknown:
             raise ValueError(f"Servo IDs do not belong to this arm: {sorted(unknown)}")
-        return self.bus.sync_read_positions(ids, timeout=timeout)
+        errors = {}
+        positions = self.bus.sync_read_positions(ids, timeout=timeout, errors=errors)
+        self.last_positions_enc = positions.copy()
+        self.last_read_issue = '，'.join(
+            f'ID {sid} 状态 0x{errors[sid]:02X}' if sid in errors else f'ID {sid} 无有效响应'
+            for sid, value in positions.items() if value is None
+        )
+        return positions
 
     def read_positions_rad(self, *, timeout: float = 0.05) -> Dict[int, Optional[float]]:
         """Read calibrated joint angles in radians."""

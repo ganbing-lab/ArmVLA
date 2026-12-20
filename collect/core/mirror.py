@@ -58,6 +58,11 @@ class MirrorController:
         self.read_feedback  = read_feedback
         self.on_error       = on_error
         self.gripper_control = gripper_control
+        self._close_lead = (gripper_control or {}).get('max_close_lead_enc')
+        if self._close_lead is not None and (type(self._close_lead) is not int or self._close_lead <= 0):
+            raise ValueError('max_close_lead_enc must be a positive integer')
+        self._gripper_actual_enc = None
+        self._feedback_issue = ''
 
         self.samples = SampleChannel()
         self.fault = None
@@ -143,6 +148,7 @@ class MirrorController:
             raise RuntimeError("上次镜像尚未停止")
         self._last_actual_rad = self._last_command_rad = None
         self.started_at = sample_clock()
+        self._gripper_actual_enc = None
         self._last_gripper_knob_enc = None
         self._gripper_target_enc = None
         self._running = True
@@ -187,7 +193,7 @@ class MirrorController:
                 complete = self._tick(deadline=t0 + self.interval)
                 misses = 0 if complete or self._paused else misses + 1
                 if misses >= 3:
-                    raise RuntimeError("连续三个控制周期缺少完整反馈")
+                    raise RuntimeError(f"连续三个控制周期缺少完整反馈：{self._feedback_issue}")
             except Exception as e:
                 self._paused = True
                 self._running = False
@@ -217,17 +223,28 @@ class MirrorController:
             self._update_gripper_target(ctrl_enc)
             sent = self._apply_mirror(ctrl_rad)
 
+        self._feedback_issue = ''
+        if not sent:
+            self._feedback_issue = (self.controller_arm.last_read_issue or
+                                    self.executor_arm.last_read_issue or '未发送完整指令')
+        self._gripper_actual_enc = None
         # 2. 回读执行臂实际位置（录制/界面使用）
         # 两臂共用串口，回读最多使用本周期剩余时间，且不会等待完整的串口超时。
         remaining = deadline - time.perf_counter()
         if self.read_feedback and remaining > 0:
             actual = self.executor_arm.read_as_list(timeout=remaining)
             if actual is not None:
+                if self._close_lead is not None:
+                    sid = int(self.gripper_control['executor_servo_id'])
+                    self._gripper_actual_enc = self.executor_arm.last_positions_enc[sid]
                 ts = sample_clock()
                 with self._lock:
                     self._last_actual_rad = actual
                     self._last_actual_ts = ts
 
+        if sent and self.read_feedback and actual is None:
+            self._feedback_issue = (self.executor_arm.last_read_issue if remaining > 0
+                                    else '执行臂回读时间不足')
         if not sent or (self.read_feedback and actual is None):
             return False
         self.samples.publish(Cycle(
@@ -273,6 +290,12 @@ class MirrorController:
         direction = 1.0 if self.gripper_control.get('increasing_opens', True) else -1.0
         gripper_span = max_enc - min_enc
         target = self._gripper_target_enc + direction * delta * gripper_span / counts_per_turn
+        if self.read_feedback and self._close_lead is not None and target < self._gripper_target_enc:
+            # 只限制新增闭合量，不因反馈滞后主动松爪；丢帧时也不继续加压。
+            floor = self._gripper_target_enc
+            if self._gripper_actual_enc is not None:
+                floor = min(floor, self._gripper_actual_enc - self._close_lead)
+            target = max(target, floor)
         self._gripper_target_enc = float(max(min_enc, min(max_enc, target)))
 
     def _apply_mirror(self, ctrl_rad: Dict[int, Optional[float]]):

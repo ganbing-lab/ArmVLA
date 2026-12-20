@@ -32,6 +32,7 @@ gripper_control:
   increasing_opens: true
   encoder_period: 4096  # 物理编码器周期
   controller_counts_per_turn: 4096
+  max_close_lead_enc: 16  # 闭合目标最多领先实测位置约 1.4°，不是力矩限制
 
 # 各关节的编码器→弧度换算参数
 # zero_pos: 中位编码器值

@@ -15,6 +15,8 @@ class FakeArm:
         self.read_count = 0
         self.feedback_timeouts = []
         self.fail = False
+        self.last_read_issue = ''
+        self.last_positions_enc = {}
         self.enc = {servo_id: 2047 for servo_id in self.ids}
         self.cal = FakeCalibration(self)
 
@@ -34,6 +36,7 @@ class FakeArm:
     def read_as_list(self, *, timeout):
         self.read_count += 1
         self.feedback_timeouts.append(timeout)
+        self.last_positions_enc = self.enc.copy()
         if self.fail:
             return None
         return [self.rad[i] for i in self.ids]
@@ -109,15 +112,16 @@ class TestMapping(unittest.TestCase):
 
 
 class TestIncrementalGripper(unittest.TestCase):
-    def make_gripper_mirror(self, initial_knob=4095, initial_gripper=2300):
+    def make_gripper_mirror(self, initial_knob=4095, initial_gripper=2300, feedback=False):
         controller = FakeArm(list(range(11, 18)))
         executor = FakeArm(list(range(1, 8)))
         controller.enc[17] = initial_knob
         executor.enc[7] = initial_gripper
         mirror = MirrorController(
             executor, controller, {sid: sid - 10 for sid in range(11, 17)},
-            read_feedback=False,
+            read_feedback=feedback,
             gripper_control={
+                'max_close_lead_enc': 16,
                 'controller_servo_id': 17,
                 'executor_servo_id': 7,
                 'increasing_opens': True,
@@ -125,6 +129,26 @@ class TestIncrementalGripper(unittest.TestCase):
             },
         )
         return mirror, controller, executor
+
+    def test_blocked_closing_discards_excess_and_reverses_immediately(self):
+        mirror, controller, executor = self.make_gripper_mirror(feedback=True)
+        mirror._tick()
+        for knob in (3500, 3000, 2500):
+            controller.enc[17] = knob
+            self.assertTrue(mirror._tick())
+            self.assertAlmostEqual(executor.written[-1][7], (2284 - 2047) / 636)
+        executor.enc[7] = 2290
+        mirror._tick()
+        controller.enc[17] = 2000
+        executor.fail = True
+        self.assertFalse(mirror._tick())
+        self.assertEqual(mirror._gripper_target_enc, 2274)
+        controller.enc[17] = 1500
+        mirror._tick()
+        self.assertEqual(mirror._gripper_target_enc, 2274)
+        controller.enc[17] = 1600
+        mirror._tick()
+        self.assertGreater(mirror._gripper_target_enc, 2274)
 
     def test_encoder_wrap_4095_to_zero_is_one_positive_step(self):
         mirror, controller, _ = self.make_gripper_mirror()
@@ -231,6 +255,17 @@ class TestFeedback(unittest.TestCase):
 
 
 class TestLifecycle(unittest.TestCase):
+    def test_three_failed_reads_latch_servo_diagnostic(self):
+        mirror, _, executor = make_mirror()
+        executor.fail = True
+        executor.last_read_issue = 'ID 7 状态 0x20'
+        mirror._running = True
+        mirror.started_at = time.perf_counter()
+        mirror.on_error = lambda error: None
+        mirror._loop()
+        self.assertEqual(len(executor.written), 3)
+        self.assertIn('ID 7 状态 0x20', str(mirror.fault))
+
     def test_start_stop(self):
         mirror, controller, executor = make_mirror()
         mirror.start()

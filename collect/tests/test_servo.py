@@ -112,6 +112,14 @@ class TestSyncRead(unittest.TestCase):
         bus = make_bus([bytes(malformed)])
         self.assertEqual(bus.sync_read_positions([1], timeout=0.01), {1: None})
 
+    def test_status_is_reported_but_not_used_as_position(self):
+        packet = bytearray(response(7, 2300))
+        packet[4] = 0x20
+        packet[-1] = FeetechBus._checksum(packet[:-1])
+        arm = ArmServos(make_bus([bytes(packet)]), [7], Mock())
+        self.assertEqual(arm.read_positions_enc(timeout=0.01), {7: None})
+        self.assertEqual(arm.last_read_issue, 'ID 7 状态 0x20')
+
     def test_missing_servo_is_none(self):
         bus = make_bus([response(1, 2048)])
         got = bus.sync_read_positions([1, 2], timeout=0.05)
