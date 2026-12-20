@@ -6,6 +6,10 @@ serial:
   baudrate: 1000000
   timeout: 0.5
 
+simulation:
+  enabled: true         # 串口连接后显示执行臂实测姿态；false 关闭窗口和后台补读
+  # directory: 'E:\ORCA\Arm-Sim'  # 默认查找相邻的 Arm-Sim；相对路径从本配置文件算起
+
 # 执行臂舵机（实际执行动作，录制数据的臂）
 executor_servos:
   ids: [1, 2, 3, 4, 5, 6, 7]   # 1-6为关节，7为夹爪

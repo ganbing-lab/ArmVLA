@@ -202,6 +202,14 @@ uv run python -m collect.ui.app
 
 摄像头未安装时，可连接串口后点击左侧“开始模仿”。不必开启相机，也不必填写语言指令；保持录制关闭即可只做操控臂到执行臂的实时镜像。只有相机已开启且模仿正在运行时，录制按钮才可用。
 
+**串口联动仿真（默认开启）**
+
+采集界面、操控臂监视器、舵机滑块和直接创建 `FeetechBus` 的脚本，每次成功打开舵机串口都会启动一个独立 MuJoCo 窗口，无需开启相机、模仿或录制。扫描端口不会启动。`bus.close()` 断开时关闭窗口；手动关窗不影响真机，下次连接再打开。
+
+- 默认使用与 `Arm` 同级的 `Arm-Sim`，需要其 `model/arm.xml`、网格和已安装 `requirements-sim.txt` 的 `.venv`。其他位置请设置 `collect/config.yaml` 的 `simulation.directory`（绝对路径或相对于配置文件）。启动失败只记录警告，不阻止串口控制。
+- 窗口只显示执行臂七个编码器按 `executor_servos.ids` 顺序标定的 J1–J6 和夹爪，不使用操控臂位置或目标指令。首帧前显示 `WAITING`；完整回读显示 `LIVE`；超过 0.25 秒没有新整帧，保留最后姿态并标记 `STALE`。
+- 优先复用已有的执行臂整组回读。连续 60 ms 没有整组读取时，在同一总线空闲时补发只读请求（单次收包预算 8 ms），不写目标或扭矩。即使 `recording.read_executor_feedback: false`，仿真仍需要实测回读，不改变录制来源。要关闭窗口和补读，把 `simulation.enabled` 设为 `false` 后重启采集程序。
+
 **单元测试（Windows，不需要硬件）**
 
 ```bash

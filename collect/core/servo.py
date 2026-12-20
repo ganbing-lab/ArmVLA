@@ -4,11 +4,15 @@ Feetech舵机串口通信封装
 协议：STS系列（FF FF ID LEN INST ... CHK）
 """
 
-import serial
+import logging
+import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
+import serial
+
 from ..config import CONFIG_PATH, load_config
+from .simulation import FeedbackViewer
 
 
 # ---------------------------------------------------------------------------
@@ -31,12 +35,44 @@ INST_SYNC_READ  = 0x82
 class FeetechBus:
     """串口总线，所有舵机共用一个实例"""
 
-    def __init__(self, port: str, baudrate: int = 1_000_000, timeout: float = 0.5):
+    def __init__(self, port: str, baudrate: int = 1_000_000, timeout: float = 0.5,
+                 *, config=None, config_path=CONFIG_PATH):
         self.ser = serial.Serial(port, baudrate, timeout=timeout, write_timeout=timeout)
-        self._lock = __import__('threading').Lock()
+        self._lock = threading.RLock()
+        self._simulation = None
+        try:
+            cfg = load_config(config_path) if config is None else config
+            options = cfg.get('simulation', {})
+            if options.get('enabled', True):
+                self._simulation = FeedbackViewer(
+                    self, cfg['executor_servos']['ids'], ServoCalibration(cfg['servo_calibration']),
+                    options.get('directory'), config_path,
+                )
+                self._simulation.start()
+        except Exception:
+            self._simulation = None
+            logging.exception('无法启动执行臂仿真，串口仍可用')
 
     def close(self):
-        self.ser.close()
+        viewer = None
+        try:
+            with self._lock:
+                viewer, self._simulation = self._simulation, None
+                self.ser.close()
+        finally:
+            if viewer is not None:
+                viewer.stop()
+
+    def _poll_simulation(self):
+        # 低优先级补读：总线忙时跳过，检查和发包在同一把锁下完成。
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            viewer = self._simulation
+            if viewer is not None and time.perf_counter() - viewer.last_read >= 0.06:
+                self.sync_read_positions(viewer.ids, timeout=0.008)
+        finally:
+            self._lock.release()
 
     # ------------------------------------------------------------------
     # 底层包构造
@@ -165,6 +201,9 @@ class FeetechBus:
                     remaining = deadline - time.perf_counter()
                     if remaining > 0:
                         time.sleep(min(0.001, remaining))
+            viewer = self._simulation
+            if viewer is not None:
+                viewer.observe(results)
         return results
 
 
@@ -342,7 +381,8 @@ def load_from_config(config_path: Optional[str] = None, *, port: Optional[str] =
     for sid, limits in cfg.get('mirror_clamp', {}).items():
         clamp[int(sid)] = (float(limits['min']), float(limits['max']))
 
-    bus = FeetechBus(selected_port, serial_cfg['baudrate'], serial_cfg['timeout'])
+    bus = FeetechBus(selected_port, serial_cfg['baudrate'], serial_cfg['timeout'],
+                     config=cfg, config_path=config_path or CONFIG_PATH)
     executor_arm = ArmServos(bus, exec_ids, cal)
     controller_arm = ArmServos(bus, ctrl_ids, cal)
     return bus, executor_arm, controller_arm, mirror_map, clamp

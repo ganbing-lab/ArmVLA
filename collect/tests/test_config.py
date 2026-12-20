@@ -23,6 +23,9 @@ class TestDatasetDirectory(unittest.TestCase):
 
 
 class TestSerialPort(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch('collect.core.servo.FeedbackViewer'))
+
     @patch('collect.core.servo.serial.Serial')
     def test_selected_port_overrides_yaml_default(self, serial_open):
         config = load_config()['serial']

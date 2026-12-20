@@ -1,6 +1,5 @@
 """舵机协议与标定换算测试（不需要硬件）"""
 
-import threading
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -46,10 +45,8 @@ class FakeSerial:
 
 
 def make_bus(responses=None):
-    bus = FeetechBus.__new__(FeetechBus)
-    bus.ser = FakeSerial(responses)
-    bus._lock = threading.Lock()
-    return bus
+    with patch('collect.core.servo.serial.Serial', return_value=FakeSerial(responses)):
+        return FeetechBus('test', config={'simulation': {'enabled': False}})
 
 
 def response(servo_id, position):
