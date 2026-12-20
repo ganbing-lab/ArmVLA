@@ -75,6 +75,17 @@ class TestSkydiveArm(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.control.enable()
 
+    def test_resume_read_failure_preserves_existing_torque(self):
+        self.control.enable()
+        self.control.pause()
+        self.bus.positions[1] = None
+        with patch.object(self.bus, 'set_torque') as set_torque:
+            with self.assertRaisesRegex(RuntimeError, 'ID 1'):
+                self.control.enable()
+            set_torque.assert_not_called()
+        self.assertTrue(self.control.torque_requested)
+        self.assertTrue(self.control.fault)
+
     def test_joint_timeout_holds_measured_position_and_locks(self):
         self.control.enable()
         before = self.bus.positions[3]
@@ -87,6 +98,18 @@ class TestSkydiveArm(unittest.TestCase):
                 send.assert_called_once_with({3: before}, speed=120)
         self.assertTrue(self.control.fault)
         self.assertFalse(self.control.enabled)
+
+    def test_gripper_contact_replaces_target_and_pauses(self):
+        self.control.enable()
+        before = self.bus.positions[7]
+        self.control.jog(7, -1, 5)
+        self.bus.positions[7] = before
+        with patch('collect.core.skydive.monotonic', return_value=self.control.move.deadline + 1):
+            with patch.object(self.bus, 'sync_write_positions', wraps=self.bus.sync_write_positions) as send:
+                self.assertIn('已暂停', self.control.poll())
+                send.assert_called_once_with({7: before}, speed=120)
+        self.assertFalse(self.control.enabled)
+        self.assertFalse(self.control.fault)
 
 
 if __name__ == '__main__':

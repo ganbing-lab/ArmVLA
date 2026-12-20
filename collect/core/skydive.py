@@ -103,15 +103,17 @@ class SkydiveArm:
     def enable(self):
         if self.arm is None or self.fault or self.enabled:
             raise RuntimeError('当前无法启用移动。')
+        enabling_torque = False
         try:
             positions = self._read()
             self.arm.bus.sync_write_positions(positions, speed=MOVE_SPEED)
             if not self.torque_requested:
+                enabling_torque = True
                 self.torque_requested = True
                 self.arm.enable_torque()
         except Exception as error:
             self.lock(fault=True)
-            if self.torque_requested:
+            if enabling_torque:
                 try:
                     self.release()
                 except Exception as release_error:
@@ -124,13 +126,15 @@ class SkydiveArm:
         self.fault |= fault
         self.move = None
 
-    def pause(self):
+    def pause(self, positions=None):
         move = self.move
         self.lock()
         if move is not None:
             try:
                 sid = move.servo_id
-                self.arm.bus.sync_write_positions({sid: self._read()[sid]}, speed=MOVE_SPEED)
+                if positions is None:
+                    positions = self._read()
+                self.arm.bus.sync_write_positions({sid: positions[sid]}, speed=MOVE_SPEED)
             except Exception:
                 self.lock(fault=True)
                 raise
@@ -198,8 +202,8 @@ class SkydiveArm:
         if monotonic() < move.deadline:
             return None
         if move.closing:
-            self.move = None
-            return '夹爪未到达目标，可能已接触物体。请查看画面和夹爪位置。'
+            self.pause(positions)
+            return '夹爪可能已接触物体，移动已暂停。查看画面后再启用。'
         try:
             sid = move.servo_id
             self.arm.bus.sync_write_positions({sid: positions[sid]}, speed=MOVE_SPEED)
