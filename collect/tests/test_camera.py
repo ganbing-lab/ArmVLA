@@ -17,13 +17,49 @@ import cv2
 
 import numpy as np
 
-from collect.core.camera import Camera, CameraConfig, DualCamera, Frame, timestamps_path_for
+from collect.core.camera import (
+    Camera, CameraConfig, DualCamera, Frame, dual_camera_from_config, timestamps_path_for,
+)
 
 
 def make_temp_dir(prefix: str) -> str:
     path = os.path.join(os.getcwd(), f'{prefix}{uuid.uuid4().hex[:8]}')
     os.makedirs(path)
     return path
+
+
+class TestCameraRotation(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {name: dict(device_id=i, width=4, height=2, fps=30)
+                    for i, name in enumerate(('chest', 'wrist'))}
+
+    def test_independent_rotation_for_preview_and_recording(self):
+        self.cfg['chest']['rotate_180'] = True
+        self.cfg['wrist']['rotate_180'] = False
+        cameras = dual_camera_from_config(self.cfg)
+        image = np.arange(24, dtype=np.uint8).reshape(2, 4, 3)
+        for cam, expected in ((cameras.chest, image[::-1, ::-1]), (cameras.wrist, image)):
+            def read_once():
+                cam._running = False
+                return True, image.copy()
+
+            cam._cap = Mock()
+            cam._cap.read.side_effect = read_once
+            cam._running = cam._recording = True
+            cam._writer = Mock()
+            with patch.object(cam, '_record_frame_timestamp') as timestamp:
+                cam._loop()
+            np.testing.assert_array_equal(cam.grab().image, expected)
+            np.testing.assert_array_equal(cam._writer.write.call_args.args[0], expected)
+            timestamp.assert_called_once_with(cam.grab().timestamp)
+
+    def test_missing_flag_defaults_to_off_and_strings_are_rejected(self):
+        cameras = dual_camera_from_config(self.cfg)
+        self.assertFalse(cameras.chest.cfg.rotate_180)
+        self.assertFalse(cameras.wrist.cfg.rotate_180)
+        self.cfg['wrist']['rotate_180'] = 'false'
+        with self.assertRaisesRegex(ValueError, 'wrist.rotate_180'):
+            dual_camera_from_config(self.cfg)
 
 
 class TestCameraTimestamps(unittest.TestCase):

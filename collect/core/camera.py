@@ -33,6 +33,7 @@ class CameraConfig:
     width: int
     height: int
     fps: int
+    rotate_180: bool = False
 
 
 @dataclass
@@ -122,6 +123,8 @@ class Camera:
                 time.sleep(0.005)
                 continue
             ts = time.perf_counter()
+            if self.cfg.rotate_180:
+                img = cv2.rotate(img, cv2.ROTATE_180)
             frame = Frame(image=img, timestamp=ts)
             with self._lock:
                 self._latest = frame
@@ -390,18 +393,14 @@ class DualCamera:
 # ---------------------------------------------------------------------------
 
 def dual_camera_from_config(camera_cfg: dict) -> DualCamera:
-    chest_cfg = CameraConfig(
-        name='chest',
-        device_id=camera_cfg['chest']['device_id'],
-        width=camera_cfg['chest']['width'],
-        height=camera_cfg['chest']['height'],
-        fps=camera_cfg['chest']['fps'],
-    )
-    wrist_cfg = CameraConfig(
-        name='wrist',
-        device_id=camera_cfg['wrist']['device_id'],
-        width=camera_cfg['wrist']['width'],
-        height=camera_cfg['wrist']['height'],
-        fps=camera_cfg['wrist']['fps'],
-    )
-    return DualCamera(chest_cfg, wrist_cfg)
+    def camera_config(name: str) -> CameraConfig:
+        cfg = camera_cfg[name]
+        rotate = cfg.get('rotate_180', False)
+        if not isinstance(rotate, bool):
+            raise ValueError(f'cameras.{name}.rotate_180 必须为 true 或 false')
+        return CameraConfig(
+            name=name, device_id=cfg['device_id'], width=cfg['width'],
+            height=cfg['height'], fps=cfg['fps'], rotate_180=rotate,
+        )
+
+    return DualCamera(camera_config('chest'), camera_config('wrist'))
