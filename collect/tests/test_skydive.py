@@ -10,6 +10,7 @@ from collect.core.skydive import SkydiveArm
 class TestSkydiveArm(unittest.TestCase):
     def setUp(self):
         self.config = load_config()
+        self.config['simulation'] = {'enabled': False}
         self.control = SkydiveArm(self.config, CONFIG_PATH)
         self.control.connect()
         self.addCleanup(self.control.disconnect)

@@ -181,14 +181,14 @@ Phase 4 ── 部署闭环
 
 ### 用 Skydive 操作机械臂
 
-在 `skydive-ik` 分支的工作树根目录安装依赖后启动操作台。默认进入演练模式，用虚拟编码器试走控制流程。
+在 `skydive-ik` 分支的工作树根目录安装依赖后启动操作台。默认进入演练模式，自动打开独立的 Arm-Sim MuJoCo 窗口。窗口标注 `Skydive preview`，跟随虚拟编码器显示 IK、单关节和夹爪的姿态。演练按指令即时更新姿态，不模拟负载与接触。
 
 ```powershell
 uv sync
 uv run python -m collect.ui.skydive
 ```
 
-实机入口使用现有 Feetech 串口协议、关节标定和相机配置。操作台启动后即可使用，无需训练数据或 VLA checkpoint。
+真机模式连接串口后自动打开 MuJoCo 窗口，标注 `Executor encoders`，显示七个舵机的实测姿态。两种模式都使用 `collect/config.yaml` 的 `simulation.enabled` 和 `simulation.directory`，默认查找 `E:\ORCA\Arm-Sim` 对应的同级项目。关闭操作台或断开串口时，联动窗口随之关闭。操作台启动后即可使用，无需训练数据或 VLA checkpoint。
 
 ```powershell
 uv run python -m collect.ui.skydive --hardware

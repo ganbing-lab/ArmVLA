@@ -28,7 +28,8 @@ class FeedbackViewer:
         self._id_set = set(self.ids)
         if len(self._id_set) != 7 or len(self.ids) != 7 or not all(0 <= i < 254 for i in self.ids):
             raise ValueError('仿真需要按 J1–J6、夹爪顺序配置七个不同的执行臂 ID')
-        self._bus = weakref.proxy(bus)
+        # Preview frames are pushed directly by the virtual encoders, without serial polling.
+        self._bus = weakref.proxy(bus) if bus is not None else None
         self._cal = calibration
         self._root = simulation_directory(directory, config_path)
         self.last_read = time.perf_counter()
@@ -64,8 +65,11 @@ class FeedbackViewer:
         try:
             if not model.is_file():
                 raise FileNotFoundError(model)
+            command = [str(python), '-I', '-B', str(Path(__file__).resolve()), str(model)]
+            if self._bus is None:
+                command.append('--preview')
             self._process = subprocess.Popen(
-                [str(python), '-I', '-B', str(Path(__file__).resolve()), str(model)],
+                command,
                 stdin=subprocess.PIPE, bufsize=0,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
             )
@@ -76,7 +80,8 @@ class FeedbackViewer:
                     if code:
                         logging.warning('仿真窗口异常退出，退出码 %s', code)
                     break
-                self._bus._poll_simulation()
+                if self._bus is not None:
+                    self._bus._poll_simulation()
                 sample = self.latest
                 if sample is not None and sample is not sent:
                     stamp, values = sample
@@ -99,11 +104,12 @@ class FeedbackViewer:
                     self._process.wait()
 
 
-def run_viewer(model_path):
+def run_viewer(model_path, *, preview=False):
     # 只在子进程中加载 MuJoCo，不导入采集端、不打开串口。
     import mujoco as mj
     import mujoco.viewer
 
+    source = 'Skydive preview' if preview else 'Executor encoders'
     model = mj.MjModel.from_xml_path(model_path)
     data = mj.MjData(model)
     names = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6', 'grip']
@@ -128,7 +134,7 @@ def run_viewer(model_path):
     with mj.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) as view:
         while view.is_running() and not disconnected.is_set():
             sample = latest
-            status = 'WAITING FOR EXECUTOR FEEDBACK'
+            status = 'WAITING FOR PREVIEW' if preview else 'WAITING FOR EXECUTOR FEEDBACK'
             with view.lock():
                 # Arm-Sim 把所有臂体网格放在组 2；首帧前不展示假定姿态。
                 view.opt.geomgroup[2] = int(sample is not None)
@@ -139,10 +145,10 @@ def run_viewer(model_path):
                     data.qpos[joints] = angles
                     mj.mj_forward(model, data)
             view.set_texts([(mj.mjtFont.mjFONT_NORMAL, mj.mjtGridPos.mjGRID_TOPLEFT,
-                             'Executor encoders  |  ' + status, '')])
+                             source + '  |  ' + status, '')])
             view.sync()
             disconnected.wait(1 / 60)
 
 
 if __name__ == '__main__':
-    run_viewer(sys.argv[1])
+    run_viewer(sys.argv[1], preview='--preview' in sys.argv[2:])

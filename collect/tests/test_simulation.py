@@ -9,9 +9,10 @@ from unittest.mock import Mock, patch
 
 from serial import SerialTimeoutException
 
-from collect.config import load_config
+from collect.config import CONFIG_PATH, load_config
 from collect.core.servo import FeetechBus, INST_SYNC_READ, REG_PRESENT_POSITION, load_from_config
 from collect.core.simulation import FeedbackViewer, simulation_directory
+from collect.core.skydive import SkydiveArm
 from collect.tests.test_servo import FakeSerial, response
 
 
@@ -29,6 +30,63 @@ class TestSimulation(unittest.TestCase):
         self.serial.write_timeout = 0.5
         self.open = self.enterContext(patch('collect.core.servo.serial.Serial', return_value=self.serial))
         self.cfg = load_config()
+
+    def test_skydive_serial_uses_config_and_measured_positions(self):
+        self.cfg['simulation'] = {'enabled': True, 'directory': '../custom-sim'}
+        control = SkydiveArm(self.cfg, CONFIG_PATH)
+        measured = {sid: 2047 + sid for sid in control.ids}
+        self.serial._responses.append(b''.join(response(sid, value) for sid, value in measured.items()))
+        with patch('collect.core.servo.FeedbackViewer') as viewer:
+            control.connect('COM42')
+            try:
+                viewer.assert_called_once()
+                self.assertEqual(viewer.call_args.args[-2:], ('../custom-sim', CONFIG_PATH))
+                viewer.return_value.start.assert_called_once_with()
+                viewer.return_value.observe.assert_called_once_with(measured)
+            finally:
+                control.disconnect()
+            viewer.return_value.stop.assert_called_once_with()
+
+    def test_skydive_preview_sends_whole_frames_without_serial(self):
+        self.cfg.pop('simulation', None)
+        control = SkydiveArm(self.cfg, CONFIG_PATH)
+        child = Mock()
+        child.poll.return_value = None
+        written = threading.Event()
+        child.stdin.write.side_effect = lambda line: written.set()
+        with patch.object(Path, 'is_file', return_value=True), \
+                patch('collect.core.simulation.subprocess.Popen', return_value=child) as launch:
+            control.connect()
+            try:
+                self.assertTrue(written.wait(2))
+                launch.assert_called_once()
+                self.assertIn('--preview', launch.call_args.args[0])
+                self.assertEqual(json.loads(child.stdin.write.call_args.args[0])[1][:6], [0.0] * 6)
+                control.enable()
+                control.jog_pose('z', 5)
+                control.jog(7, 1, 2)
+                control.poll()
+                written.clear()
+                control.poll()
+                self.assertTrue(written.wait(2))
+                expected = [control.cal.enc_to_rad(sid, control.positions[sid]) for sid in control.ids]
+                self.assertEqual(json.loads(child.stdin.write.call_args.args[0])[1], expected)
+                self.assertGreater(expected[1], 0)
+                self.open.assert_not_called()
+            finally:
+                control.disconnect()
+            child.stdin.close.assert_called_once()
+            child.wait.assert_called_once()
+
+    def test_skydive_respects_disabled_simulation_in_both_modes(self):
+        self.cfg['simulation'] = {'enabled': False}
+        control = SkydiveArm(self.cfg, CONFIG_PATH)
+        self.serial._responses.append(b''.join(response(sid, 2047) for sid in control.ids))
+        with patch.object(FeedbackViewer, 'start') as start:
+            for port in (None, 'COM42'):
+                control.connect(port)
+                control.disconnect()
+            start.assert_not_called()
 
     def test_only_successful_connection_starts_one_viewer(self):
         with patch('collect.core.servo.FeedbackViewer') as viewer:

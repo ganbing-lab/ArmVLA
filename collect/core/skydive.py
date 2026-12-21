@@ -1,11 +1,13 @@
 """Discrete joint control for the Skydive workbench."""
 
 from dataclasses import dataclass
+import logging
 from math import radians
 from time import monotonic
 
 from .kinematics import ArmKinematics, STEPS_DEG, Unreachable
 from .servo import ArmServos, ServoCalibration, load_from_config
+from .simulation import FeedbackViewer
 
 MOVE_SPEED = 120
 MOVE_TIMEOUT = 2.0
@@ -28,20 +30,34 @@ class PoseMove:
 class PreviewBus:
     """In-memory encoder feedback for trying the controls without hardware."""
 
-    def __init__(self, positions):
+    def __init__(self, positions, calibration, options, config_path):
         self.positions = positions.copy()
+        self._simulation = None
+        if options.get('enabled', True):
+            try:
+                viewer = FeedbackViewer(None, tuple(positions), calibration, options.get('directory'), config_path)
+                viewer.start()
+                self._simulation = viewer
+            except Exception:
+                logging.exception('无法启动演练仿真窗口')
 
     def sync_read_positions(self, ids, *, timeout, errors):
+        if self._simulation is not None:
+            self._simulation.observe(self.positions)
         return {sid: self.positions[sid] for sid in ids}
 
     def sync_write_positions(self, positions, *, speed):
         self.positions.update(positions)
+        if self._simulation is not None:
+            self._simulation.observe(self.positions)
 
     def set_torque(self, servo_id, enable):
         pass
 
     def close(self):
-        pass
+        if self._simulation is not None:
+            self._simulation.stop()
+            self._simulation = None
 
 
 class SkydiveArm:
@@ -77,13 +93,12 @@ class SkydiveArm:
             positions = {sid: self.cal.rad_to_enc(sid, 0.0) for sid in self.ids}
             lo, hi = self.cal.encoder_limits(self.gripper_id)
             positions[self.gripper_id] = (lo + hi) // 2
-            bus = PreviewBus(positions)
+            bus = PreviewBus(positions, self.cal, self.config.get('simulation', {}), self.config_path)
             arm = ArmServos(bus, list(self.ids), self.cal)
         else:
             config = {
                 **self.config,
                 'serial': {**self.config['serial'], 'timeout': 0.05},
-                'simulation': {'enabled': False},
             }
             bus, arm, *_ = load_from_config(self.config_path, config=config, port=port)
         self.arm = arm
