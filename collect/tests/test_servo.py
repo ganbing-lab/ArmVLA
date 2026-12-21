@@ -76,6 +76,15 @@ class TestChecksum(unittest.TestCase):
         # 校验和：ID..最后一个数据字节之和 + 校验位，低 8 位为 0xFF
         self.assertEqual((sum(pkt[2:-1]) + pkt[-1]) & 0xFF, 0xFF)
 
+    def test_sync_write_per_joint_speeds(self):
+        bus = make_bus()
+        bus.sync_write_positions({1: 2048, 2: 100}, speed={1: 120, 2: 30})
+        self.assertEqual(len(bus.ser.written), 1)
+        packet = bus.ser.written[0]
+        self.assertEqual(packet[7:14], bytes([1, 0, 8, 0, 0, 120, 0]))
+        self.assertEqual(packet[14:21], bytes([2, 100, 0, 0, 0, 30, 0]))
+        self.assertEqual(sum(packet[2:]) & 0xFF, 0xFF)
+
     def test_checksum_known_value(self):
         pkt = [0xFF, 0xFF, 0x01, 0x04, 0x03, 0x28, 0x01]
         self.assertEqual(FeetechBus._checksum(pkt), 0xCE)

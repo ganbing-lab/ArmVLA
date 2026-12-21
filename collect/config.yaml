@@ -6,6 +6,10 @@ serial:
   baudrate: 1000000
   timeout: 0.5
 
+skydive_ik:
+  # 从 J6 轴原点到闭合爪尖参考点，沿工具前、左、上三轴，单位 mm。按实机校准。
+  tcp_mm: [105.0, -0.46, -7.69]
+
 simulation:
   enabled: true         # 串口连接后显示执行臂实测姿态；false 关闭窗口和后台补读
   # directory: 'E:\ORCA\Arm-Sim'  # 默认查找相邻的 Arm-Sim；相对路径从本配置文件算起

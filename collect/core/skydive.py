@@ -4,9 +4,9 @@ from dataclasses import dataclass
 from math import radians
 from time import monotonic
 
+from .kinematics import ArmKinematics, STEPS_DEG, Unreachable
 from .servo import ArmServos, ServoCalibration, load_from_config
 
-STEPS_DEG = (1, 2, 5)
 MOVE_SPEED = 120
 MOVE_TIMEOUT = 2.0
 POSITION_TOLERANCE = 3
@@ -17,6 +17,12 @@ class Move:
     target: int
     deadline: float
     closing: bool
+
+
+@dataclass
+class PoseMove:
+    targets: dict[int, int]
+    deadline: float
 
 
 class PreviewBus:
@@ -56,6 +62,10 @@ class SkydiveArm:
         self.arm = None
         self.positions = {}
         self.moves: dict[int, Move] = {}
+        self.pose_move = None
+        self.joint_ids = self.ids[:6]
+        tcp = config.get('skydive_ik', {}).get('tcp_mm', [105.0, -0.46, -7.69])
+        self.model = ArmKinematics(self.cal, self.joint_ids, tcp)
         self.enabled = False
         self.torque_requested = False
         self.fault = False
@@ -124,13 +134,14 @@ class SkydiveArm:
         self.enabled = False
         self.fault |= fault
         self.moves.clear()
+        self.pose_move = None
 
     def _hold(self, ids, positions):
         targets = {sid: positions[sid] for sid in ids}
         self.arm.bus.sync_write_positions(targets, speed=MOVE_SPEED)
 
     def pause(self, positions=None):
-        active = tuple(self.moves)
+        active = self.active_ids
         self.lock()
         if active:
             try:
@@ -157,10 +168,45 @@ class SkydiveArm:
         self.positions = {}
         self.fault = False
 
+    @property
+    def active_ids(self):
+        active = set(self.moves)
+        if self.pose_move is not None:
+            active.update(self.joint_ids)
+        return active
+
+    @property
+    def pose_busy(self):
+        return self.pose_move is not None or any(sid in self.moves for sid in self.joint_ids)
+
+    def jog_pose(self, axis, amount):
+        if not self.enabled:
+            return '请先启用移动。'
+        if self.pose_busy:
+            return '等待当前关节动作完成。'
+        try:
+            positions = self._read()
+            targets = self.model.step(positions, axis, amount)
+            distances = {sid: abs(target - positions[sid]) for sid, target in targets.items()}
+            longest = max(distances.values())
+            if longest == 0:
+                return '本步小于编码器分辨率。'
+            # One SYNC WRITE starts all six axes. Zero denotes unlimited servo speed.
+            speeds = {sid: max(1, round(MOVE_SPEED * distance / longest))
+                      for sid, distance in distances.items()}
+            self.arm.bus.sync_write_positions(targets, speed=speeds)
+            self.pose_move = PoseMove(targets, monotonic() + longest / MOVE_SPEED + MOVE_TIMEOUT)
+        except Unreachable as error:
+            return str(error)
+        except Exception:
+            self.lock(fault=True)
+            raise
+        return '末端移动中。'
+
     def jog(self, servo_id, direction, step_deg):
         if not self.enabled:
             return '请先启用移动。'
-        if servo_id in self.moves:
+        if servo_id in self.active_ids:
             return f'等待 ID {servo_id} 的动作反馈。'
         if servo_id not in self.ids or direction not in (-1, 1) or step_deg not in STEPS_DEG:
             raise ValueError('无效的单步动作。')
@@ -195,11 +241,22 @@ class SkydiveArm:
         except Exception:
             self.lock(fault=True)
             raise
-        if not self.moves:
+        if not self.moves and self.pose_move is None:
             return None
 
         now = monotonic()
         expired = []
+        pose_timed_out = False
+        # Keep the arm reserved until the entire pose settles. The gripper is independent.
+        if self.pose_move is not None:
+            reached = all(abs(positions[sid] - target) <= POSITION_TOLERANCE
+                          for sid, target in self.pose_move.targets.items())
+            if reached:
+                self.pose_move = None
+            elif now >= self.pose_move.deadline:
+                pose_timed_out = True
+                expired.extend(self.joint_ids)
+
         for sid, move in list(self.moves.items()):
             if abs(positions[sid] - move.target) <= POSITION_TOLERANCE:
                 del self.moves[sid]
@@ -215,10 +272,12 @@ class SkydiveArm:
             except Exception:
                 self.lock(fault=True)
                 raise
+            if pose_timed_out:
+                self.pose_move = None
             for sid in expired:
-                del self.moves[sid]
+                self.moves.pop(sid, None)
             ids = '、'.join(map(str, expired))
             return f'ID {ids} 到位超时，已按实测位置结束本步，可继续点动。'
-        if not self.moves:
+        if not self.moves and self.pose_move is None:
             return '单步完成。'
         return None

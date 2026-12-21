@@ -15,6 +15,78 @@ class TestSkydiveArm(unittest.TestCase):
         self.addCleanup(self.control.disconnect)
         self.bus = self.control.arm.bus
 
+    def test_pose_uses_fresh_feedback_and_one_synchronized_write(self):
+        self.control.enable()
+        self.bus.positions[2] += 100
+        before = self.bus.positions.copy()
+        with patch.object(self.bus, 'sync_write_positions', wraps=self.bus.sync_write_positions) as send:
+            self.control.jog_pose('z', 30)
+            send.assert_called_once()
+            targets = send.call_args.args[0]
+            self.assertEqual(set(targets), set(range(1, 7)))
+            self.assertEqual(targets, self.control.model.step(before, 'z', 30))
+            speeds = send.call_args.kwargs['speed']
+            self.assertTrue(all(1 <= speed <= 120 for speed in speeds.values()))
+            self.assertGreater(speeds[2], speeds[6])
+            self.control.jog_pose('x', 2)
+            self.control.jog(1, 1, 1)
+            self.assertEqual(send.call_count, 1)
+            self.control.jog(7, 1, 2)
+            self.assertEqual(send.call_count, 2)
+        self.assertEqual(self.control.poll(), '单步完成。')
+        self.assertFalse(self.control.active_ids)
+
+    def test_pose_waits_for_manual_joints_and_pauses_with_gripper(self):
+        self.control.enable()
+        self.control.jog(3, 1, 1)
+        self.control.jog_pose('roll', 2)
+        self.assertIsNone(self.control.pose_move)
+        self.control.poll()
+        self.control.jog(7, 1, 2)
+        self.control.jog_pose('yaw', 2)
+        self.assertEqual(self.control.active_ids, set(range(1, 8)))
+        self.bus.positions[5] -= 10
+        with patch.object(self.bus, 'sync_write_positions') as send:
+            self.control.pause()
+            send.assert_called_once_with(self.bus.positions, speed=120)
+        self.assertFalse(self.control.active_ids)
+        self.assertFalse(self.control.enabled)
+
+    def test_pose_timeout_holds_group_without_interrupting_gripper(self):
+        self.control.enable()
+        self.control.jog_pose('x', 10)
+        self.control.jog(7, 1, 2)
+        self.bus.positions[1] -= 10
+        self.bus.positions[7] -= 10
+        self.assertIsNone(self.control.poll())
+        self.assertTrue(self.control.pose_busy)
+        self.control.pose_move.deadline = 0
+        with patch.object(self.bus, 'sync_write_positions') as send:
+            self.assertIn('超时', self.control.poll())
+            expected = {sid: self.bus.positions[sid] for sid in range(1, 7)}
+            send.assert_called_once_with(expected, speed=120)
+        self.assertEqual(self.control.active_ids, {7})
+        self.assertTrue(self.control.enabled)
+        self.assertFalse(self.control.fault)
+
+    def test_unreachable_pose_has_no_write_or_fault(self):
+        self.control.enable()
+        self.bus.positions[1] = self.control.cal.encoder_limits(1)[1]
+        with patch.object(self.bus, 'sync_write_positions') as send:
+            self.assertIn('无法完成', self.control.jog_pose('x', 30))
+            send.assert_not_called()
+        self.assertFalse(self.control.pose_busy)
+        self.assertTrue(self.control.enabled)
+        self.assertFalse(self.control.fault)
+
+    def test_pose_write_failure_latches_fault(self):
+        self.control.enable()
+        with patch.object(self.bus, 'sync_write_positions', side_effect=OSError('write failed')):
+            with self.assertRaises(OSError):
+                self.control.jog_pose('x', 2)
+        self.assertTrue(self.control.fault)
+        self.assertFalse(self.control.active_ids)
+
     def test_one_step_from_feedback_and_no_queue(self):
         self.control.enable()
         self.bus.positions[2] = 2150

@@ -3,7 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from math import degrees
+from math import atan2, degrees, hypot
 import time
 import tkinter as tk
 from tkinter import ttk
@@ -13,7 +13,8 @@ from PIL import Image, ImageTk
 
 from collect.config import CONFIG_PATH, load_config
 from collect.core.camera import dual_camera_from_config
-from collect.core.skydive import STEPS_DEG, SkydiveArm
+from collect.core.kinematics import STEPS_DEG, STEPS_MM, TRANSLATIONS
+from collect.core.skydive import SkydiveArm
 from collect.ui.serial_port import port_selector
 
 
@@ -47,6 +48,10 @@ class Workbench(tk.Tk):
         self.devices = [tk.StringVar(value=str(config['cameras'][role]['device_id']))
                         for role in ('chest', 'wrist')]
         self.step = tk.IntVar(value=2)
+        self.distance = tk.IntVar(value=5)
+        self.pose_buttons = {}
+        self.xyz = tk.StringVar(value='等待位置反馈')
+        self.rpy = tk.StringVar()
         self.status = tk.StringVar(value='等待连接串口和相机。' if hardware else '点击「启用移动」试用按键。')
         self.state_label = tk.StringVar()
         self.readouts = {}
@@ -70,6 +75,11 @@ class Workbench(tk.Tk):
         style.configure('TButton', font=('Segoe UI', 11), padding=(10, 7))
         style.configure('Stop.TButton', foreground='white', background='#963b35')
         style.map('Stop.TButton', background=[('active', '#ad4943')])
+        style.configure('TNotebook', background='#111820', borderwidth=0)
+        style.configure('TNotebook.Tab', font=('Segoe UI', 11), padding=(18, 5),
+                        foreground='#c1d1dc', background='#253543')
+        style.map('TNotebook.Tab', background=[('selected', '#146859')],
+                  foreground=[('selected', 'white')])
         style.configure('Horizontal.TProgressbar', background='#53cbb2', troughcolor='#243341')
         style.configure('TRadiobutton', background='#111820', foreground='#e8eef4', font=('Segoe UI', 11))
         style.map('TRadiobutton', background=[('active', '#243341')])
@@ -126,34 +136,65 @@ class Workbench(tk.Tk):
 
         panel = ttk.Frame(workspace)
         panel.pack(side='right', fill='y')
-        steps = ttk.Frame(panel)
-        steps.grid(row=0, column=0, columnspan=3, sticky='w', pady=(0, 9))
-        ttk.Label(steps, text='单步角度').pack(side='left', padx=(0, 10))
-        for value in STEPS_DEG:
-            ttk.Radiobutton(steps, text=f'{value}°', variable=self.step, value=value).pack(
-                side='left', padx=(0, 10))
+        ttk.Label(panel, textvariable=self.xyz, font=('Consolas', 13, 'bold'),
+                  foreground='#75e3c1').pack(anchor='w')
+        ttk.Label(panel, textvariable=self.rpy, style='Muted.TLabel').pack(anchor='w', pady=(1, 6))
+        self._steps(panel, '旋转 / 关节 / 夹爪', self.step, STEPS_DEG, '°')
+        self.tabs = ttk.Notebook(panel)
+        self.tabs.pack(fill='x', pady=(6, 5))
+        pose = ttk.Frame(self.tabs, padding=(2, 5))
+        joints = ttk.Frame(self.tabs, padding=(2, 5))
+        self.tabs.add(pose, text='末端控制 · IK')
+        self.tabs.add(joints, text='关节调试')
+        self._steps(pose, '平移', self.distance, STEPS_MM, ' mm')
+        self._pose_grid(pose, '平移 · 基座坐标', (
+            ('x', '前进 +X', '后退 −X'), ('y', '向左 +Y', '向右 −Y'), ('z', '上升 +Z', '下降 −Z'),
+        ))
+        self._pose_grid(pose, '旋转 · 以夹爪为中心', (
+            ('roll', '滚转 +', '滚转 −'), ('pitch', '俯仰 +', '俯仰 −'), ('yaw', '偏航 +', '偏航 −'),
+        ))
+        for sid, title in zip(self.control.joint_ids, JOINT_LABELS):
+            self._joint_row(joints, sid, title, (('− 负向', -1), ('+ 正向', 1)))
+        opening = self.control.open_direction
+        self._joint_row(panel, self.control.gripper_id, '夹爪', (('闭合', -opening), ('张开', opening)))
 
-        for row, (sid, title) in enumerate(zip(self.control.ids, (*JOINT_LABELS, '夹爪')), 1):
-            info = ttk.Frame(panel)
-            info.grid(row=row, column=0, sticky='ew', padx=(0, 10), pady=4)
-            ttk.Label(info, text=title, width=13).pack(side='left')
-            reading = ttk.Label(info, text='—', width=9, anchor='e')
-            reading.pack(side='right', padx=(4, 0))
-            if not self.hardware:
-                scale = ttk.Progressbar(info, maximum=100, length=34)
-                scale.pack(side='right')
-            else:
-                scale = None
-            self.readouts[sid] = (reading, scale)
-            directions = (('闭合', -self.control.open_direction), ('张开', self.control.open_direction))
-            if sid != self.control.gripper_id:
-                directions = (('− 负向', -1), ('+ 正向', 1))
-            self.motion_buttons[sid] = []
-            for column, (text, direction) in enumerate(directions, 1):
-                button = ttk.Button(panel, text=text, width=8,
-                                    command=lambda sid=sid, direction=direction: self._jog(sid, direction))
-                button.grid(row=row, column=column, sticky='ew', padx=3, pady=4)
-                self.motion_buttons[sid].append(button)
+    def _steps(self, parent, label, variable, values, unit):
+        bar = ttk.Frame(parent)
+        bar.pack(fill='x')
+        ttk.Label(bar, text=label).pack(side='left', padx=(0, 8))
+        for value in values:
+            ttk.Radiobutton(bar, text=f'{value}{unit}', variable=variable, value=value).pack(
+                side='left', padx=(0, 7))
+
+    def _pose_grid(self, parent, label, axes):
+        ttk.Label(parent, text=label, style='Muted.TLabel').pack(anchor='w', pady=(5, 1))
+        grid = ttk.Frame(parent)
+        grid.pack(fill='x')
+        for column, (axis, positive, negative) in enumerate(axes):
+            grid.columnconfigure(column, weight=1, uniform='axis')
+            for row, (title, sign) in enumerate(((positive, 1), (negative, -1))):
+                button = ttk.Button(grid, text=title, width=9,
+                                    command=lambda a=axis, s=sign: self._jog_pose(a, s))
+                button.grid(row=row, column=column, sticky='ew', padx=2, pady=2)
+                self.pose_buttons[axis, sign] = button
+
+    def _joint_row(self, parent, sid, title, directions):
+        row = ttk.Frame(parent)
+        row.pack(fill='x', pady=3)
+        ttk.Label(row, text=title, width=12).pack(side='left')
+        scale = None
+        if not self.hardware:
+            scale = ttk.Progressbar(row, maximum=100, length=34)
+            scale.pack(side='left')
+        reading = ttk.Label(row, text='—', width=9, anchor='e')
+        reading.pack(side='left', expand=True, fill='x', padx=(0, 7))
+        self.readouts[sid] = (reading, scale)
+        self.motion_buttons[sid] = []
+        for text, direction in directions:
+            button = ttk.Button(row, text=text, width=8,
+                                command=lambda d=direction: self._jog(sid, d))
+            button.pack(side='left', padx=3)
+            self.motion_buttons[sid].append(button)
 
     def _serial(self):
         try:
@@ -252,12 +293,19 @@ class Workbench(tk.Tk):
             self.status.set(f'关闭扭矩失败，请检查设备：{error}')
         self._update_controls()
 
+    def _jog_pose(self, axis, sign):
+        step = self.distance.get() if axis in TRANSLATIONS else self.step.get()
+        self._command(self.control.jog_pose, axis, sign * step)
+
     def _jog(self, sid, direction):
+        self._command(self.control.jog, sid, direction, self.step.get())
+
+    def _command(self, action, *args):
         if self.hardware and not all(self._live_frames()):
             self._pause(reason='画面丢失，移动已暂停。')
             return
         try:
-            self.status.set(self.control.jog(sid, direction, self.step.get()))
+            self.status.set(action(*args))
         except Exception as error:
             self.status.set(f'操作已锁定：{error}')
         self._update_controls()
@@ -290,6 +338,17 @@ class Workbench(tk.Tk):
         self.tick_id = self.after(40, self._tick)
 
     def _paint(self):
+        if self.control.positions:
+            model = self.control.model
+            (x, y, z), rot, _ = model.forward(model.angles(self.control.positions))
+            roll = degrees(atan2(rot[2, 1], rot[2, 2]))
+            pitch = degrees(atan2(-rot[2, 0], hypot(rot[0, 0], rot[1, 0])))
+            yaw = degrees(atan2(rot[1, 0], rot[0, 0]))
+            self.xyz.set(f'X {x:+.1f}   Y {y:+.1f}   Z {z:+.1f} mm')
+            self.rpy.set(f'滚转 {roll:+.1f}°    俯仰 {pitch:+.1f}°    偏航 {yaw:+.1f}°')
+        else:
+            self.xyz.set('等待位置反馈')
+            self.rpy.set('')
         for sid, (reading, progress) in self.readouts.items():
             position = self.control.positions.get(sid)
             if position is not None:
@@ -327,14 +386,18 @@ class Workbench(tk.Tk):
         self.enable_button.configure(state='normal' if ready and not control.enabled else 'disabled')
         self.pause_button.configure(state='normal' if control.enabled else 'disabled')
         self.release_button.configure(state='normal' if control.torque_requested else 'disabled')
+        can_move = ready and control.enabled
+        for button in self.pose_buttons.values():
+            button.configure(state='normal' if can_move and not control.pose_busy else 'disabled')
+        active_ids = control.active_ids
         for sid, buttons in self.motion_buttons.items():
-            movable = ready and control.enabled and sid not in control.moves
+            movable = can_move and sid not in active_ids
             for button in buttons:
                 button.configure(state='normal' if movable else 'disabled')
         if control.fault:
             state = '故障锁定 · 检查设备后重新连接'
-        elif control.moves:
-            active = '、'.join(map(str, control.moves))
+        elif active_ids:
+            active = '、'.join(map(str, sorted(active_ids)))
             state = f'移动中 · ID {active}'
         elif control.enabled:
             state = '可移动'

@@ -138,10 +138,10 @@ class FeetechBus:
     # SYNC WRITE：一条命令批量设置多个舵机位置
     # ------------------------------------------------------------------
 
-    def sync_write_positions(self, positions: Dict[int, int], speed: int = 500):
+    def sync_write_positions(self, positions: Dict[int, int], speed: int | dict[int, int] = 500):
         """
         positions: {servo_id: encoder_value}
-        一次广播发送所有目标位置，延迟最低
+        speed 可传统一速度或按舵机 ID 指定速度。一次广播发送所有目标位置。
         """
         if not positions:
             return
@@ -151,9 +151,10 @@ class FeetechBus:
         length = 4 + len(ids) * (1 + data_per_servo)
         packet = [0xFF, 0xFF, 0xFE, length, INST_SYNC_WRITE,
                   REG_GOAL_POSITION, data_per_servo]
-        spd_l = speed & 0xFF
-        spd_h = (speed >> 8) & 0xFF
         for sid in ids:
+            velocity = speed[sid] if isinstance(speed, dict) else speed
+            spd_l = velocity & 0xFF
+            spd_h = (velocity >> 8) & 0xFF
             pos = positions[sid]
             pos_l = pos & 0xFF
             pos_h = (pos >> 8) & 0xFF

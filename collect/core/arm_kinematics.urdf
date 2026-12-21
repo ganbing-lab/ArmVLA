@@ -1,0 +1,54 @@
+<robot name="orca_left_arm">
+  <!-- Arm-Sim/model/arm.urdf: kinematic chain only. Use encoder calibration for limits. -->
+  <link name="Link0" />
+  <link name="Link1" />
+  <joint name="J1" type="continuous">
+    <parent link="Link0" />
+    <child link="Link1" />
+    <origin xyz="-2.842170943e-17 -1.421085472e-17 -0.034" />
+    <axis xyz="0 0 -1" />
+  </joint>
+  <link name="Link2" />
+  <joint name="J2" type="continuous">
+    <parent link="Link1" />
+    <child link="Link2" />
+    <origin xyz="0.03048064073 0.1502629047 0.034" />
+    <axis xyz="0.9976438839 -0.06860525437 -1.164421954e-15" />
+  </joint>
+  <link name="Link3" />
+  <joint name="J3" type="continuous">
+    <parent link="Link2" />
+    <child link="Link3" />
+    <origin xyz="0.07451397538 0.2452557805 0.00438769919" />
+    <axis xyz="0.003987866395 0.0579907553 0.9983091551" />
+  </joint>
+  <link name="Link4" />
+  <joint name="J4" type="continuous">
+    <parent link="Link3" />
+    <child link="Link4" />
+    <origin xyz="0.2137327582 -0.03474076281 -0.01826858376" />
+    <axis xyz="-0.06848925353 -0.9959570229 0.05812771093" />
+  </joint>
+  <link name="Link5" />
+  <joint name="J5" type="continuous">
+    <parent link="Link4" />
+    <child link="Link5" />
+    <origin xyz="0.05213176325 0.01470637745 -0.02034512738" />
+    <axis xyz="0.003987866395 0.0579907553 0.9983091551" />
+  </joint>
+  <link name="gripper_fixed" />
+  <joint name="J6" type="continuous">
+    <parent link="Link5" />
+    <child link="gripper_fixed" />
+    <origin xyz="0.08099623844 -0.004477422288 0.01871829666" />
+    <axis xyz="-0.9976438839 0.06860525437 1.157086957e-15" />
+  </joint>
+  <link name="gripper_moving" />
+  <joint name="grip" type="revolute">
+    <parent link="gripper_fixed" />
+    <child link="gripper_moving" />
+    <origin xyz="0.03190459722 -0.001028692509 0.0199661831" />
+    <axis xyz="-0.06848925353 -0.9959570229 0.05812771093" />
+    <limit lower="0" upper="1.0471975511965976" effort="0" velocity="1" />
+  </joint>
+</robot>
