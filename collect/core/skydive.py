@@ -207,6 +207,8 @@ class SkydiveArm:
         try:
             sid = move.servo_id
             self.arm.bus.sync_write_positions({sid: positions[sid]}, speed=MOVE_SPEED)
-        finally:
+        except Exception:
             self.lock(fault=True)
-        raise RuntimeError(f'ID {move.servo_id} 未在规定时间内到达目标。')
+            raise
+        self.move = None
+        return f'ID {sid} 到位超时，已按实测位置结束本步，可继续点动。'

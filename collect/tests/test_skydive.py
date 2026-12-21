@@ -86,16 +86,32 @@ class TestSkydiveArm(unittest.TestCase):
         self.assertTrue(self.control.torque_requested)
         self.assertTrue(self.control.fault)
 
-    def test_joint_timeout_holds_measured_position_and_locks(self):
+    def test_joint_timeout_holds_feedback_and_allows_next_jog(self):
         self.control.enable()
-        before = self.bus.positions[3]
-        self.control.jog(3, 1, 5)
-        self.bus.positions[3] = before
-        with patch('collect.core.skydive.monotonic', return_value=self.control.move.deadline + 1):
+        before = self.bus.positions[1]
+        self.control.jog(1, 1, 5)
+        self.bus.positions[1] = before + 10
+        with patch('collect.core.skydive.monotonic', return_value=self.control.move.deadline):
             with patch.object(self.bus, 'sync_write_positions', wraps=self.bus.sync_write_positions) as send:
-                with self.assertRaisesRegex(RuntimeError, 'ID 3'):
+                self.assertIn('可继续点动', self.control.poll())
+                send.assert_called_once_with({1: before + 10}, speed=120)
+        self.assertIsNone(self.control.move)
+        self.assertFalse(self.control.fault)
+        self.assertTrue(self.control.enabled)
+        self.assertTrue(self.control.torque_requested)
+        self.control.jog(1, -1, 1)
+        self.assertLess(self.bus.positions[1], before + 10)
+        self.assertEqual(self.control.poll(), '单步完成。')
+
+    def test_timeout_hold_write_failure_locks(self):
+        self.control.enable()
+        before = self.bus.positions[1]
+        self.control.jog(1, 1, 5)
+        self.bus.positions[1] = before
+        with patch('collect.core.skydive.monotonic', return_value=self.control.move.deadline):
+            with patch.object(self.bus, 'sync_write_positions', side_effect=OSError('write failed')):
+                with self.assertRaisesRegex(OSError, 'write failed'):
                     self.control.poll()
-                send.assert_called_once_with({3: before}, speed=120)
         self.assertTrue(self.control.fault)
         self.assertFalse(self.control.enabled)
 
