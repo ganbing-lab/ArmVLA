@@ -14,7 +14,6 @@ POSITION_TOLERANCE = 3
 
 @dataclass
 class Move:
-    servo_id: int
     target: int
     deadline: float
     closing: bool
@@ -56,7 +55,7 @@ class SkydiveArm:
             raise ValueError('需要依次配置六个执行关节和夹爪。')
         self.arm = None
         self.positions = {}
-        self.move = None
+        self.moves: dict[int, Move] = {}
         self.enabled = False
         self.torque_requested = False
         self.fault = False
@@ -124,17 +123,18 @@ class SkydiveArm:
     def lock(self, *, fault=False):
         self.enabled = False
         self.fault |= fault
-        self.move = None
+        self.moves.clear()
+
+    def _hold(self, ids, positions):
+        targets = {sid: positions[sid] for sid in ids}
+        self.arm.bus.sync_write_positions(targets, speed=MOVE_SPEED)
 
     def pause(self, positions=None):
-        move = self.move
+        active = tuple(self.moves)
         self.lock()
-        if move is not None:
+        if active:
             try:
-                sid = move.servo_id
-                if positions is None:
-                    positions = self._read()
-                self.arm.bus.sync_write_positions({sid: positions[sid]}, speed=MOVE_SPEED)
+                self._hold(active, self._read() if positions is None else positions)
             except Exception:
                 self.lock(fault=True)
                 raise
@@ -158,8 +158,10 @@ class SkydiveArm:
         self.fault = False
 
     def jog(self, servo_id, direction, step_deg):
-        if not self.enabled or self.move is not None:
-            return '等待当前动作反馈，或先启用移动。'
+        if not self.enabled:
+            return '请先启用移动。'
+        if servo_id in self.moves:
+            return f'等待 ID {servo_id} 的动作反馈。'
         if servo_id not in self.ids or direction not in (-1, 1) or step_deg not in STEPS_DEG:
             raise ValueError('无效的单步动作。')
         try:
@@ -181,7 +183,7 @@ class SkydiveArm:
             if current == target:
                 return '已到该方向的配置限位。'
             self.arm.bus.sync_write_positions({servo_id: target}, speed=MOVE_SPEED)
-            self.move = Move(servo_id, target, monotonic() + MOVE_TIMEOUT, closing)
+            self.moves[servo_id] = Move(target, monotonic() + MOVE_TIMEOUT, closing)
         except Exception:
             self.lock(fault=True)
             raise
@@ -193,22 +195,30 @@ class SkydiveArm:
         except Exception:
             self.lock(fault=True)
             raise
-        move = self.move
-        if move is None:
+        if not self.moves:
             return None
-        if abs(positions[move.servo_id] - move.target) <= POSITION_TOLERANCE:
-            self.move = None
+
+        now = monotonic()
+        expired = []
+        for sid, move in list(self.moves.items()):
+            if abs(positions[sid] - move.target) <= POSITION_TOLERANCE:
+                del self.moves[sid]
+            elif now >= move.deadline:
+                if move.closing:
+                    self.pause(positions)
+                    return '夹爪可能已接触物体，移动已暂停。查看画面后再启用。'
+                expired.append(sid)
+
+        if expired:
+            try:
+                self._hold(expired, positions)
+            except Exception:
+                self.lock(fault=True)
+                raise
+            for sid in expired:
+                del self.moves[sid]
+            ids = '、'.join(map(str, expired))
+            return f'ID {ids} 到位超时，已按实测位置结束本步，可继续点动。'
+        if not self.moves:
             return '单步完成。'
-        if monotonic() < move.deadline:
-            return None
-        if move.closing:
-            self.pause(positions)
-            return '夹爪可能已接触物体，移动已暂停。查看画面后再启用。'
-        try:
-            sid = move.servo_id
-            self.arm.bus.sync_write_positions({sid: positions[sid]}, speed=MOVE_SPEED)
-        except Exception:
-            self.lock(fault=True)
-            raise
-        self.move = None
-        return f'ID {sid} 到位超时，已按实测位置结束本步，可继续点动。'
+        return None

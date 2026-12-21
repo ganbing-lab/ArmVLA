@@ -50,7 +50,7 @@ class Workbench(tk.Tk):
         self.status = tk.StringVar(value='等待连接串口和相机。' if hardware else '点击「启用移动」试用按键。')
         self.state_label = tk.StringVar()
         self.readouts = {}
-        self.motion_buttons = []
+        self.motion_buttons = {}
         self.camera_views = []
 
         self._build()
@@ -148,11 +148,12 @@ class Workbench(tk.Tk):
             directions = (('闭合', -self.control.open_direction), ('张开', self.control.open_direction))
             if sid != self.control.gripper_id:
                 directions = (('− 负向', -1), ('+ 正向', 1))
+            self.motion_buttons[sid] = []
             for column, (text, direction) in enumerate(directions, 1):
                 button = ttk.Button(panel, text=text, width=8,
                                     command=lambda sid=sid, direction=direction: self._jog(sid, direction))
                 button.grid(row=row, column=column, sticky='ew', padx=3, pady=4)
-                self.motion_buttons.append(button)
+                self.motion_buttons[sid].append(button)
 
     def _serial(self):
         try:
@@ -326,13 +327,15 @@ class Workbench(tk.Tk):
         self.enable_button.configure(state='normal' if ready and not control.enabled else 'disabled')
         self.pause_button.configure(state='normal' if control.enabled else 'disabled')
         self.release_button.configure(state='normal' if control.torque_requested else 'disabled')
-        movable = ready and control.enabled and control.move is None
-        for button in self.motion_buttons:
-            button.configure(state='normal' if movable else 'disabled')
+        for sid, buttons in self.motion_buttons.items():
+            movable = ready and control.enabled and sid not in control.moves
+            for button in buttons:
+                button.configure(state='normal' if movable else 'disabled')
         if control.fault:
             state = '故障锁定 · 检查设备后重新连接'
-        elif control.move is not None:
-            state = '单步执行中'
+        elif control.moves:
+            active = '、'.join(map(str, control.moves))
+            state = f'移动中 · ID {active}'
         elif control.enabled:
             state = '可移动'
         elif control.torque_requested:

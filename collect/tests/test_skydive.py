@@ -20,12 +20,49 @@ class TestSkydiveArm(unittest.TestCase):
         self.bus.positions[2] = 2150
         self.control.jog(2, 1, 2)
         self.assertLess(self.bus.positions[2], 2150)  # J2 has reverse calibration.
+        target = self.bus.positions[2]
+        self.control.jog(2, -1, 5)
+        self.assertEqual(self.bus.positions[2], target)
         j3 = self.bus.positions[3]
         self.control.jog(3, 1, 2)
-        self.assertEqual(self.bus.positions[3], j3)
-        self.assertEqual(self.control.poll(), '单步完成。')
-        self.control.jog(3, 1, 2)
         self.assertGreater(self.bus.positions[3], j3)
+        self.assertEqual(set(self.control.moves), {2, 3})
+        self.bus.positions[2] = 2150
+        self.assertIsNone(self.control.poll())
+        self.assertEqual(set(self.control.moves), {2})
+        self.bus.positions[2] = target
+        self.assertEqual(self.control.poll(), '单步完成。')
+
+    def test_pause_holds_all_active_joints_in_one_write(self):
+        self.control.enable()
+        for sid in (1, 3, 7):
+            self.control.jog(sid, 1, 2)
+            self.bus.positions[sid] -= 8
+        measured = {sid: self.bus.positions[sid] for sid in (1, 3, 7)}
+        with patch.object(self.bus, 'sync_write_positions') as send:
+            self.control.pause()
+            send.assert_called_once_with(measured, speed=120)
+        self.assertFalse(self.control.moves)
+        self.assertFalse(self.control.enabled)
+
+    def test_overlapping_jogs_have_independent_deadlines(self):
+        self.control.enable()
+        initial = self.bus.positions.copy()
+        with patch('collect.core.skydive.monotonic', return_value=1):
+            self.control.jog(1, 1, 2)
+            self.control.jog(3, 1, 2)
+        with patch('collect.core.skydive.monotonic', return_value=2):
+            self.control.jog(2, 1, 2)
+        j2_target = self.bus.positions[2]
+        self.bus.positions.update(initial)
+        with patch('collect.core.skydive.monotonic', return_value=self.control.moves[1].deadline):
+            with patch.object(self.bus, 'sync_write_positions') as send:
+                self.assertIn('到位超时', self.control.poll())
+                send.assert_called_once_with({1: initial[1], 3: initial[3]}, speed=120)
+        self.assertEqual(set(self.control.moves), {2})
+        self.assertEqual(self.control.moves[2].target, j2_target)
+        self.control.jog(1, -1, 2)
+        self.assertEqual(set(self.control.moves), {1, 2})
 
     def test_jog_clamps_at_encoder_limit(self):
         self.control.enable()
@@ -35,7 +72,7 @@ class TestSkydiveArm(unittest.TestCase):
         self.assertEqual(self.bus.positions[1], hi)
         self.control.poll()
         self.assertEqual(self.control.jog(1, 1, 5), '已到该方向的配置限位。')
-        self.assertIsNone(self.control.move)
+        self.assertFalse(self.control.moves)
 
     def test_gripper_respects_close_lead_and_encoder_direction(self):
         self.config['servo_calibration'][7]['reverse'] = True
@@ -91,11 +128,11 @@ class TestSkydiveArm(unittest.TestCase):
         before = self.bus.positions[1]
         self.control.jog(1, 1, 5)
         self.bus.positions[1] = before + 10
-        with patch('collect.core.skydive.monotonic', return_value=self.control.move.deadline):
+        with patch('collect.core.skydive.monotonic', return_value=self.control.moves[1].deadline):
             with patch.object(self.bus, 'sync_write_positions', wraps=self.bus.sync_write_positions) as send:
                 self.assertIn('可继续点动', self.control.poll())
                 send.assert_called_once_with({1: before + 10}, speed=120)
-        self.assertIsNone(self.control.move)
+        self.assertFalse(self.control.moves)
         self.assertFalse(self.control.fault)
         self.assertTrue(self.control.enabled)
         self.assertTrue(self.control.torque_requested)
@@ -108,7 +145,7 @@ class TestSkydiveArm(unittest.TestCase):
         before = self.bus.positions[1]
         self.control.jog(1, 1, 5)
         self.bus.positions[1] = before
-        with patch('collect.core.skydive.monotonic', return_value=self.control.move.deadline):
+        with patch('collect.core.skydive.monotonic', return_value=self.control.moves[1].deadline):
             with patch.object(self.bus, 'sync_write_positions', side_effect=OSError('write failed')):
                 with self.assertRaisesRegex(OSError, 'write failed'):
                     self.control.poll()
@@ -117,13 +154,16 @@ class TestSkydiveArm(unittest.TestCase):
 
     def test_gripper_contact_replaces_target_and_pauses(self):
         self.control.enable()
+        self.control.jog(1, 1, 2)
+        self.bus.positions[1] -= 8
         before = self.bus.positions[7]
         self.control.jog(7, -1, 5)
         self.bus.positions[7] = before
-        with patch('collect.core.skydive.monotonic', return_value=self.control.move.deadline + 1):
+        with patch('collect.core.skydive.monotonic', return_value=self.control.moves[7].deadline + 1):
             with patch.object(self.bus, 'sync_write_positions', wraps=self.bus.sync_write_positions) as send:
                 self.assertIn('已暂停', self.control.poll())
-                send.assert_called_once_with({7: before}, speed=120)
+                send.assert_called_once_with({1: self.bus.positions[1], 7: before}, speed=120)
+        self.assertFalse(self.control.moves)
         self.assertFalse(self.control.enabled)
         self.assertFalse(self.control.fault)
 
