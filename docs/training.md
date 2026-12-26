@@ -1,135 +1,83 @@
-# Linux 训练流程
+# ORCA Arm 学习架构与操作手册
 
-> 从仓库根目录运行 python -m unittest discover -s train/tests -t train/tests，使 Linux 端能导入同仓库的 collect.timestamps。双路对齐与未来指令预处理见 [数据格式](data_format.md)。下文的 LeRobot 转换、训练启动及部署脚本为计划接口。训练前需替换配置占位路径，验证模型加载器动作索引、增量处理和小样本训练。
+## 分层和交付状态
 
-## 环境准备
+| 层 | 职责与产物 | 当前状态 |
+|---|---|---|
+| 自研硬件控制 | 串口、舵机标定、主从映射、限位、回读，见[硬件说明](hardware.md) | 已有，采集闭环保持独立 |
+| 自研采集 | 约 50 Hz 周期、双路约 30 FPS 视频、逐帧时间戳、快照、质检与语言 | 已有，RAW v2 为长期保留的原件 |
+| 标准转换 | 预检、时间对齐、分段、LeRobotDataset v3.0、源映射、官方回读 | 本阶段已实现，单执行臂七维双摄 |
+| 通用训练 | 按模型绑定特征、处理器、动作窗口、归一化、训练配置和检查点 | 计划，先 ACT |
+| 评估 | 按源轨迹拆分训练和留出集，离线回放、动作误差和延迟，后续闭环成功率 | 计划，当前验证仅覆盖数据 |
+| 推理 | 同一输入输出约定下的本地进程或 Linux GPU 服务，返回带时间、有效期和本体 ID 的目标序列 | 计划 |
+| 实机部署与安全控制 | 本地独立校验标定、限位、速度、反馈时效及急停，拒绝超时或不匹配的动作块 | 计划，当前工具没有机械臂控制入口 |
 
-参考 Lingbot VLA 官方安装文档：
+同一源轨迹拆出的所有片段必须分到同一集合。训练时在训练集上拟合模型统计量，评估时固定它们并记录数据版本、源 ID、任务筛选、处理器和检查点。未标注结果的示教单列，不能计入成功率分子或已知结果的分母。
 
-```bash
-conda create -n lingbotvla python=3.12 -y
-conda activate lingbotvla
-git clone https://github.com/Robbyant/lingbot-vla.git
-cd lingbot-vla
-bash install.sh
+当前一个数据集使用一个 `robot_type`，七个关节名取自录制快照。未来将本体 ID、标定、相机安装版本和 URDF 版本关联起来。双执行臂需要扩展采集与校验的维度约束、左右关节前缀和第三路逐帧表，再建立独立的 14 维数据集。正向运动学与末端位姿应记录坐标系、姿态表示和变换版本，派生视图保留原绝对关节目标。
+
+## 安装独立环境
+
+从仓库根目录执行。根 `pyproject.toml` 和采集虚拟环境保持原样。训练目录下的 `.venv` 单独管理，避免用根项目的 `uv run` 启动转换。建议 uv 0.12.0、CPython 3.13.9 x64。Windows 测试用 PyTorch 2.9.1 CPU、torchvision 0.24.1、PyAV 15.1.0。读写显式选择 PyAV，避免依赖本机 TorchCodec 的动态库发现。
+
+选择 [LeRobot v0.7.1 正式发布](https://github.com/huggingface/lerobot/releases/tag/v0.7.1)，确认[依赖声明](https://github.com/huggingface/lerobot/blob/v0.7.1/pyproject.toml)要求 Python ≥3.12，使用 dataset extra。[数据格式版本常量](https://github.com/huggingface/lerobot/blob/v0.7.1/src/lerobot/datasets/dataset_metadata.py)为 v3.0。[官方 Dataset API](https://github.com/huggingface/lerobot/blob/v0.7.1/src/lerobot/datasets/lerobot_dataset.py)负责建库、逐帧写入、分段保存及 finalize。TorchCodec 0.9.1 与 PyTorch 2.9 的配对见[兼容表](https://github.com/meta-pytorch/torchcodec#installing-torchcodec)。升级须重跑真实往返测试。
+
+Windows PowerShell，使用新的终端。以下变量也让临时文件和缓存留在当前工作树内。
+
+```powershell
+New-Item -ItemType Directory -Force output/tmp | Out-Null
+$env:TMP = $env:TEMP = $env:TMPDIR = "$PWD/output/tmp"
+$env:UV_CACHE_DIR = "$PWD/output/uv"
+$env:UV_PYTHON_INSTALL_DIR = "$PWD/output/python"
+$env:HF_HOME = "$PWD/output/hf"
+$env:TORCH_HOME = "$PWD/output/torch"
+$env:HF_HUB_OFFLINE = "1"
+$env:HF_HUB_DISABLE_TELEMETRY = "1"
+$env:PYTHONUTF8 = "1"
+$env:OMP_NUM_THREADS = "2"
+uv venv --python 3.13.9 train/.venv
+uv pip install --python train/.venv/Scripts/python.exe -r train/requirements-windows.txt
+uv pip check --python train/.venv/Scripts/python.exe
+. ./train/.venv/Scripts/Activate.ps1
 ```
 
-要求：Python 3.12、PyTorch 2.8、CUDA 12.8。
-
-下载预训练权重：
+Linux x86_64，以下版本在 Windows 上做了目标平台依赖解析，尚未在服务器安装运行。GPU 环境需匹配锁定的 CUDA 12.8 运行库及服务器驱动。具体模型的 training extra 和权重后续在单独环境验证。
 
 ```bash
-python3 scripts/download_hf_model.py \
-  --repo_id robbyant/lingbot-vla-4b \
-  --local_dir lingbot-vla-4b
+mkdir -p output/tmp
+export TMPDIR="$PWD/output/tmp" UV_CACHE_DIR="$PWD/output/uv" UV_PYTHON_INSTALL_DIR="$PWD/output/python"
+export HF_HOME="$PWD/output/hf" TORCH_HOME="$PWD/output/torch" HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+uv venv --python 3.13.9 train/.venv
+source train/.venv/bin/activate
+uv pip install -r train/requirements-linux.txt
+uv pip check
 ```
 
-同时需要下载：
-- `Qwen/Qwen2.5-VL-3B-Instruct`
-- `robbyant/lingbot-depth-pretrain-vitl-14`（使用depth版本时需要）
+## 离线转换与验证
 
----
-
-## 完整流程
-
-### Step 1：传输数据
-
-从 Windows 把 `dataset/raw/` 目录传到 Linux 服务器（rsync 或 scp）：
+安装依赖后无需 Hub 账号或模型。以下命令假设 RAW 位于当前项目的数据目录。独立 worktree 应把输入替换成原目录绝对路径，例如 `E:/ORCA/Arm/dataset/raw`。输出必须在任务工作树内，并且位于 RAW 目录外。
 
 ```bash
-rsync -avz dataset/raw/ user@server:/path/to/project/dataset/raw/
+python -m train.convert.to_lerobot --input dataset/raw --dry-run
+python -m train.convert.to_lerobot --input dataset/raw --output dataset/lerobot --fps 20
+python -m train.convert.validate --input dataset/raw --dataset dataset/lerobot
+python -m unittest discover -s train/tests -t train/tests -v
 ```
 
-### Step 2：转换为 LeRobot v3.0
+- 默认枚举输入目录下所有 `episode_*` 子目录，按名称排序。可重复指定 `--episode episode_20261220_001 --episode episode_20261220_003`，按给定顺序导出。帧率为正整数，默认 20。用 `--robot-type orca_arm` 指定整批本体标识。
+- 预检完整读取视频，返回 JSON 摘要，不创建数据集。批次有错误即非零退出并报告失败来源，处理好输入或显式选取合格子集后再运行。转换使用相邻临时目录，成功关闭官方写入器后才发布，拒绝覆盖已有目录。保持源目录和待验证目录静止，避免转换、验证期间并发修改。
+- 通常以阻塞队列流式编码，不丢帧。若含单帧段，官方流式编码器无法为该段提供图像统计，整批使用官方逐图暂存编码，需预留额外磁盘空间。两条路径均保留原分辨率。图像有损，原始视频请长期保存。
+- 回读命令需要对应 RAW。它会重做预检、核对映射、逐段确认本地 Parquet 和 MP4 分片齐备，缺片直接报错，再以 PyTorch DataLoader 遍历所有行，校验原始匹配、双摄 RGB、指令窗口和统计量。CPU 解码可能需要数分钟。验收以验证命令成功为准。详细字段见[数据规范](data_format.md)，实测数据见[验证报告](lerobot_validation.md)。
 
-```bash
-cd train
-python convert/to_lerobot.py \
-  --input ../dataset/raw \
-  --output ../dataset/lerobot \
-  --fps 30
-```
+## 模型接入顺序
 
-转换脚本按每个 episode 的 `chest_frames.csv` / `wrist_frames.csv` 时间戳做最近邻匹配（`train/convert/align.py`），并对每个 episode 打印匹配率；不要按帧号硬对齐。
+1. **ACT** 先在本地 8 GB 显存预算下验证小批量前向、反向及短序列过拟合。将两种原始尺寸适配为模型需要的输入，检查七维绝对动作块、段尾掩码和反归一化。按关节报告弧度误差，单列夹爪。
+2. **SmolVLA** 复用同一留出集。验证中英文指令的分词与截断、双摄顺序、状态和动作补齐及掩码，比较语言切换和单摄遮挡的影响。实测显存后选择冻结范围和批量。
+3. **X-VLA** 在 Linux GPU 上先核对本体映射、动作表示、坐标系和时间窗口。单独测试编码再解码能恢复七维目标，再做小样本微调与同口径离线评估。
+4. **后续候选** 包括 MolmoAct2、π0.5、EVO-1、GR00T 和 LingBot-VLA 2.0。分别核实模型版本、许可、处理器和算力条件。此处顺序为项目计划，尚未验证这些模型在本项目上的训练或部署。
 
-转换完成后验证格式：
+### 原有 LingBot 资料
 
-```bash
-python -c "
-from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
-ds = LeRobotDataset('../dataset/lerobot')
-print(ds)
-print(ds[0])
-"
-```
+保留 [robot_config.yaml](../train/configs/robot_config.yaml) 与 [train_config.yaml](../train/configs/train_config.yaml) 作为[早期 LingBot VLA](https://github.com/Robbyant/lingbot-vla)的适配草案。模型内部仍用 camera_chest 和 camera_wrist，来源改为标准 chest 和 wrist 键。旧配置的 Qwen2.5-VL、可选深度权重、FSDP、归一化路径和超参数只用于后续核对，不代表 LingBot-VLA 2.0 已适配。
 
-### Step 3：计算归一化统计量
-
-```bash
-cd lingbot-vla
-bash ../train/scripts/compute_norm.sh
-```
-
-会在 `assets/norm_stats/my_arm.json` 生成归一化参数。
-
-### Step 4：启动训练
-
-```bash
-bash ../train/scripts/train.sh
-```
-
-训练配置文件为 `train/configs/train_config.yaml`，关键参数：
-
-| 参数 | 推荐值 | 说明 |
-|------|--------|------|
-| micro_batch_size | 32 | 每GPU批大小 |
-| gradient_accumulation_steps | 1 | 梯度累积 |
-| max_steps | 20000 | 单任务约需20k步 |
-| lr | 5e-5 | 学习率 |
-| save_steps | 5000 | checkpoint保存间隔 |
-
-GPU显存估算：Lingbot VLA-4B 在 bfloat16 + FSDP2 下，单卡 A100 80G 可跑 batch_size=32。
-
-### Step 5：评估
-
-开环评估（不需要实体机器）：
-
-```bash
-cd lingbot-vla
-export QWEN25_PATH=Qwen/Qwen2.5-VL-3B-Instruct
-python scripts/open_loop_eval.py \
-  --model_path output/checkpoints/*/hf_ckpt \
-  --data_path ../dataset/lerobot \
-  --use_length 50
-```
-
----
-
-## 部署（推理→控制）
-
-在 Linux 上启动推理服务，Windows 通过网络接收关节角度：
-
-```bash
-cd lingbot-vla
-export QWEN25_PATH=path/to/Qwen2.5-VL-3B-Instruct
-python -m deploy.lingbot_vla_policy \
-  --model_path output/checkpoints/*/hf_ckpt \
-  --use_compile \
-  --use_length 25 \
-  --port 8888
-```
-
-Windows 端 `deploy/run_policy.py` 连接到该服务，发送图像+语言指令，接收动作序列并发给执行臂。
-
----
-
-## 常见问题
-
-**Q: 训练数据不足（<80条）时效果差？**
-可先在少量数据（10-20条）上验证流程打通，然后扩充数据量。
-
-**Q: 视频和关节角度时间戳不对齐？**
-先看 `meta.json` 的 `num_frames` 与 `frame_counts` 是否差很多，再看转换时打印的匹配率（`align.coverage`，正常应 >95%）。匹配率低说明采集中相机掉帧或串口读取卡顿，应重新采集；不要用插值或按帧号对齐掩盖问题。
-
-**Q: 推理速度不够（>100ms/step）？**
-使用 `--use_compile` 开启 torch.compile，或将 `--num_denoising_step` 从默认值改为 5。
+复查旧加载器的[动作块索引](https://github.com/Robbyant/lingbot-vla/blob/main/lingbotvla/data/vla_data/base_dataset.py)和[特征变换](https://github.com/Robbyant/lingbot-vla/blob/main/lingbotvla/data/vla_data/utils.py)时，应以当前行作为第一个未来目标，仅在适配器中对前六维减一次当前状态，夹爪保持绝对值。固定上游提交后用非静止序列检查逆变换，再考虑训练与远程推理。

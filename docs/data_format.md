@@ -105,109 +105,33 @@ idx = nearest_indices(cam_ts, joint_ts, tolerance=1.5 / 30)
 hit, total, ratio = coverage(cam_ts, joint_ts, tolerance=1.5 / 30)
 ```
 
-- 返回 `None` 的帧表示容差内没有关节样本（通常是录制首尾或关节读取失败），转换时丢弃该帧或做插值。
-- 建议转换脚本对每个 episode 打印 `coverage`，匹配率明显偏低（如 <95%）时报警，说明相机/串口卡顿或时间戳异常。
+这是单路覆盖率诊断。转换器使用下面的多路网格，原始 MP4 的帧序号只用于从对应相机取图。
 
----
+## 2. LeRobotDataset v3.0
 
-## 2. LeRobot v3.0 格式（lerobot）
+[官方格式](https://huggingface.co/docs/lerobot/lerobot-dataset-v3)按分片存储。由 LeRobot 写入 `meta/info.json`、`meta/stats.json`、`meta/tasks.parquet`、`meta/episodes/`、`data/` 和 `videos/`。多段轨迹可共享 Parquet 和 MP4，读取边界以元数据为准。ORCA 另写 `orca.json`，验证工具依赖它追溯 RAW。
 
-原始数据经 `train/convert/to_lerobot.py`（待实现）转换后保存在 `dataset/lerobot/`，直接供 Lingbot VLA 训练使用。
+| 官方读取键 | 类型与语义 |
+|---|---|
+| `observation.state` | float32[7]，第 t 秒附近的 joints.csv 编码器反馈，rad |
+| `action` | float32[7]，第 t + 1/fps 秒附近的 motion.csv 中七列 command_* 绝对目标，rad |
+| `observation.images.chest` | RGB，默认 1280×720，读取为 [3,720,1280] |
+| `observation.images.wrist` | RGB，默认 640×480，读取为 [3,480,640] |
+| `task` 与 `task_index` | 从 meta.language 原样得到非空中英文文本，官方按文本去重，整数索引查表 |
+| `timestamp` | float32 秒，每个输出段从 0 开始，值为 frame_index / fps |
+| `episode_index`、`frame_index`、`index` | int64，分别为输出段号、段内行号、全局行号，从 0 开始 |
 
-```
-lerobot/
-├── meta/
-│   ├── info.json          # 数据集全局描述
-│   ├── episodes.jsonl     # 每个episode的元信息（一行一条）
-│   └── tasks.jsonl        # 任务列表（language instruction去重）
-├── data/
-│   └── chunk-000/
-│       ├── episode_000000.parquet
-│       ├── episode_000001.parquet
-│       └── ...
-└── videos/
-    └── chunk-000/
-        ├── observation.images.camera_chest_episode_000000.mp4
-        ├── observation.images.camera_wrist_episode_000000.mp4
-        └── ...
-```
+两组向量同序，当前为 j1、j2、j3、j4、j5、j6、gripper。列名来自快照，整批必须同名同序、相机分辨率一致。相机按录制方向原尺寸解码为 RGB24，H.264 / yuv420p 有损编码，官方默认返回 [0,1] 浮点 CHW。保留绝对目标和真实夹爪角度，模型端负责归一化、相对动作、图像缩放和维度补齐。
 
-### parquet 列结构
+### 从 RAW 到连续片段
 
-每行对应一帧（约 30Hz），列定义：
+1. 只接受 v2、encoder、训练候选且质量有效的记录。核对配置快照 SHA-256、列名、有限值、标定范围和相邻跳变。按周期时间关联两份 CSV，确保操控臂采样 ≤ 命令写完 ≤ 反馈时刻，并检查周期次序。操控臂角度和未来实测反馈都不能充当动作标签。
+2. 用原录制阈值重新运行 `inspect_streams`，检查覆盖率、首尾、最大间隔、平均帧率和交集。核对录制频率下的候选数，两路 MP4 都须完整解码，分辨率和帧数与快照、逐帧表及元数据一致。超出录制质量阈值的断点使该条不合格。
+3. `train.convert.align.training_rows` 和转换器共享 `training_indices`。从关节与两路视频起点的最大值开始，每步 1/fps 秒，终点不超过任一相机末帧及末条指令减一步。状态与两路图像独立匹配 t，按 command_timestamp 匹配 t + 1/fps，最近邻容差各为半步。动作必须晚于反馈。无匹配则跳过，禁止插值和外推。单独调用 training_rows 默认采用录制帧率，转换命令默认 20 Hz。
+4. 即使采集合格，重采样也可能缺行。任何不相邻网格分成不同输出 episode，保留单行段。每段重置时钟和帧号。动作块从当前行开始，边界外的填充值由 `action_is_pad` 标识，训练损失要屏蔽这些位置。
 
-| 列名 | 类型 | 说明 |
-|------|------|------|
-| timestamp | float32 | episode内时间戳（秒） |
-| observation.state | list[float32] × 7 | [j1,j2,j3,j4,j5,j6,gripper]，执行臂实际角度（弧度） |
-| action | list[float32] × 7 | 下一采样时刻附近的执行臂绝对指令目标（弧度） |
-| episode_index | int64 | episode编号 |
-| frame_index | int64 | 帧编号（从0开始） |
-| task_index | int64 | 对应 tasks.jsonl 中的任务编号 |
+### 追溯和标注
 
-调用 `train.convert.align.training_rows(ep_dir)` 可从 v2 数据生成候选样本。默认沿用 `meta.json.fps`（默认配置 30 Hz）；显式传 `fps` 可以对已通过候选检查的数据重新采样，但不绕过候选资格，无可用行时抛出 `ValueError`。每个网格时刻 t 取最近的两路画面与实际反馈，动作取 t + 1/fps 附近的下发目标。每路容差为半个网格周期，动作时间必须晚于反馈时间。缺匹配就跳过，不外推。旧版和关闭反馈的调试录制不能进入此路径。
+`orca.json` 保存本体标识、关节名、图像尺寸、采样频率、每条源记录的流质量统计和输出段列表。每项记录源目录、段序号、目标 episode、帧数、快照摘要、任务、结果和首末 RAW 网格时间。可按 grid_start + frame_index / fps 还原源网格时刻，结合原始时间戳重建被选中的指令、回读和帧号。请保持 RAW 不变。
 
-这里返回绝对目标，保留夹爪角度。静态核对 Robbyant/lingbot-vla（非 v2）公开 main 源码：[VLADataset.get_delta_timestamps](https://github.com/Robbyant/lingbot-vla/blob/main/lingbotvla/data/vla_data/base_dataset.py) 从当前行开始取动作块，[FeatureTransform.apply](https://github.com/Robbyant/lingbot-vla/blob/main/lingbotvla/data/vla_data/utils.py) 在归一化前对开启 `subtract_state` 的特征减一次当前状态。按本项目配置，转换端不再减状态、不再平移动作，前六维由加载器计算增量，夹爪保留绝对值。网格缺行时转换器应分段，不可把间断的行拼成等间距动作块。实际训练前仍须固定依赖版本，用非静止序列联调索引、归一化与逆变换。
-> 图像列用 `align.py` 的匹配结果从视频里取帧，取不到（返回 None）的帧跳过，不能回退到按索引对齐。
-
-### robot_config.yaml 映射
-
-```yaml
-states:
-  - observation.state.arm.position:
-      origin_keys:
-        - observation.state:
-            start: 0
-            end: 6          # j1–j6
-
-  - observation.state.effector.position:
-      origin_keys:
-        - observation.state:
-            start: 6
-            end: 7          # gripper
-
-actions:
-  - action.arm.position:
-      origin_keys:
-        - action:
-            start: 0
-            end: 6
-      subtract_state: True  # 真实机器人用delta动作
-
-  - action.effector.position:
-      origin_keys:
-        - action:
-            start: 6
-            end: 7
-      subtract_state: False  # 夹爪用绝对值
-
-images:
-  - observation.images.camera_chest:
-      origin_keys: observation.images.camera_chest
-  - observation.images.camera_wrist:
-      origin_keys: observation.images.camera_wrist
-```
-
-对应训练配置中：
-
-```yaml
-data:
-  joints:
-    - arm.position: 8        # >= 6，留headroom
-    - effector.position: 1
-  cameras:
-    - camera_chest
-    - camera_wrist
-```
-
----
-
-## 3. 数据量目标
-
-根据 Lingbot 官方实验（80条即可超越π0.5用130条的效果），建议每个任务收集：
-
-| 阶段 | episode数 | 说明 |
-|------|----------|------|
-| 冒烟测试 | 10–20 | 验证采集→训练→部署流程打通 |
-| 单任务正式训练 | 80–130 | 一个任务达到可用效果 |
-| 多任务扩展 | 80–130 × 任务数 | 逐任务扩展 |
+`quality.valid` 表示采集通过，`training_candidate` 表示具备候选样本。任务是否完成单独记录。没有显式标注或值为 null 时为 `unknown`。兼容可选的布尔 `meta.success`，分别映射为 `success` 和 `failure`。三种结果都可导出，训练前另行决定筛选策略。未来可按源 ID 和 RAW 秒数另存子任务区间、人工复核和安装版本，无须重写原录制。

@@ -1,0 +1,169 @@
+"""Verify a local LeRobotDataset against its RAW v2 sources, including video and padding."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+
+from .raw import ACTION, CAMERAS, STATE, image_key, inspect_batch, manifest, read_json, selected_frames
+from .to_lerobot import MAPPING, REPO, features
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def references(sources):
+    episode = 0
+    for source in sources:
+        images = {c: selected_frames(source, c, (r for s in source.segments for r in s))
+                  for c in CAMERAS}
+        try:
+            for rows in source.segments:
+                for i in range(len(rows)):
+                    yield episode, source.task, rows, i, {c: next(images[c]) for c in CAMERAS}
+                episode += 1
+        finally:
+            for stream in images.values():
+                stream.close()
+
+
+def check_stats(ds, vectors):
+    for key in (STATE, ACTION, *(image_key(c) for c in CAMERAS)):
+        stats = ds.meta.stats[key]
+        require(stats["count"].item() > 0, f"{key}: empty stats")
+        shape = (7,) if key in vectors else (3, 1, 1)
+        for name in ("min", "max", "mean", "std"):
+            value = stats[name]
+            require(value.shape == shape and np.isfinite(value).all(), f"{key}: invalid {name}")
+        require((stats["std"] >= 0).all(), f"{key}: negative std")
+        require((stats["min"] <= stats["mean"] + 1e-6).all()
+                and (stats["mean"] <= stats["max"] + 1e-6).all(), f"{key}: inconsistent mean")
+        if key in vectors:
+            data = np.asarray(vectors[key], dtype=np.float32).astype(np.float64)
+            require(stats["count"].item() == len(data), f"{key}: incorrect count")
+            for name in ("min", "max", "mean", "std"):
+                np.testing.assert_allclose(stats[name], getattr(data, name)(axis=0),
+                                           atol=2e-5, err_msg=f"{key}.{name}")
+        else:
+            require(stats["min"].min() >= 0 and stats["max"].max() <= 1, f"{key}: RGB range")
+
+
+def check_local_shards(root, records):
+    """Check the same local reader used by LeRobot before its Hub fallback can run."""
+    from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
+    from lerobot.datasets.dataset_reader import DatasetReader
+
+    for name in ("meta/info.json", "meta/tasks.parquet", "meta/stats.json"):
+        require((root / name).is_file(), f"missing {name}")
+    require(any((root / "meta/episodes").glob("*/*.parquet")), "missing episode metadata")
+    meta = LeRobotDatasetMetadata(REPO, root=root, token=False)
+    require(meta.storage_format == "lerobot", "expected local Parquet and MP4")
+    require(meta.total_episodes == len(records) == len(meta.episodes), "episode metadata count")
+    offset = 0
+    for i, record in enumerate(records):
+        ep = meta.episodes[i]
+        end = offset + record["frames"]
+        require(ep["episode_index"] == i and ep["length"] == record["frames"]
+                and ep["dataset_from_index"] == offset and ep["dataset_to_index"] == end,
+                f"episode {i}: metadata bounds")
+        offset = end
+    reader = DatasetReader(meta=meta, root=root, episodes=None, tolerance_s=1e-4,
+                           video_backend="pyav", delta_timestamps=None, image_transforms=None)
+    for name in reader.get_episodes_file_paths():
+        path = (root / name).resolve()
+        require(path.is_relative_to(root) and path.is_file(), f"missing or external shard: {name}")
+    require(reader.try_load(), "local dataset is incomplete")
+
+
+def validate(raw, dataset):
+    from lerobot.datasets import LeRobotDataset
+    import torch
+    from torch.utils.data import DataLoader
+
+    root = Path(dataset).resolve(strict=True)
+    report = read_json(root / MAPPING)
+    fps = report["fps"]
+    ids = list(dict.fromkeys(record["source"] for record in report["episodes"]))
+    sources = inspect_batch(Path(raw), ids, fps)
+    require(report == manifest(sources, fps, report["robot_type"]), "RAW mapping mismatch")
+    check_local_shards(root, report["episodes"])
+    ds = LeRobotDataset(repo_id=REPO, root=root, video_backend="pyav", token=False,
+                        delta_timestamps={ACTION: [-1 / fps, 0, 1 / fps]})
+    require(ds.meta.info.codebase_version == "v3.0" and ds.fps == fps, "version/fps mismatch")
+    require(ds.meta.robot_type == report["robot_type"], "robot_type mismatch")
+    require(len(ds) == ds.meta.total_frames == report["total_frames"], "frame count mismatch")
+    require(ds.num_episodes == len(report["episodes"]), "episode count mismatch")
+    tasks = {s.task: ds.meta.get_task_index(s.task) for s in sources}
+    require(set(tasks.values()) == set(range(ds.meta.total_tasks)), "task index mismatch")
+    for key, spec in features(sources[0]).items():
+        actual = ds.features[key]
+        require(actual["dtype"] == spec["dtype"] and tuple(actual["shape"]) == spec["shape"]
+                and list(actual["names"]) == spec["names"], f"feature mismatch: {key}")
+
+    # Read every frame via the public batched API, including batches spanning boundaries.
+    loader = DataLoader(ds, batch_size=4, shuffle=False, num_workers=0)
+    expected = references(sources)
+    vectors = {STATE: [], ACTION: []}
+    errors = dict.fromkeys(CAMERAS, 0.0)
+    delays = []
+    count = 0
+    for batch in loader:
+        require(batch[STATE].dtype == batch[ACTION].dtype == torch.float32, "expected float32")
+        for j, task in enumerate(batch["task"]):
+            ep, language, rows, i, rgb = next(expected)
+            row = rows[i]
+            where = f"episode {ep} frame {i}"
+            require(task == language and int(batch["task_index"][j]) == tasks[task], f"{where}: task")
+            for k, value in (("index", count), ("episode_index", ep), ("frame_index", i)):
+                require(int(batch[k][j]) == value, f"{where}: {k}")
+            require(np.float32(i / fps) == float(batch["timestamp"][j]), f"{where}: time")
+            delay = row["action_timestamp"] - row["state_timestamp"]
+            require(delay > 0 and abs(row["action_timestamp"] - row["timestamp"] - 1 / fps)
+                    <= 0.5 / fps, f"{where}: command timing")
+            delays.append(delay)
+            vectors[STATE].append(row["state"])
+            vectors[ACTION].append(row["action"])
+            window = [rows[k]["action"] for k in (max(i - 1, 0), i, min(i + 1, len(rows) - 1))]
+            for key, values in ((STATE, row["state"]), (ACTION, window)):
+                np.testing.assert_array_equal(batch[key][j].numpy(), np.asarray(values, np.float32),
+                                              err_msg=f"{where}: {key}")
+            require(batch["action_is_pad"][j].tolist() == [i == 0, False, i == len(rows) - 1],
+                    f"{where}: invalid window padding")
+            for c in CAMERAS:
+                image = batch[image_key(c)][j].numpy()
+                require(image.shape == (3, *rgb[c].shape[:2]) and image.min() >= 0
+                        and image.max() <= 1, f"{where}: {c} shape or range")
+                # Lossy H.264, compare in 8-bit units on a spatial grid.
+                actual = image[:, ::4, ::4].transpose(1, 2, 0) * 255
+                error = float(np.abs(actual - rgb[c][::4, ::4]).mean())
+                require(error < 12, f"{where}: {c} RGB mean absolute error {error}")
+                errors[c] = max(errors[c], error)
+            count += 1
+    require(count == len(ds) and next(expected, None) is None, "incomplete DataLoader traversal")
+    check_stats(ds, vectors)
+    return dict(episodes=ds.num_episodes, frames=count, fps=fps, tasks=tasks,
+                shapes=report["shapes"], max_rgb_mae=errors, batch_size=loader.batch_size,
+                action_delay_ms=[1000 * min(delays), 1000 * max(delays)],
+                stats="passed", windows="passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", dest="raw", type=Path, required=True)
+    parser.add_argument("--dataset", type=Path, required=True)
+    args = parser.parse_args()
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    try:
+        result = validate(**vars(args))
+    except Exception as exc:
+        parser.exit(1, f"{type(exc).__name__}: {exc}\n")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -10,7 +10,7 @@
 各路时间戳都以 episode 起始时刻为零点（time.perf_counter 差值）。
 本模块按“最近邻 + 容差”把视频帧匹配到关节样本，替代按帧号硬对齐。
 
-典型用法（后续 to_lerobot.py 里）：
+单路诊断示例：
     joint_ts, joints = load_joint_table(ep_dir)
     cam_ts = load_frame_timestamps(ep_dir / 'chest_frames.csv')
     idx = nearest_indices(cam_ts, joint_ts, tolerance=1.5 / fps)
@@ -21,6 +21,7 @@
         image = read_video_frame(ep_dir / 'chest.mp4', fi)
 """
 
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -38,6 +39,7 @@ from collect.timestamps import (
 
 __all__ = [
     'training_rows',
+    'load_training_data',
     'DEFAULT_TOLERANCE',
     'coverage',
     'load_frame_timestamps',
@@ -47,15 +49,41 @@ __all__ = [
 ]
 
 
-def training_rows(ep_dir, fps=None):
-    """Resample v2 observations and select an absolute command one step ahead."""
+@dataclass
+class TrainingData:
+    meta: dict
+    quality: dict
+    config: dict
+    joint_ts: list[float]
+    joints: list[list[float]]
+    commands: list[float]
+    targets: list[list[float]]
+    cameras: dict[str, list[float]]
+
+    def rows(self, fps=None):
+        if fps is None:
+            fps = self.meta['fps']
+        emitted = False
+        for t, state, action, frames in training_indices(self.joint_ts, self.commands, self.cameras, fps):
+            emitted = True
+            yield dict(timestamp=t, state=self.joints[state], action=self.targets[action],
+                       action_timestamp=self.commands[action], state_timestamp=self.joint_ts[state],
+                       frames=frames)
+        if not emitted:
+            raise ValueError(f'{fps} Hz 下没有可用训练样本')
+
+
+def load_training_data(ep_dir):
+    """Check the RAW v2 tables once for both preflight and resampling."""
     root = Path(ep_dir)
     meta = json.loads((root / 'meta.json').read_text(encoding='utf8'))
-    if (meta.get('schema_version') != 2 or not meta.get('training_candidate')
+    quality = json.loads((root / 'quality.json').read_text(encoding='utf8'))
+    if (meta.get('schema_version') != 2 or meta.get('training_candidate') is not True
             or meta.get('joint_sample_source') != 'encoder'
-            or not json.loads((root / 'quality.json').read_text(encoding='utf8'))['valid']):
+            or quality['valid'] is not True):
         raise ValueError('需要通过质量检查的 v2 编码器数据')
-    if hashlib.sha256((root / 'config.json').read_bytes()).hexdigest() != meta['config_sha256']:
+    snapshot = (root / 'config.json').read_bytes()
+    if hashlib.sha256(snapshot).hexdigest() != meta['config_sha256']:
         raise ValueError('配置快照哈希不匹配')
     joint_ts, joints = load_joint_table(root)
     commands, targets = load_commands(root, joint_ts)
@@ -64,13 +92,9 @@ def training_rows(ep_dir, fps=None):
     if len(joints) != meta['num_frames'] or any(
             len(times) != meta['frame_counts'][name] for name, times in cameras.items()):
         raise ValueError('采样数量与元数据不一致')
-    if fps is None:
-        fps = meta['fps']
-    emitted = False
-    for t, state, action, frames in training_indices(joint_ts, commands, cameras, fps):
-        emitted = True
-        yield dict(timestamp=t, state=joints[state], action=targets[action],
-                   action_timestamp=commands[action], state_timestamp=joint_ts[state],
-                   frames=frames)
-    if not emitted:
-        raise ValueError(f'{fps} Hz 下没有可用训练样本')
+    return TrainingData(meta, quality, json.loads(snapshot), joint_ts, joints, commands, targets, cameras)
+
+
+def training_rows(ep_dir, fps=None):
+    """Resample v2 observations and select an absolute command one step ahead."""
+    yield from load_training_data(ep_dir).rows(fps)

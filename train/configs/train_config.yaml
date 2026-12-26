@@ -1,3 +1,4 @@
+# 可选旧版 LingBot 训练草案，路径、显存和超参数待验证。
 # Lingbot VLA 训练配置
 # 基于官方 real_load20000h.yaml 修改，适配单臂2相机
 

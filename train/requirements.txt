@@ -1,0 +1,11 @@
+# Dataset API and media stack. CPython 3.13, separate from arm-collect.
+lerobot[dataset]==0.7.1
+torch==2.9.1
+torchvision==0.24.1
+torchcodec==0.9.1
+av==15.1.0
+numpy==2.5.5
+datasets==5.2.0
+pyarrow==27.0.0
+pandas==3.1.2
+opencv-python-headless==4.14.0.94

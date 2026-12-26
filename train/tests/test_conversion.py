@@ -1,0 +1,233 @@
+"""Small on-disk RAW v2 fixtures with distinct encoder, command and controller values."""
+
+import csv
+import hashlib
+from importlib.util import find_spec
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from collect.timestamps import DEFAULT_NAMES
+from train.convert.publish import publish
+
+HAS_DATASET = find_spec("lerobot") is not None
+if HAS_DATASET:
+    import cv2
+    import numpy as np
+    from lerobot.datasets import LeRobotDataset
+
+    from train.convert.raw import CAMERAS, image_key, read_json
+    from train.convert.to_lerobot import convert, REPO
+    from train.convert.validate import validate
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def table(path, rows):
+    with path.open("w", newline="", encoding="utf-8") as out:
+        csv.writer(out).writerows(rows)
+
+
+def fixture(raw, name="episode_001", language="夹起螺丝刀", missing=(), offset=0):
+    path = raw / name
+    path.mkdir(parents=True)
+    cameras = {c: dict(width=64, height=48, fps=20) for c in CAMERAS}
+    save(path / "config.json", dict(recording=dict(read_executor_feedback=True), cameras=cameras,
+                                    controller_servos=dict(ids=[11, 17]),
+                                    executor_servos=dict(joint_names=DEFAULT_NAMES)))
+    joints = [["timestamp", *DEFAULT_NAMES]]
+    motion = [["timestamp", "command_timestamp", *["command_" + n for n in DEFAULT_NAMES],
+               "controller_timestamp", "controller_11", "controller_17"]]
+    for i in range(25):
+        t = i / 20
+        joints.append([t + .002, *[offset + i / 100] * 7])
+        motion.append([t + .002, t + .001, *[offset + .3 + i / 100] * 7, t, -2, -3])
+    table(path / "joints.csv", joints)
+    table(path / "motion.csv", motion)
+    counts = {}
+    for c in CAMERAS:
+        video = cv2.VideoWriter(str(path / f"{c}.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 20, (64, 48))
+        assert video.isOpened()
+        frames = [["frame_index", "timestamp"]]
+        try:
+            for i in range(25):
+                if c == "wrist" and i in missing:
+                    continue
+                frames.append([len(frames) - 1, i / 20 + .002])
+                color = (0, i * 8, 240) if c == "chest" else (240, i * 8, 0)
+                video.write(np.full((48, 64, 3), color, np.uint8))
+        finally:
+            video.release()
+        table(path / f"{c}_frames.csv", frames)
+        counts[c] = len(frames) - 1
+    save(path / "quality.json", dict(valid=True, errors=[], duration_sec=1.21,
+                                     training_rows=23 - len(missing)))
+    save(path / "meta.json", dict(
+        episode_id=name, language=language, joint_sample_source="encoder", motion_file="motion.csv",
+        schema_version=2, training_candidate=True, num_frames=25, duration_sec=1.202, fps=20,
+        cameras=list(CAMERAS), frame_counts=counts,
+        timestamp_files={c: f"{c}_frames.csv" for c in CAMERAS},
+        config_sha256=hashlib.sha256((path / "config.json").read_bytes()).hexdigest()))
+    return path
+
+
+class TestPublication(unittest.TestCase):
+    def test_publish_never_replaces_an_empty_directory(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
+            source = Path(temp) / "complete"
+            target = Path(temp) / "concurrent"
+            source.mkdir()
+            target.mkdir()
+            with self.assertRaises(FileExistsError):
+                publish(source, target)
+            self.assertTrue(source.is_dir())
+            publish(source, Path(temp) / "fresh")
+            self.assertTrue((Path(temp) / "fresh").is_dir())
+
+
+@unittest.skipUnless(HAS_DATASET, "requires isolated train environment")
+class TestConversion(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=Path.cwd())
+        self.addCleanup(temp.cleanup)
+        self.raw = Path(temp.name) / "raw"
+        self.output = Path(temp.name) / "converted"
+        self.path = fixture(self.raw)
+
+    def test_real_api_and_windows(self):
+        second = fixture(self.raw, "episode_002", "Pick the screwdriver", missing=(10,), offset=1)
+        meta = second / "meta.json"
+        save(meta, {**read_json(meta), "success": False})
+        report = convert(self.raw, self.output)
+        records = report["episodes"]
+        self.assertEqual([r["frames"] for r in records], [23, 10, 12])
+        self.assertEqual([r["outcome"] for r in records], ["unknown", "failure", "failure"])
+        self.assertEqual([r["source"] for r in records], [self.path.name, second.name, second.name])
+        result = validate(self.raw, self.output)
+        self.assertEqual(result["tasks"], {"夹起螺丝刀": 0, "Pick the screwdriver": 1})
+        self.assertEqual(result["frames"], 45)
+        ds = LeRobotDataset(REPO, root=self.output, video_backend="pyav")
+        first = ds[0]
+        self.assertEqual(first["task"], "夹起螺丝刀")
+        np.testing.assert_allclose(first["observation.state"], [0.] * 7)
+        np.testing.assert_allclose(first["action"], [.31] * 7)
+        self.assertGreater(first[image_key("chest")][0].mean(), .8)
+        self.assertGreater(first[image_key("wrist")][2].mean(), .8)
+        self.assertAlmostEqual(ds[33]["action"][0].item(), 1.42, places=5)
+        self.assertEqual(ds[33]["frame_index"].item(), 0)
+        self.assertEqual(ds[33]["timestamp"].item(), 0.)
+        self.assertGreater(ds[33][image_key("wrist")][1].mean(), .29)
+
+    def test_configurable_rate(self):
+        fixture(self.raw, "episode_002")
+        report = convert(self.raw, self.output, fps=10, robot_type="orca_a")
+        self.assertEqual(validate(self.raw, self.output)["frames"], 22)
+        self.assertEqual(report["robot_type"], "orca_a")
+        self.assertEqual(report["fps"], 10)
+
+    def test_short_segments_at_30hz(self):
+        fixture(self.raw, "episode_002")
+        report = convert(self.raw, self.output, fps=30)
+        self.assertGreater(len(report["episodes"]), 2)
+        self.assertEqual(validate(self.raw, self.output)["frames"], report["total_frames"])
+
+    def test_single_frame_segment(self):
+        other = fixture(self.raw, "episode_short", missing=(1,))
+        report = convert(self.raw, self.output, [other.name])
+        self.assertEqual(report["episodes"][0]["frames"], 1)
+        self.assertEqual(validate(self.raw, self.output)["episodes"], 2)
+
+    def test_missing_shards_never_trigger_hub_fallback(self):
+        convert(self.raw, self.output)
+        with (patch("lerobot.datasets.dataset_metadata.LeRobotDatasetMetadata._resolve_revision",
+                    side_effect=AssertionError("Hub revision lookup")),
+              patch("lerobot.datasets.lerobot_dataset.snapshot_download",
+                    side_effect=AssertionError("Hub download"))):
+            for pattern in ("videos/*/*/*.mp4", "data/*/*.parquet", "meta/episodes/*/*.parquet"):
+                with self.subTest(pattern=pattern):
+                    path = next(self.output.glob(pattern))
+                    moved = path.with_suffix(".missing")
+                    path.rename(moved)
+                    try:
+                        with self.assertRaisesRegex(ValueError, "missing"):
+                            validate(self.raw, self.output)
+                        self.assertFalse(path.exists())
+                    finally:
+                        moved.rename(path)
+
+    def test_dry_run_and_selection(self):
+        fixture(self.raw, "episode_bad", language=" ")
+        report = convert(self.raw, self.output, [self.path.name], fps=10, dry_run=True)
+        self.assertEqual(report["total_frames"], 11)
+        self.assertFalse(self.output.exists())
+        for names in (None, ["episode_absent"], [self.path.name] * 2):
+            with self.assertRaises(ValueError):
+                convert(self.raw, self.output, names)
+        self.assertFalse(self.output.exists())
+
+    def test_missing_files_and_corrupt_video_reported_together(self):
+        (self.path / "motion.csv").unlink()
+        other = fixture(self.raw, "episode_002")
+        (other / "chest.mp4").write_bytes(b"bad")
+        with self.assertRaises(ValueError) as err:
+            convert(self.raw, self.output)
+        for name in (self.path.name, other.name, "motion.csv", "chest.mp4"):
+            self.assertIn(name, str(err.exception))
+        self.assertFalse(self.output.exists())
+
+    def test_inconsistent_video_count(self):
+        frames = self.path / "wrist_frames.csv"
+        frames.write_text("\n".join(frames.read_text().splitlines()[:-1]))
+        path = self.path / "meta.json"
+        meta = read_json(path)
+        meta["frame_counts"]["wrist"] -= 1
+        save(path, meta)
+        with self.assertRaisesRegex(ValueError, "decoded 25"):
+            convert(self.raw, dry_run=True)
+
+    def test_misalignment_nonfinite_and_timestamps(self):
+        for file, col, value in (("motion", 0, ".07"), ("motion", 1, ".1"),
+                                 ("motion", 3, "nan"), ("joints", 1, "5"),
+                                 ("joints", 1, "inf"), ("wrist_frames", 1, ".002"),
+                                 ("chest_frames", 0, "2")):
+            with self.subTest(file=file, col=col, value=value):
+                path = self.path / f"{file}.csv"
+                before = path.read_bytes()
+                rows = list(csv.reader(path.read_text().splitlines()))
+                rows[2][col] = value
+                table(path, rows)
+                with self.assertRaises(ValueError):
+                    convert(self.raw, dry_run=True)
+                path.write_bytes(before)
+
+    def test_quality_snapshot_and_eligibility(self):
+        for file, key, value in (("quality", "valid", False), ("quality", "duration_sec", 8),
+                                 ("quality", "training_rows", 12),
+                                 ("meta", "joint_sample_source", "command"),
+                                 ("meta", "training_candidate", False),
+                                 ("meta", "schema_version", 1), ("config", "changed", True)):
+            with self.subTest(key=key):
+                path = self.path / f"{file}.json"
+                before = path.read_bytes()
+                save(path, {**read_json(path), key: value})
+                with self.assertRaises(ValueError):
+                    convert(self.raw, dry_run=True)
+                path.write_bytes(before)
+
+    def test_no_overwrite_or_partial_publish(self):
+        with patch("train.convert.to_lerobot.write_dataset", side_effect=RuntimeError("disk full")):
+            with self.assertRaisesRegex(RuntimeError, "disk full"):
+                convert(self.raw, self.output)
+        self.assertFalse(self.output.exists())
+        with self.assertRaises(ValueError):
+            convert(self.raw, self.raw / "unsafe")
+        self.output.mkdir()
+        marker = self.output / "keep"
+        marker.write_bytes(b"untouched")
+        with self.assertRaises(FileExistsError):
+            convert(self.raw, self.output)
+        self.assertEqual(marker.read_bytes(), b"untouched")
