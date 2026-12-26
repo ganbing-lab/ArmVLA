@@ -12,7 +12,6 @@ from collect.services.validation import inspect_streams
 from collect.timestamps import joint_names
 from .align import load_training_data
 
-CAMERAS = ("chest", "wrist")
 STATE = "observation.state"
 ACTION = "action"
 
@@ -88,11 +87,9 @@ def inspect_episode(path, fps):
         if not math.isfinite(value) or value <= 0 or (key.endswith("ratio") and value > 1):
             raise ValueError(f"invalid {key}")
     cameras = config["cameras"]
-    if (set(meta["cameras"]) != set(CAMERAS)
-            or meta["timestamp_files"] != {c: f"{c}_frames.csv" for c in CAMERAS}):
-        raise ValueError("unexpected cameras or timestamp_files")
+    views = data.cameras
     duration = quality["duration_sec"]
-    for value in (duration, meta["fps"], *(cameras[c]["fps"] for c in CAMERAS)):
+    for value in (duration, meta["fps"], *(cameras[c]["fps"] for c in views)):
         if not math.isfinite(value) or value <= 0:
             raise ValueError("invalid duration or fps")
 
@@ -109,9 +106,9 @@ def inspect_episode(path, fps):
     if quality["training_rows"] != accepted:
         raise ValueError("quality.training_rows inconsistent with capture grid")
     shapes = {}
-    for c in CAMERAS:
+    for c in views:
         shape = (cameras[c]["height"], cameras[c]["width"], 3)
-        if any(n % 2 for n in shape[:2]):
+        if any(type(n) is not int or n <= 0 or n % 2 for n in shape[:2]):
             raise ValueError(f"{c}: H.264 yuv420p requires even dimensions")
         count = sum(1 for _ in decode(path / f"{c}.mp4", shape))
         if count != len(times[c]):
@@ -140,8 +137,12 @@ def inspect_batch(raw, episodes, fps):
             if name not in available:
                 raise ValueError("episode not found")
             source = inspect_episode(available[name], fps)
-            if sources and (source.names != sources[0].names or source.shapes != sources[0].shapes):
-                raise ValueError("incompatible joint names or camera resolutions")
+            if sources and source.names != sources[0].names:
+                raise ValueError("incompatible joint names")
+            if sources and source.shapes != sources[0].shapes:
+                raise ValueError(f"incompatible camera names or resolutions: {source.shapes} vs "
+                                 f"{sources[0].path.name} {sources[0].shapes}. "
+                                 "Select matching episodes with --episode or export separately.")
             sources.append(source)
         except (OSError, ValueError, LookupError, TypeError, AttributeError, ArithmeticError, av.FFmpegError) as exc:
             failures[name] = f"{type(exc).__name__}: {exc}"

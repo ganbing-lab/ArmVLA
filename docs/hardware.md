@@ -49,10 +49,12 @@ angle_rad = (encoder_value - zero_position) / 4095 * physical_range_rad
 
 ## 相机
 
+下表为默认安装示例。按[增减相机说明](../README.md#增减相机)修改采集配置。多路 USB 相机可能共享总线带宽，换设备后请先试录短轨迹并检查各路实测帧率、时间间隔和覆盖率。
+
 | 相机 | 安装位置 | 分辨率 | FPS |
 |------|---------|--------|-----|
-| camera_chest | 执行臂胸口处，俯视45° | 1280×720 | 30 |
-| camera_wrist | 执行臂腕部前方 | 640×480 | 30 |
+| chest | 执行臂胸口处，俯视45° | 1280×720 | 30 |
+| wrist | 执行臂腕部前方 | 640×480 | 30 |
 
 相机通过 USB 连接到 Windows 主机，使用 OpenCV `VideoCapture` 采集。
 

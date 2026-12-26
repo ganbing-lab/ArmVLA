@@ -1,7 +1,7 @@
 """
 视频帧 ↔ 关节数据 时间戳对齐
 
-采集端现在会为每个 episode 落盘以下时间序列：
+采集端现在会为每个 episode 按配置写入时间序列，以下以默认配置为例：
     joints.csv              timestamp, j1..j6, gripper        （执行臂实际角度）
     motion.csv              控制周期的指令和操控臂采样（v2）
     chest_frames.csv        frame_index, timestamp            （胸口视频逐帧时间戳）
@@ -26,6 +26,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from collect.camera_schema import episode_cameras
 from collect.timestamps import (
     load_commands,
     training_indices,
@@ -85,14 +86,16 @@ def load_training_data(ep_dir):
     snapshot = (root / 'config.json').read_bytes()
     if hashlib.sha256(snapshot).hexdigest() != meta['config_sha256']:
         raise ValueError('配置快照哈希不匹配')
+    config = json.loads(snapshot)
+    names = episode_cameras(meta, config)
     joint_ts, joints = load_joint_table(root)
     commands, targets = load_commands(root, joint_ts)
     cameras = {name: load_frame_timestamps(root / f'{name}_frames.csv', strict=True)
-               for name in ('chest', 'wrist')}
+               for name in names}
     if len(joints) != meta['num_frames'] or any(
             len(times) != meta['frame_counts'][name] for name, times in cameras.items()):
         raise ValueError('采样数量与元数据不一致')
-    return TrainingData(meta, quality, json.loads(snapshot), joint_ts, joints, commands, targets, cameras)
+    return TrainingData(meta, quality, config, joint_ts, joints, commands, targets, cameras)
 
 
 def training_rows(ep_dir, fps=None):

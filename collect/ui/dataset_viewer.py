@@ -6,7 +6,7 @@
   - 中间显示 meta 信息，可编辑语言指令和任务标签，保存
   - 右侧分两个 Tab：
       Tab1  关节角度曲线（canvas 折线图）
-      Tab2  视频帧预览（chest / wrist，可拖进度条）
+      Tab2  视频帧预览（按轨迹选择视角，可拖进度条）
   - 底部：删除选中 episode、导出选中/全部为 zip
 
 运行：
@@ -26,6 +26,7 @@ import threading
 # 确保包路径可用
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from collect.camera_schema import camera_names
 from collect.config import load_config, resolve_dataset_dir
 
 try:
@@ -204,27 +205,25 @@ class VideoPreview(tk.Frame):
     def __init__(self, master, **kw):
         super().__init__(master, bg='#111111', **kw)
         self._ep_dir: Optional[str] = None
-        self._cap_chest: Optional['cv2.VideoCapture'] = None
-        self._cap_wrist: Optional['cv2.VideoCapture'] = None
+        self._cap: Optional['cv2.VideoCapture'] = None
         self._total_frames = 0
         self._cur_frame = 0
-        self._src = tk.StringVar(value='chest')
+        self._src = tk.StringVar()
 
         self._build()
 
     def _build(self):
         ctrl = tk.Frame(self, bg='#111111')
         ctrl.pack(fill='x', padx=4, pady=4)
-        for src in ['chest', 'wrist']:
-            tk.Radiobutton(ctrl, text=src, variable=self._src, value=src,
-                           bg='#111111', fg='#cccccc', selectcolor='#2d2d2d',
-                           activebackground='#111111',
-                           font=('Consolas', 10),
-                           command=self._on_src_change).pack(side='left', padx=8)
+        self._view = ttk.Combobox(ctrl, textvariable=self._src, state='readonly', width=32)
+        self._view.pack(side='left', padx=8)
+        self._view.bind('<<ComboboxSelected>>', lambda _: self._on_src_change())
 
-        self._img_label = tk.Label(self, bg='#1a1a1a',
-                                   width=self.PREVIEW_W, height=self.PREVIEW_H)
-        self._img_label.pack(padx=4, pady=4)
+        panel = tk.Frame(self, width=self.PREVIEW_W, height=self.PREVIEW_H)
+        panel.pack(padx=4, pady=4)
+        panel.pack_propagate(False)
+        self._img_label = tk.Label(panel, bg='#1a1a1a')
+        self._img_label.pack(fill='both', expand=True)
         self._img_label.config(text='无视频', fg='#555555', font=('Consolas', 11))
 
         # 进度条
@@ -242,39 +241,41 @@ class VideoPreview(tk.Frame):
                                      font=('Consolas', 9))
         self._frame_label.pack(pady=(0, 4))
 
-    def load_episode(self, ep_dir: Optional[str]):
-        self._close_caps()
+    def load_episode(self, ep_dir: Optional[str], names=None):
         self._ep_dir = ep_dir
+        views = []
+        if ep_dir:
+            # Older recordings may lack the camera list. Only offer local video basenames.
+            if names is None:
+                names = sorted(f[:-4] for f in os.listdir(ep_dir) if f.endswith('.mp4'))
+            if names:
+                views = camera_names(names)
+        self._view.configure(values=views)
+        self._src.set(self._src.get() if self._src.get() in views else (views[0] if views else ''))
         self._on_src_change()
 
     def _on_src_change(self):
         self._close_caps()
-        if not self._ep_dir:
-            self._total_frames = self._cur_frame = 0
-            self._slider.config(to=0)
-            self._slider_var.set(0)
-            self._frame_label.config(text='0 / 0')
-            self._img_label.config(image='', text='未加载视频')
-            return
-        if not _HAS_PIL:
-            return
+        self._total_frames = self._cur_frame = 0
+        self._slider.config(to=0)
+        self._slider_var.set(0)
+        self._frame_label.config(text='0 / 0')
+        self._img_label.config(image='', text='未加载视频')
         src = self._src.get()
+        if not self._ep_dir or not src or not _HAS_PIL:
+            return
         path = os.path.join(self._ep_dir, f'{src}.mp4')
-        if not os.path.exists(path):
-            self._img_label.config(image='', text='无视频文件',
-                                   fg='#555555', font=('Consolas', 11))
+        if not os.path.isfile(path):
+            self._img_label.config(text='无视频文件')
             return
         cap = cv2.VideoCapture(path)
         if not cap.isOpened():
+            cap.release()
+            self._img_label.config(text='无法打开视频')
             return
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        if src == 'chest':
-            self._cap_chest = cap
-        else:
-            self._cap_wrist = cap
-        self._total_frames = total
-        self._slider.config(to=max(1, total - 1))
-        self._slider_var.set(0)
+        self._cap = cap
+        self._total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        self._slider.config(to=max(0, self._total_frames - 1))
         self._show_frame(0)
 
     def _on_seek(self, val):
@@ -282,7 +283,7 @@ class VideoPreview(tk.Frame):
         self._show_frame(frame_idx)
 
     def _show_frame(self, idx: int):
-        cap = self._cap_chest if self._src.get() == 'chest' else self._cap_wrist
+        cap = self._cap
         if cap is None or not _HAS_PIL:
             return
         cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
@@ -298,11 +299,9 @@ class VideoPreview(tk.Frame):
         self._frame_label.config(text=f'{idx + 1} / {self._total_frames}')
 
     def _close_caps(self):
-        for cap in [self._cap_chest, self._cap_wrist]:
-            if cap:
-                cap.release()
-        self._cap_chest = None
-        self._cap_wrist = None
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
 
     def destroy(self):
         self._close_caps()
@@ -524,7 +523,11 @@ class DatasetViewer(tk.Tk):
         threading.Thread(target=_load_joints, daemon=True).start()
 
         # 加载视频
-        self._video_preview.load_episode(ep_dir)
+        try:
+            self._video_preview.load_episode(ep_dir, meta.get('cameras'))
+        except (OSError, ValueError) as error:
+            self._video_preview.load_episode(None)
+            self._status_var.set(f'读取相机列表失败: {error}')
 
     def _save_meta(self):
         if self._cur_ep_dir is None or self._cur_meta is None:

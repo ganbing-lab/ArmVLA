@@ -10,7 +10,7 @@ import tempfile
 import numpy as np
 
 from .publish import publish
-from .raw import ACTION, CAMERAS, STATE, image_key, inspect_batch, manifest, selected_frames
+from .raw import ACTION, STATE, image_key, inspect_batch, manifest, selected_frames
 
 REPO = "local/orca"
 MAPPING = "orca.json"
@@ -20,7 +20,7 @@ def features(source):
     vectors = {k: dict(dtype="float32", shape=(len(source.names),), names=source.names)
                for k in (STATE, ACTION)}
     return {**vectors, **{image_key(c): dict(dtype="video", shape=source.shapes[c],
-                                          names=["height", "width", "channels"]) for c in CAMERAS}}
+                                          names=["height", "width", "channels"]) for c in source.shapes}}
 
 
 def write_dataset(root, sources, report):
@@ -43,13 +43,13 @@ def write_dataset(root, sources, report):
             with ExitStack() as stack:
                 images = {c: stack.enter_context(closing(selected_frames(
                     source, c, (row for segment in source.segments for row in segment)
-                ))) for c in CAMERAS}
+                ))) for c in source.shapes}
                 for segment in source.segments:
                     for row in segment:
                         ds.add_frame({
                             STATE: np.asarray(row["state"], dtype=np.float32),
                             ACTION: np.asarray(row["action"], dtype=np.float32),
-                            **{image_key(c): next(images[c]) for c in CAMERAS},
+                            **{image_key(c): next(images[c]) for c in source.shapes},
                             "task": source.task,
                         })
                     ds.save_episode(parallel_encoding=False)

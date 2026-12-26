@@ -13,6 +13,13 @@ class TestDatasetDirectory(unittest.TestCase):
         expected = Path(CONFIG_PATH).parent.parent / 'dataset' / 'raw'
         self.assertEqual(Path(resolve_dataset_dir(load_config())), expected)
 
+    def test_duplicate_view_is_not_silently_overwritten(self):
+        from unittest.mock import mock_open
+        yaml = "cameras:\n  top: {device_id: 0}\n  top: {device_id: 1}\n"
+        with patch('builtins.open', mock_open(read_data=yaml)):
+            with self.assertRaisesRegex(ValueError, 'top'):
+                load_config()
+
     def test_custom_directory_is_relative_to_config_file(self):
         config_path = Path(CONFIG_PATH).parent / 'custom' / 'config.yaml'
         config = {'recording': {'output_dir': 'recordings'}}

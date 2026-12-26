@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from collect.config import load_config
-from collect.core.camera import CameraConfig, DualCamera, Frame
+from collect.core.camera import CameraConfig, DualCamera, Frame, cameras_from_config
 from collect.core.mirror import MirrorController
 from collect.core.recorder import EpisodeRecorder
 from collect.services.session import Cycle, release_devices
@@ -75,6 +75,8 @@ class TestReliability(unittest.TestCase):
 
     def record(self, wrist_count, fps=30):
         config = load_config()
+        config['cameras'] = {name: dict(device_id=i, fps=30, width=64, height=48)
+                             for i, name in enumerate(('chest', 'wrist'))}
         config['controller_servos']['ids'] = self.mirror.controller_arm.ids
         config['executor_servos']['joint_names'][0] = 'base'
         config['recording']['fps'] = fps
@@ -203,12 +205,54 @@ class TestReliability(unittest.TestCase):
         self.assertEqual(json.loads((ep / 'quality.json').read_text(encoding='utf8'))['training_rows'], 0)
         self.assertFalse(json.loads((ep / 'meta.json').read_text(encoding='utf8'))['training_candidate'])
 
+    def test_configured_capture_files_metadata_quality_and_alignment(self):
+        from train.convert.align import training_rows
+
+        for views in (['top'], ['front', 'left', 'tool']):
+            cfg = load_config()
+            cfg['controller_servos']['ids'] = self.mirror.controller_arm.ids
+            cfg['cameras'] = {name: dict(device_id=i, fps=30-i*5, width=64+i*8, height=48)
+                              for i, name in enumerate(views)}
+            cameras = cameras_from_config(cfg['cameras'])
+            rec = EpisodeRecorder(self.mirror, cameras, self.root, config=cfg)
+            with self.subTest(views=views), patch('collect.core.recorder.time', wraps=time) as clock:
+                clock.perf_counter.return_value = 100
+                rec.start('移动工具')
+                try:
+                    for i in range(50):
+                        t = 100 + i / 50
+                        self.mirror.samples.publish(Cycle(t+.002, (0,)*7, t+.001, (.1,)*7, t, (.2,)*7))
+                    for camera in cameras.devices.values():
+                        spec = camera.cfg
+                        for i in range(spec.fps):
+                            img = np.full((spec.height, spec.width, 3), i * 5, dtype=np.uint8)
+                            with camera._write_lock:
+                                camera._write_frame(Frame(img, 100 + i / spec.fps))
+                finally:
+                    clock.perf_counter.return_value = 101
+                    rec.stop()
+                root = Path(rec.last_episode_dir)
+                meta = json.loads((root / 'meta.json').read_text(encoding='utf8'))
+                quality = json.loads((root / 'quality.json').read_text(encoding='utf8'))
+                self.assertTrue(meta['training_candidate'])
+                self.assertEqual(meta['cameras'], views)
+                self.assertEqual({p.stem for p in root.glob('*.mp4')}, set(views))
+                self.assertEqual(set(quality['streams']), {'joints', *views})
+                for name in views:
+                    self.assertEqual(meta['frame_counts'][name], cfg['cameras'][name]['fps'])
+                    self.assertEqual(meta['timestamp_files'][name], name + '_frames.csv')
+                rows = list(training_rows(root, 20))
+                self.assertGreater(len(rows), 15)
+                self.assertEqual(list(rows[0]['frames']), views)
+                if len(views) == 3:
+                    self.assertNotEqual(rows[-1]['frames']['front'], rows[-1]['frames']['tool'])
+
     def test_10s_real_mp4_and_changing_commands(self):
         from train.convert.align import training_rows
         cfg = load_config()
         cfg['controller_servos']['ids'] = self.mirror.controller_arm.ids
-        for camera in cfg['cameras'].values():
-            camera.update(width=64, height=48)
+        cfg['cameras'] = {name: dict(device_id=i, fps=30, width=64, height=48)
+                          for i, name in enumerate(('chest', 'wrist'))}
         cameras = DualCamera(*(CameraConfig(name=name, **cfg['cameras'][name])
                                for name in ('chest', 'wrist')))
         rec = EpisodeRecorder(self.mirror, cameras, self.root, config=cfg)

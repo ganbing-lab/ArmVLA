@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -12,6 +11,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from collect.camera_schema import episode_cameras
 from collect.services.validation import inspect_streams
 from collect.timestamps import (joint_names, load_commands, load_frame_timestamps,
                                 load_joint_table, nearest_index, training_indices)
@@ -168,12 +168,8 @@ def load_clip(raw, export, i, record):
         require(meta["joint_sample_source"] == "encoder"
                 and config.get("recording", {}).get("read_executor_feedback", True) is True,
                 "无真实编码器反馈")
-        cameras = meta["cameras"]
-        require(isinstance(cameras, list) and cameras and "joints" not in cameras
-                and len(cameras) == len(set(cameras))
-                and all(re.fullmatch(r"[\w-]+", c) for c in cameras), "相机名称无效")
-        clip.check(meta.get("motion_file") == "motion.csv" and meta.get("timestamp_files") ==
-                   {c: f"{c}_frames.csv" for c in cameras}, "采集文件映射不符")
+        cameras = episode_cameras(meta, config)
+        clip.check(meta.get("motion_file") == "motion.csv", "采集文件映射不符")
         local(path, "joints.csv")
         local(path, "motion.csv")
         joints, states = load_joint_table(path)

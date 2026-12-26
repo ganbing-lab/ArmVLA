@@ -18,7 +18,7 @@ import cv2
 import numpy as np
 
 from collect.core.camera import (
-    Camera, CameraConfig, DualCamera, Frame, dual_camera_from_config, timestamps_path_for,
+    Camera, CameraConfig, DualCamera, Frame, cameras_from_config, dual_camera_from_config, timestamps_path_for,
 )
 
 
@@ -26,6 +26,58 @@ def make_temp_dir(prefix: str) -> str:
     path = os.path.join(os.getcwd(), f'{prefix}{uuid.uuid4().hex[:8]}')
     os.makedirs(path)
     return path
+
+
+class TestCameraGroup(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {name: dict(device_id=i, width=64, height=48, fps=30)
+                    for i, name in enumerate(('top', 'left', 'tool'))}
+
+    def test_invalid_names_and_devices_fail_before_open(self):
+        spec = self.cfg['top']
+        for settings in ({}, {'joints': spec}, {'../bad': spec}, {'COM1': spec},
+                         {'Top': spec, 'top': self.cfg['tool']},
+                         {'a': spec, 'b': spec}, {'top': dict(spec, width=63)},
+                         {'top': dict(spec, device_id=-1)}, {'top': dict(spec, fps=0)}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                cameras_from_config(settings)
+
+    def test_start_failure_releases_every_device(self):
+        group = cameras_from_config(self.cfg)
+        for camera in group.devices.values():
+            camera.start = Mock()
+            camera.stop = Mock()
+        group.devices['tool'].start.side_effect = RuntimeError('device busy')
+        with self.assertRaisesRegex(RuntimeError, 'busy'):
+            group.start()
+        for camera in group.devices.values():
+            camera.stop.assert_called_once()
+
+    def test_last_writer_failure_rolls_back_all_views(self):
+        root = make_temp_dir('_group_')
+        self.addCleanup(shutil.rmtree, root)
+        group = cameras_from_config(self.cfg)
+        writers = [Mock(), Mock(), Mock()]
+        writers[-1].isOpened.return_value = False
+        with patch('collect.core.camera.cv2.VideoWriter', side_effect=writers):
+            with self.assertRaisesRegex(RuntimeError, 'tool'):
+                group.start_episode(root, 12.5)
+        self.assertFalse(group.pending_writes)
+        for writer in writers:
+            writer.release.assert_called_once()
+
+    def test_stale_or_failed_extra_view_is_not_ignored(self):
+        group = cameras_from_config(self.cfg)
+        for camera in group.devices.values():
+            camera._latest = Frame(np.zeros((48, 64, 3), np.uint8), 100)
+        with patch('collect.core.camera.time.perf_counter', return_value=100.05):
+            self.assertTrue(group.is_ready)
+            group.devices['tool']._latest.timestamp = 99
+            self.assertFalse(group.is_ready)
+            group.devices['tool']._latest = Frame(np.zeros((12, 16, 3), np.uint8), 100)
+            self.assertIn('tool 图像格式', group.readiness_error)
+        group.devices['tool']._recording_error = IOError('disk')
+        self.assertIn('tool', group.recording_error)
 
 
 class TestCameraRotation(unittest.TestCase):

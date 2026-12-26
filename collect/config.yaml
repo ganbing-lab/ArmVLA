@@ -63,7 +63,15 @@ servo_calibration:
   15: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
   16: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
   17: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
+# 增减视角只需在 cameras 下添加或删除整个条目，保存并重启采集程序。
+# 键是稳定的视角名，同时用于文件名和 observation.images.<视角名>。
+# 各路 device_id 必须不同。按下面示例取消注释可增加第三路。
 cameras:
+  # overhead:
+  #   device_id: 2
+  #   width: 640
+  #   height: 480
+  #   fps: 30
   # rotate_180: true 将预览和录制画面旋转 180°，false 或省略则不旋转
   chest:
     rotate_180: true
@@ -80,7 +88,7 @@ cameras:
 
 recording:
   output_dir: "../dataset/raw" # 相对本配置文件，录制与查看器共用
-  fps: 30                 # 录制帧率，与相机fps一致
+  fps: 30                 # 采集质检网格频率，各相机独立配置 fps
   mirror_hz: 50           # 镜像控制频率（Hz），高于录制帧率
   # 是否回读执行臂实际位置作为录制数据（true=录实际角度，推荐）
   # false 时只用操控臂映射出的指令目标值，仅用于无反馈调试

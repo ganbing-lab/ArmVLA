@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .raw import ACTION, CAMERAS, STATE, image_key, inspect_batch, manifest, read_json, selected_frames
+from .raw import ACTION, STATE, image_key, inspect_batch, manifest, read_json, selected_frames
 from .to_lerobot import MAPPING, REPO, features
 
 
@@ -20,19 +20,19 @@ def references(sources):
     episode = 0
     for source in sources:
         images = {c: selected_frames(source, c, (r for s in source.segments for r in s))
-                  for c in CAMERAS}
+                  for c in source.shapes}
         try:
             for rows in source.segments:
                 for i in range(len(rows)):
-                    yield episode, source.task, rows, i, {c: next(images[c]) for c in CAMERAS}
+                    yield episode, source.task, rows, i, {c: next(images[c]) for c in source.shapes}
                 episode += 1
         finally:
             for stream in images.values():
                 stream.close()
 
 
-def check_stats(ds, vectors):
-    for key in (STATE, ACTION, *(image_key(c) for c in CAMERAS)):
+def check_stats(ds, vectors, cameras):
+    for key in (STATE, ACTION, *(image_key(c) for c in cameras)):
         stats = ds.meta.stats[key]
         require(stats["count"].item() > 0, f"{key}: empty stats")
         shape = (7,) if key in vectors else (3, 1, 1)
@@ -99,6 +99,9 @@ def validate(raw, dataset):
     require(ds.num_episodes == len(report["episodes"]), "episode count mismatch")
     tasks = {s.task: ds.meta.get_task_index(s.task) for s in sources}
     require(set(tasks.values()) == set(range(ds.meta.total_tasks)), "task index mismatch")
+    cameras = sources[0].shapes
+    require({k for k in ds.features if k.startswith("observation.images.")} ==
+            {image_key(c) for c in cameras}, "camera features mismatch")
     for key, spec in features(sources[0]).items():
         actual = ds.features[key]
         require(actual["dtype"] == spec["dtype"] and tuple(actual["shape"]) == spec["shape"]
@@ -108,7 +111,7 @@ def validate(raw, dataset):
     loader = DataLoader(ds, batch_size=4, shuffle=False, num_workers=0)
     expected = references(sources)
     vectors = {STATE: [], ACTION: []}
-    errors = dict.fromkeys(CAMERAS, 0.0)
+    errors = dict.fromkeys(cameras, 0.0)
     delays = []
     count = 0
     for batch in loader:
@@ -133,7 +136,7 @@ def validate(raw, dataset):
                                               err_msg=f"{where}: {key}")
             require(batch["action_is_pad"][j].tolist() == [i == 0, False, i == len(rows) - 1],
                     f"{where}: invalid window padding")
-            for c in CAMERAS:
+            for c in cameras:
                 image = batch[image_key(c)][j].numpy()
                 require(image.shape == (3, *rgb[c].shape[:2]) and image.min() >= 0
                         and image.max() <= 1, f"{where}: {c} shape or range")
@@ -144,7 +147,7 @@ def validate(raw, dataset):
                 errors[c] = max(errors[c], error)
             count += 1
     require(count == len(ds) and next(expected, None) is None, "incomplete DataLoader traversal")
-    check_stats(ds, vectors)
+    check_stats(ds, vectors, cameras)
     return dict(episodes=ds.num_episodes, frames=count, fps=fps, tasks=tasks,
                 shapes=report["shapes"], max_rgb_mae=errors, batch_size=loader.batch_size,
                 action_delay_ms=[1000 * min(delays), 1000 * max(delays)],

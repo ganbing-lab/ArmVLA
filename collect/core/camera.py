@@ -1,9 +1,8 @@
 """
-双相机采集与同步
-- 两个线程各自采集，以 time.perf_counter() 时间戳标记每帧
+多相机采集与同步
+- 每路相机独立采集，以 time.perf_counter() 时间戳标记每帧
 - 外部调用 grab() 获取当前最新帧（线程安全）
-- 录制时逐帧写 mp4，同时把每帧时间戳写进 sidecar CSV（chest_frames.csv /
-  wrist_frames.csv）。后续转换按时间戳把视频帧和关节数据做最近邻匹配，
+- 录制时逐帧写 mp4，同时把每帧时间戳写进 sidecar CSV（<name>_frames.csv）。后续转换按时间戳把视频帧和关节数据做最近邻匹配，
   不再假设“帧号一一对应”。
 
 sidecar 格式：
@@ -20,7 +19,9 @@ import threading
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import List, Optional
+
+from ..camera_schema import camera_names
 
 import cv2
 import numpy as np
@@ -28,7 +29,7 @@ import numpy as np
 
 @dataclass
 class CameraConfig:
-    name: str            # 'chest' 或 'wrist'
+    name: str            # 配置中的视角名
     device_id: int       # cv2.VideoCapture index
     width: int
     height: int
@@ -286,7 +287,7 @@ class Camera:
 
 
 # ---------------------------------------------------------------------------
-# 双相机管理器
+# 多相机管理器
 # ---------------------------------------------------------------------------
 
 def timestamps_path_for(video_path: str) -> str:
@@ -295,58 +296,59 @@ def timestamps_path_for(video_path: str) -> str:
     return root + '_frames.csv'
 
 
-class DualCamera:
-    """同时管理胸口和腕部两个相机"""
+class CameraGroup:
+    """Own every device for one capture session, keyed by its stable view name."""
 
-    def __init__(self, chest_cfg: CameraConfig, wrist_cfg: CameraConfig):
-        self.chest = Camera(chest_cfg)
-        self.wrist = Camera(wrist_cfg)
+    def __init__(self, configs: dict[str, CameraConfig]):
+        camera_names(list(configs))
+        self.devices = {name: Camera(cfg) for name, cfg in configs.items()}
 
     def start(self):
-        self.chest.start()
-        self.wrist.start()
-
-    def stop(self):
         try:
-            self.stop_recording()
-        finally:
-            try:
-                self.chest.stop()
-            finally:
-                self.wrist.stop()
-
-    def grab_both(self) -> Tuple[Optional[Frame], Optional[Frame]]:
-        """同时获取两路最新帧"""
-        return self.chest.grab(), self.wrist.grab()
-
-    def start_recording(
-        self,
-        chest_path: str,
-        wrist_path: str,
-        start_epoch: Optional[float] = None,
-    ):
-        self.chest.start_recording(
-            chest_path, timestamps_path_for(chest_path), start_epoch
-        )
-        try:
-            self.wrist.start_recording(
-                wrist_path, timestamps_path_for(wrist_path), start_epoch
-            )
+            for camera in self.devices.values():
+                camera.start()
         except Exception as exc:
             try:
-                self.chest.stop_recording(validate=False)
+                self.stop()
             except Exception as cleanup:
-                exc.add_note(f'胸口相机回滚失败: {cleanup}')
+                exc.add_note(f'相机启动回滚失败: {cleanup}')
+            raise
+
+    def stop(self):
+        # Even if a driver times out, try all other devices and retain failed handles.
+        with ExitStack() as cleanup:
+            for camera in reversed(self.devices.values()):
+                cleanup.callback(camera.stop)
+            self.stop_recording()
+
+    def start_episode(self, directory, start_epoch):
+        self._start_writers({name: os.path.join(directory, f'{name}.mp4')
+                             for name in self.devices}, start_epoch)
+
+    def _start_writers(self, paths, start_epoch):
+        if self.pending_writes:
+            raise RuntimeError('请先结束上次录制')
+        try:
+            for name, camera in self.devices.items():
+                path = paths[name]
+                camera.start_recording(path, timestamps_path_for(path), start_epoch)
+        except Exception as exc:
+            self.pause_recording()
+            for name, camera in self.devices.items():
+                try:
+                    camera.stop_recording(validate=False)
+                except Exception as cleanup:
+                    exc.add_note(f'{name} 相机回滚失败: {cleanup}')
             raise
 
     def pause_recording(self):
-        self.chest._pause_recording()
-        self.wrist._pause_recording()
+        for camera in self.devices.values():
+            camera._pause_recording()
 
     def stop_recording(self):
         self.pause_recording()
         finished, errors = [], []
-        for camera in (self.chest, self.wrist):
+        for camera in self.devices.values():
             try:
                 if camera._finish_recording():
                     finished.append(camera)
@@ -367,40 +369,84 @@ class DualCamera:
 
     @property
     def frame_counts(self) -> dict:
-        return {'chest': self.chest.frame_count, 'wrist': self.wrist.frame_count}
+        return {name: cam.frame_count for name, cam in self.devices.items()}
 
     @property
     def pending_writes(self) -> bool:
         return any(cam._writer is not None or cam._ts_file is not None
-                   for cam in (self.chest, self.wrist))
+                   for cam in self.devices.values())
 
     @property
     def recording_error(self):
-        for camera in (self.chest, self.wrist):
+        for camera in self.devices.values():
             if camera._recording_error is not None:
                 return f'{camera.cfg.name} 写帧失败: {camera._recording_error}'
         return None
 
     @property
+    def readiness_error(self):
+        now = time.perf_counter()
+        for name, cam in self.devices.items():
+            frame = cam.grab()
+            if frame is None or now - frame.timestamp > 0.5:
+                return f'{name} 相机画面缺失或过期'
+            if frame.image.shape != (cam.cfg.height, cam.cfg.width, 3) or frame.image.dtype != np.uint8:
+                return (f'{name} 图像格式或分辨率不符，实际 {frame.image.shape}，'
+                        f'需要 {cam.cfg.width}×{cam.cfg.height} 三通道 uint8')
+        return None
+
+    @property
     def is_ready(self) -> bool:
-        """两路相机均已采到帧"""
-        return all(frame is not None and time.perf_counter() - frame.timestamp <= 0.5
-                   for frame in self.grab_both())
+        return self.readiness_error is None
 
 
-# ---------------------------------------------------------------------------
-# 工厂函数：从 config dict 创建
-# ---------------------------------------------------------------------------
-
-def dual_camera_from_config(camera_cfg: dict) -> DualCamera:
-    def camera_config(name: str) -> CameraConfig:
+def _camera_configs(camera_cfg: dict) -> dict[str, CameraConfig]:
+    if not isinstance(camera_cfg, dict):
+        raise ValueError('cameras 必须是以视角名为键的映射')
+    configs = {}
+    devices = set()
+    for name in camera_names(list(camera_cfg)):
         cfg = camera_cfg[name]
+        if not isinstance(cfg, dict):
+            raise ValueError(f'cameras.{name} 必须是映射')
+        for field in ('device_id', 'width', 'height', 'fps'):
+            value = cfg.get(field)
+            if type(value) is not int or value < (0 if field == 'device_id' else 1):
+                raise ValueError(f'cameras.{name}.{field} 无效')
+        if cfg['width'] % 2 or cfg['height'] % 2:
+            raise ValueError(f'cameras.{name} 视频宽高必须为偶数')
+        if cfg['device_id'] in devices:
+            raise ValueError(f'cameras.{name} 设备编号重复')
+        devices.add(cfg['device_id'])
         rotate = cfg.get('rotate_180', False)
         if not isinstance(rotate, bool):
             raise ValueError(f'cameras.{name}.rotate_180 必须为 true 或 false')
-        return CameraConfig(
-            name=name, device_id=cfg['device_id'], width=cfg['width'],
-            height=cfg['height'], fps=cfg['fps'], rotate_180=rotate,
-        )
+        configs[name] = CameraConfig(name=name, device_id=cfg['device_id'], width=cfg['width'],
+                                     height=cfg['height'], fps=cfg['fps'], rotate_180=rotate)
+    return configs
 
-    return DualCamera(camera_config('chest'), camera_config('wrist'))
+
+def cameras_from_config(camera_cfg: dict) -> CameraGroup:
+    return CameraGroup(_camera_configs(camera_cfg))
+
+
+class DualCamera(CameraGroup):
+    """Compatibility for callers using the original two-device API."""
+
+    def __init__(self, chest_cfg: CameraConfig, wrist_cfg: CameraConfig):
+        super().__init__({'chest': chest_cfg, 'wrist': wrist_cfg})
+        self.chest, self.wrist = self.devices.values()
+
+    def grab_both(self):
+        return self.chest.grab(), self.wrist.grab()
+
+    def start_recording(self, chest_path, wrist_path, start_epoch=None):
+        self._start_writers({'chest': chest_path, 'wrist': wrist_path},
+                            time.perf_counter() if start_epoch is None else start_epoch)
+
+
+def dual_camera_from_config(camera_cfg: dict) -> DualCamera:
+    if set(camera_cfg) != {'chest', 'wrist'}:
+        raise ValueError('多视角配置请使用 cameras_from_config')
+    configs = _camera_configs(camera_cfg)
+    return DualCamera(configs['chest'], configs['wrist'])

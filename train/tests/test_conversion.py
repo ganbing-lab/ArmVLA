@@ -18,7 +18,7 @@ if HAS_DATASET:
     import numpy as np
     from lerobot.datasets import LeRobotDataset
 
-    from train.convert.raw import CAMERAS, image_key, read_json
+    from train.convert.raw import image_key, read_json
     from train.convert.to_lerobot import convert, REPO
     from train.convert.validate import validate
 
@@ -32,10 +32,10 @@ def table(path, rows):
         csv.writer(out).writerows(rows)
 
 
-def fixture(raw, name="episode_001", language="夹起螺丝刀", missing=(), offset=0):
+def fixture(raw, name="episode_001", language="夹起螺丝刀", missing=(), offset=0, views=("chest", "wrist")):
     path = raw / name
     path.mkdir(parents=True)
-    cameras = {c: dict(width=64, height=48, fps=20) for c in CAMERAS}
+    cameras = {c: dict(width=64, height=48, fps=20) for c in views}
     save(path / "config.json", dict(recording=dict(read_executor_feedback=True), cameras=cameras,
                                     controller_servos=dict(ids=[11, 17]),
                                     executor_servos=dict(joint_names=DEFAULT_NAMES)))
@@ -49,7 +49,7 @@ def fixture(raw, name="episode_001", language="夹起螺丝刀", missing=(), off
     table(path / "joints.csv", joints)
     table(path / "motion.csv", motion)
     counts = {}
-    for c in CAMERAS:
+    for c in views:
         video = cv2.VideoWriter(str(path / f"{c}.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 20, (64, 48))
         assert video.isOpened()
         frames = [["frame_index", "timestamp"]]
@@ -58,7 +58,7 @@ def fixture(raw, name="episode_001", language="夹起螺丝刀", missing=(), off
                 if c == "wrist" and i in missing:
                     continue
                 frames.append([len(frames) - 1, i / 20 + .002])
-                color = (0, i * 8, 240) if c == "chest" else (240, i * 8, 0)
+                color = ((0, i * 8, 240), (240, i * 8, 0), (0, 220, i * 8))[views.index(c) % 3]
                 video.write(np.full((48, 64, 3), color, np.uint8))
         finally:
             video.release()
@@ -69,8 +69,8 @@ def fixture(raw, name="episode_001", language="夹起螺丝刀", missing=(), off
     save(path / "meta.json", dict(
         episode_id=name, language=language, joint_sample_source="encoder", motion_file="motion.csv",
         schema_version=2, training_candidate=True, num_frames=25, duration_sec=1.202, fps=20,
-        cameras=list(CAMERAS), frame_counts=counts,
-        timestamp_files={c: f"{c}_frames.csv" for c in CAMERAS},
+        cameras=list(views), frame_counts=counts,
+        timestamp_files={c: f"{c}_frames.csv" for c in views},
         config_sha256=hashlib.sha256((path / "config.json").read_bytes()).hexdigest()))
     return path
 
@@ -97,6 +97,48 @@ class TestConversion(unittest.TestCase):
         self.raw = Path(temp.name) / "raw"
         self.output = Path(temp.name) / "converted"
         self.path = fixture(self.raw)
+
+    def test_configured_views_and_reordered_source(self):
+        for views in (("overhead",), ("front", "左侧", "side-2")):
+            with self.subTest(views=views):
+                path = fixture(self.raw, "episode_views_" + str(len(views)), views=views)
+                other = fixture(self.raw, path.name + "_b", views=views[::-1])
+                output = self.output / str(len(views))
+                report = convert(self.raw, output, [path.name, other.name])
+                self.assertEqual(list(report["shapes"]), list(views))
+                check = validate(self.raw, output)
+                self.assertEqual(set(check["max_rgb_mae"]), set(views))
+                self.assertEqual(check["frames"], 46)
+                ds = LeRobotDataset(REPO, root=output, video_backend="pyav")
+                self.assertEqual(set(ds.meta.video_keys), {image_key(c) for c in views})
+                for c in views:
+                    self.assertEqual(tuple(ds[0][image_key(c)].shape), (3, 48, 64))
+
+    def test_incompatible_views_require_separate_datasets(self):
+        for i, views in enumerate((("top",), ("chest", "left"))):
+            other = fixture(self.raw, f"episode_mix{i}", views=views)
+            with self.assertRaisesRegex(ValueError, "incompatible camera names"):
+                convert(self.raw, self.output, [self.path.name, other.name])
+            self.assertFalse(self.output.exists())
+
+    def test_view_names_and_snapshot_must_match_before_io(self):
+        path = self.path / "meta.json"
+        original = read_json(path)
+        for names in ([], ["chest", "chest"], ["../outside"], ["wrist"], ["chest", "WRIST"]):
+            with self.subTest(names=names):
+                save(path, {**original, "cameras": names})
+                with self.assertRaisesRegex(ValueError, "相机"):
+                    convert(self.raw, self.output, dry_run=True)
+
+    def test_third_view_has_its_own_time_and_quality_checks(self):
+        path = fixture(self.raw, "episode_extra", views=("left", "front", "side"))
+        side = path / "side_frames.csv"
+        lines = side.read_text().splitlines()
+        lines[2] = "1,0.002"
+        side.write_text("\n".join(lines))
+        with self.assertRaisesRegex(ValueError, "side_frames"):
+            convert(self.raw, self.output, [path.name])
+        self.assertFalse(self.output.exists())
 
     def test_real_api_and_windows(self):
         second = fixture(self.raw, "episode_002", "Pick the screwdriver", missing=(10,), offset=1)

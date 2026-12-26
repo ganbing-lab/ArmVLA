@@ -1,6 +1,6 @@
 """
 Episode 录制器
-协调 MirrorController + DualCamera：
+协调 MirrorController + CameraGroup：
 - 按完整控制周期从 mirror 队列取执行臂编码器角度（调试模式为指令目标）及其采样时间戳
 - 视频由相机线程写 mp4，同时写 *_frames.csv 逐帧时间戳
 - episode 命名：episode_YYYYMMDD_NNN（当天递增序号，与文档一致）
@@ -23,7 +23,7 @@ from typing import Optional
 from ..timestamps import (joint_names, load_commands, load_frame_timestamps,
                           load_joint_table, training_indices)
 from .mirror import MirrorController
-from .camera import DualCamera
+from .camera import CameraGroup
 
 
 
@@ -40,7 +40,7 @@ class EpisodeRecorder:
     def __init__(
         self,
         mirror: MirrorController,
-        cameras: DualCamera,
+        cameras: CameraGroup,
         output_dir: str,
         fps: int = 30,
         operator: str = 'operator',
@@ -158,7 +158,7 @@ class EpisodeRecorder:
         self._csv_file = None
         opening_video = False
         try:
-            # 先创建关节 CSV，两路相机使用同一个起始时刻。
+            # 先创建关节 CSV，所有相机使用同一个起始时刻。
             self._csv_file = open(os.path.join(ep_dir, 'joints.csv'), 'w', newline='', encoding='utf-8')
             self._csv_writer = csv.writer(self._csv_file)
             self._csv_writer.writerow(['timestamp', *self.names])
@@ -174,11 +174,7 @@ class EpisodeRecorder:
             self._csv_file.flush()
             # 开始视频录制（同时写 *_frames.csv 时间戳）
             opening_video = True
-            self.cameras.start_recording(
-                chest_path=os.path.join(ep_dir, 'chest.mp4'),
-                wrist_path=os.path.join(ep_dir, 'wrist.mp4'),
-                start_epoch=self._start_time,
-            )
+            self.cameras.start_episode(ep_dir, self._start_time)
         except Exception as exc:
             if self._queue is not None:
                 self.channel.detach()
@@ -296,7 +292,9 @@ class EpisodeRecorder:
         if not self._frame_count:
             raise RuntimeError('未录到关节样本，本次录制无效')
         frame_counts = self.cameras.frame_counts
-        timestamp_files = {'chest': 'chest_frames.csv', 'wrist': 'wrist_frames.csv'}
+        if not frame_counts or set(frame_counts) != set(self.config.get('cameras', frame_counts)):
+            raise RuntimeError('录制相机与配置快照不一致')
+        timestamp_files = {name: f'{name}_frames.csv' for name in frame_counts}
         self._validate_joint_coverage(frame_counts, timestamp_files)
         save_json(self._episode_dir, 'quality.json', {**self._report, 'valid': True})
         meta = {

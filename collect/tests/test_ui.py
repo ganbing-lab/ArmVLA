@@ -40,7 +40,7 @@ class TestCameraDeviceSelection(unittest.TestCase):
         self.app._preview_images = {'chest': None, 'wrist': None}
         self.app._set_status = Mock()
 
-    @patch('collect.ui.app.dual_camera_from_config')
+    @patch('collect.ui.app.cameras_from_config')
     def test_selected_devices_are_used_and_can_be_changed_after_stopping(self, make_cameras):
         original_config = deepcopy(self.app.cfg['cameras'])
         cameras = make_cameras.return_value
@@ -68,7 +68,7 @@ class TestCameraDeviceSelection(unittest.TestCase):
         for selector in (self.chest, self.wrist):
             selector.config.assert_called_with(state='readonly')
 
-    @patch('collect.ui.app.dual_camera_from_config')
+    @patch('collect.ui.app.cameras_from_config')
     @patch('collect.ui.app.messagebox.showwarning')
     def test_missing_or_duplicate_selection_does_not_start_cameras(self, warning, make_cameras):
         for wrist_id in ('', '1'):
@@ -80,7 +80,7 @@ class TestCameraDeviceSelection(unittest.TestCase):
                 make_cameras.assert_not_called()
                 self.assertIsNone(self.app._cameras)
 
-    @patch('collect.ui.app.dual_camera_from_config')
+    @patch('collect.ui.app.cameras_from_config')
     @patch('collect.ui.app.messagebox.showerror')
     def test_missing_camera_config_is_reported_only_when_opening(self, dialog, make_cameras):
         del self.app.cfg['cameras']
@@ -90,7 +90,7 @@ class TestCameraDeviceSelection(unittest.TestCase):
         dialog.assert_called_once()
         self.assertIsNone(self.app._cameras)
 
-    @patch('collect.ui.app.dual_camera_from_config')
+    @patch('collect.ui.app.cameras_from_config')
     @patch('collect.ui.app.messagebox.showerror')
     def test_start_error_releases_cameras_and_allows_retry(self, dialog, make_cameras):
         cameras = make_cameras.return_value
@@ -109,12 +109,31 @@ class TestCameraDeviceSelection(unittest.TestCase):
         for selector in (self.chest, self.wrist):
             selector.config.assert_any_call(state='readonly')
 
+    def test_third_camera_device_must_be_unique_and_is_saved(self):
+        app = self.app
+        app.cfg['cameras']['overhead'] = dict(device_id=8, width=640, height=480, fps=25)
+        extra = app._camera_device_selectors['overhead'] = Mock()
+        extra.get.return_value = '1'
+        with patch('collect.ui.app.messagebox.showwarning') as warn:
+            app._on_toggle_camera()
+            warn.assert_called_once()
+        self.assertFalse(app._camera_starting)
+        extra.get.return_value = '3'
+        with patch('collect.ui.app.threading.Thread') as thread:
+            app._on_toggle_camera()
+        devices = thread.call_args.kwargs['args'][0].devices
+        self.assertEqual(list(devices), ['chest', 'wrist', 'overhead'])
+        self.assertEqual(devices['overhead'].cfg.device_id, 3)
+        self.assertEqual(app._active_cameras['overhead']['device_id'], 3)
+        self.assertEqual(app.cfg['cameras']['overhead']['device_id'], 8)
+
     @patch('collect.ui.app.cv2.resize')
     @patch('collect.ui.app.cv2.cvtColor')
     @patch('collect.ui.app.ImageTk.PhotoImage', side_effect=['chest-photo', 'wrist-photo'])
     @patch('collect.ui.app.Image.fromarray')
     def test_preview_updates_both_camera_views(self, _image, _photo, _color, _resize):
         cameras = Mock()
+        cameras.devices = {'chest': cameras.chest, 'wrist': cameras.wrist}
         cameras.chest.grab.return_value = Mock(image='chest-frame', timestamp=time.perf_counter())
         cameras.wrist.grab.return_value = Mock(image='wrist-frame', timestamp=time.perf_counter())
         self.app._cameras = cameras
@@ -416,12 +435,12 @@ class TestConnectionCleanup(unittest.TestCase):
         app._language = app._task = Mock()
         app._language.get.return_value = app._task.get.return_value = 'test'
         opened, release = threading.Event(), threading.Event()
-        original = cameras.start_recording
-        def wait_for_fault(**kwargs):
+        original = cameras.start_episode
+        def wait_for_fault(*args, **kwargs):
             opened.set()
             release.wait(3)
-            original(**kwargs)
-        cameras.start_recording = wait_for_fault
+            original(*args, **kwargs)
+        cameras.start_episode = wait_for_fault
         app._start_record()
         try:
             self.assertTrue(opened.wait(2))

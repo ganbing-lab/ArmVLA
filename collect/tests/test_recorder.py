@@ -89,7 +89,9 @@ class FakeCameras:
         self.chest = FakeCamera('chest', count=chest_count)
         self.wrist = FakeCamera('wrist', count=wrist_count)
 
-    def start_recording(self, chest_path, wrist_path, start_epoch=None):
+    def start_episode(self, directory, start_epoch):
+        chest_path = os.path.join(directory, 'chest.mp4')
+        wrist_path = os.path.join(directory, 'wrist.mp4')
         self.chest.start_recording(chest_path, chest_path.replace('.mp4', '_frames.csv'), start_epoch)
         self.wrist.start_recording(wrist_path, wrist_path.replace('.mp4', '_frames.csv'), start_epoch)
 
@@ -106,7 +108,7 @@ class FakeCameras:
 
 
 class FailingCameras(FakeCameras):
-    def start_recording(self, chest_path, wrist_path, start_epoch=None):
+    def start_episode(self, directory, start_epoch):
         raise RuntimeError('模拟相机打不开')
 
 
