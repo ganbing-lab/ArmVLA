@@ -52,6 +52,33 @@ def check_stats(ds, vectors):
             require(stats["min"].min() >= 0 and stats["max"].max() <= 1, f"{key}: RGB range")
 
 
+def check_local_shards(root, records):
+    """Check the same local reader used by LeRobot before its Hub fallback can run."""
+    from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
+    from lerobot.datasets.dataset_reader import DatasetReader
+
+    for name in ("meta/info.json", "meta/tasks.parquet", "meta/stats.json"):
+        require((root / name).is_file(), f"missing {name}")
+    require(any((root / "meta/episodes").glob("*/*.parquet")), "missing episode metadata")
+    meta = LeRobotDatasetMetadata(REPO, root=root, token=False)
+    require(meta.storage_format == "lerobot", "expected local Parquet and MP4")
+    require(meta.total_episodes == len(records) == len(meta.episodes), "episode metadata count")
+    offset = 0
+    for i, record in enumerate(records):
+        ep = meta.episodes[i]
+        end = offset + record["frames"]
+        require(ep["episode_index"] == i and ep["length"] == record["frames"]
+                and ep["dataset_from_index"] == offset and ep["dataset_to_index"] == end,
+                f"episode {i}: metadata bounds")
+        offset = end
+    reader = DatasetReader(meta=meta, root=root, episodes=None, tolerance_s=1e-4,
+                           video_backend="pyav", delta_timestamps=None, image_transforms=None)
+    for name in reader.get_episodes_file_paths():
+        path = (root / name).resolve()
+        require(path.is_relative_to(root) and path.is_file(), f"missing or external shard: {name}")
+    require(reader.try_load(), "local dataset is incomplete")
+
+
 def validate(raw, dataset):
     from lerobot.datasets import LeRobotDataset
     import torch
@@ -63,9 +90,7 @@ def validate(raw, dataset):
     ids = list(dict.fromkeys(record["source"] for record in report["episodes"]))
     sources = inspect_batch(Path(raw), ids, fps)
     require(report == manifest(sources, fps, report["robot_type"]), "RAW mapping mismatch")
-    for path in ("meta/info.json", "meta/tasks.parquet", "meta/stats.json", "meta/episodes",
-                 "data", "videos"):
-        require((root / path).exists(), f"missing {path}")
+    check_local_shards(root, report["episodes"])
     ds = LeRobotDataset(repo_id=REPO, root=root, video_backend="pyav", token=False,
                         delta_timestamps={ACTION: [-1 / fps, 0, 1 / fps]})
     require(ds.meta.info.codebase_version == "v3.0" and ds.fps == fps, "version/fps mismatch")

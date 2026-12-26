@@ -9,6 +9,7 @@ import tempfile
 
 import numpy as np
 
+from .publish import publish
 from .raw import ACTION, CAMERAS, STATE, image_key, inspect_batch, manifest, selected_frames
 
 REPO = "local/orca"
@@ -77,9 +78,7 @@ def convert(raw, output=None, episodes=None, fps=20, dry_run=False, robot_type="
         with tempfile.TemporaryDirectory(dir=output.parent, prefix=".orca-") as temp:
             root = Path(temp) / "dataset"
             write_dataset(root, sources, report)
-            if os.path.lexists(output):
-                raise FileExistsError(output)
-            root.rename(output)
+            publish(root, output)
     return report
 
 

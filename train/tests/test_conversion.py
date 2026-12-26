@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from collect.timestamps import DEFAULT_NAMES
+from train.convert.publish import publish
 
 HAS_DATASET = find_spec("lerobot") is not None
 if HAS_DATASET:
@@ -74,6 +75,20 @@ def fixture(raw, name="episode_001", language="夹起螺丝刀", missing=(), off
     return path
 
 
+class TestPublication(unittest.TestCase):
+    def test_publish_never_replaces_an_empty_directory(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
+            source = Path(temp) / "complete"
+            target = Path(temp) / "concurrent"
+            source.mkdir()
+            target.mkdir()
+            with self.assertRaises(FileExistsError):
+                publish(source, target)
+            self.assertTrue(source.is_dir())
+            publish(source, Path(temp) / "fresh")
+            self.assertTrue((Path(temp) / "fresh").is_dir())
+
+
 @unittest.skipUnless(HAS_DATASET, "requires isolated train environment")
 class TestConversion(unittest.TestCase):
     def setUp(self):
@@ -125,6 +140,24 @@ class TestConversion(unittest.TestCase):
         report = convert(self.raw, self.output, [other.name])
         self.assertEqual(report["episodes"][0]["frames"], 1)
         self.assertEqual(validate(self.raw, self.output)["episodes"], 2)
+
+    def test_missing_shards_never_trigger_hub_fallback(self):
+        convert(self.raw, self.output)
+        with (patch("lerobot.datasets.dataset_metadata.LeRobotDatasetMetadata._resolve_revision",
+                    side_effect=AssertionError("Hub revision lookup")),
+              patch("lerobot.datasets.lerobot_dataset.snapshot_download",
+                    side_effect=AssertionError("Hub download"))):
+            for pattern in ("videos/*/*/*.mp4", "data/*/*.parquet", "meta/episodes/*/*.parquet"):
+                with self.subTest(pattern=pattern):
+                    path = next(self.output.glob(pattern))
+                    moved = path.with_suffix(".missing")
+                    path.rename(moved)
+                    try:
+                        with self.assertRaisesRegex(ValueError, "missing"):
+                            validate(self.raw, self.output)
+                        self.assertFalse(path.exists())
+                    finally:
+                        moved.rename(path)
 
     def test_dry_run_and_selection(self):
         fixture(self.raw, "episode_bad", language=" ")
