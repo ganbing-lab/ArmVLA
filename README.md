@@ -1,10 +1,11 @@
-# ORCA Arm 机器人学习框架
+# 机器人学习框架
 
 自研硬件与采集系统负责记录可复用的 RAW v2 示教。独立转换环境在本地生成并验证 LeRobotDataset v3.0。后续策略共享这一数据接口，优先接入 ACT、SmolVLA 和 X-VLA。
 
 - [分层架构、独立环境与转换命令](docs/training.md)
 - [数据字段、时间同步和质量门槛](docs/data_format.md)
 - [三条真实轨迹的回读报告](docs/lerobot_validation.md)
+- [机器人数据集查看器与任务标注](docs/dataset_viewer.md)
 
 **示教方案：** 操控臂（舵机11-17）扭矩关闭，由人手操控；其中11-16号关节一一控制执行臂1-6号，17号作为循环增量旋钮控制7号夹爪开合，每转一圈对应一次夹爪全行程，到达开合限位后继续同向转动不会造成跳变。摄像头安装在执行臂上，录制的是执行臂视角。
 
@@ -145,9 +146,11 @@ wrist_frames.csv    frame_index,timestamp     # 与 wrist.mp4 帧顺序一一对
 
 ## 开发进度
 
-已实现控制、标定、遥操作、双摄采集、质量检查和单臂数据转换回读。后续实现通用训练、离线与闭环评估、本地和远程推理以及部署安全控制。旧版 LingBot 配置仅保留作模型适配参考。
+已实现控制、标定、遥操作、双摄采集、质量检查、单臂数据转换与回读、轨迹验收和任务标注。后续实现通用训练、离线与闭环评估、本地和远程推理以及部署安全控制。旧版 LingBot 配置仅保留作模型适配参考。
 
 ## 快速开始
+
+以下命令均从仓库根目录运行。
 
 **安装依赖（uv）**
 
@@ -155,14 +158,12 @@ wrist_frames.csv    frame_index,timestamp     # 与 wrist.mp4 帧顺序一一对
 # 安装 uv（如果没有）
 pip install uv
 
-cd E:\ORCA\Arm
 uv sync          # 自动创建 .venv 并安装依赖
 ```
 
-**采集端（Windows）**
+**机械臂数据采集系统（Windows）**
 
 ```bash
-cd E:\ORCA\Arm
 uv run python -m collect.ui.app
 ```
 
@@ -183,7 +184,6 @@ uv run python -m collect.ui.app
 **单元测试（Windows，不需要硬件）**
 
 ```bash
-cd E:\ORCA\Arm
 .venv\Scripts\python -m unittest discover -s collect/tests -t collect/tests -v
 .venv\Scripts\python -m unittest discover -s train/tests -t train/tests -v
 ```

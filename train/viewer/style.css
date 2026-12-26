@@ -95,7 +95,7 @@ header,
 .bar,
 .transport,
 .title,
-.brand,
+.viewer-title,
 .crumb,
 .asideTitle,
 .filters,
@@ -113,27 +113,26 @@ header {
   padding-right: 22px;
   gap: 16px;
 }
-.brand {
+.viewer-title {
   width: var(--side);
   font-weight: 700;
-  font-size: 19px;
-  letter-spacing: 1px;
-  padding-left: 22px;
+  font-size: 17px;
+  white-space: nowrap;
+  padding-left: 16px;
 }
-.brand svg {
+.viewer-title svg {
   color: var(--accent);
   margin-right: 10px;
-}
-.brand span {
-  font-weight: 400;
-  margin-left: 6px;
-  letter-spacing: 0;
 }
 .crumb {
   gap: 10px;
   color: var(--muted);
   font-size: 13px;
   overflow: hidden;
+}
+#details summary {
+  cursor: pointer;
+  color: var(--muted);
 }
 .crumb b {
   font-weight: 400;
@@ -719,7 +718,7 @@ th:first-child {
   #layout {
     display: block;
   }
-  .brand {
+  .viewer-title {
     width: auto;
     flex-shrink: 0;
     padding-left: 12px;
@@ -760,6 +759,15 @@ th:first-child {
   }
   #values {
     margin-left: auto;
+  }
+}
+@media (max-width: 400px) {
+  .viewer-title {
+    padding-left: 8px;
+    font-size: 15px;
+  }
+  .viewer-title svg {
+    display: none;
   }
 }
 @media (max-width: 600px) {
@@ -810,7 +818,7 @@ th:first-child {
     height: 46px;
     gap: 12px;
   }
-  .brand {
+  .viewer-title {
     padding-right: 8px;
   }
   main {

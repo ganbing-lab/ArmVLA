@@ -54,7 +54,7 @@ class App(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title('机械臂示教采集系统')
+        self.title('机械臂数据采集系统')
         self.resizable(True, True)
         self.configure(bg='#1e1e1e')
 

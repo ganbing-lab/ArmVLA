@@ -109,7 +109,7 @@ hit, total, ratio = coverage(cam_ts, joint_ts, tolerance=1.5 / 30)
 
 ## 2. LeRobotDataset v3.0
 
-[官方格式](https://huggingface.co/docs/lerobot/lerobot-dataset-v3)按分片存储。由 LeRobot 写入 `meta/info.json`、`meta/stats.json`、`meta/tasks.parquet`、`meta/episodes/`、`data/` 和 `videos/`。多段轨迹可共享 Parquet 和 MP4，读取边界以元数据为准。ORCA 另写 `orca.json`，验证工具依赖它追溯 RAW。
+[官方格式](https://huggingface.co/docs/lerobot/lerobot-dataset-v3)按分片存储。由 LeRobot 写入 `meta/info.json`、`meta/stats.json`、`meta/tasks.parquet`、`meta/episodes/`、`data/` 和 `videos/`。多段轨迹可共享 Parquet 和 MP4，读取边界以元数据为准。转换工具另写 `orca.json`，验证工具依赖它追溯 RAW。
 
 | 官方读取键 | 类型与语义 |
 |---|---|

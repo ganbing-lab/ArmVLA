@@ -23,7 +23,7 @@
 先按[环境说明](training.md)设置隔离环境、离线变量和缓存。以下是等价复现命令，已有数据集可直接运行验证命令。重新导出需要新目录。
 
 ```powershell
-$raw = "E:/ORCA/Arm/dataset/raw"
+$raw = "dataset/raw"  # 在独立工作树中请换成原始数据的绝对路径
 python -m train.convert.to_lerobot --input $raw --dry-run
 python -m train.convert.to_lerobot --input $raw --output dataset/orca20 --fps 20
 python -m train.convert.validate --input $raw --dataset dataset/orca20

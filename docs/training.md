@@ -1,4 +1,4 @@
-# ORCA Arm 学习架构与操作手册
+# 机器人学习框架 · 架构与操作手册
 
 ## 分层和交付状态
 
@@ -55,7 +55,7 @@ uv pip check
 
 ## 离线转换与验证
 
-安装依赖后无需 Hub 账号或模型。以下命令假设 RAW 位于当前项目的数据目录。独立 worktree 应把输入替换成原目录绝对路径，例如 `E:/ORCA/Arm/dataset/raw`。输出必须在任务工作树内，并且位于 RAW 目录外。
+安装依赖后无需 Hub 账号或模型。以下命令假设 RAW 位于当前项目的数据目录。独立 worktree 应把输入替换成原目录绝对路径。输出必须在任务工作树内，并且位于 RAW 目录外。
 
 ```bash
 python -m train.convert.to_lerobot --input dataset/raw --dry-run
@@ -64,7 +64,7 @@ python -m train.convert.validate --input dataset/raw --dataset dataset/lerobot
 python -m unittest discover -s train/tests -t train/tests -v
 ```
 
-- 默认枚举输入目录下所有 `episode_*` 子目录，按名称排序。可重复指定 `--episode episode_20261220_001 --episode episode_20261220_003`，按给定顺序导出。帧率为正整数，默认 20。用 `--robot-type orca_arm` 指定整批本体标识。
+- 默认枚举输入目录下所有 `episode_*` 子目录，按名称排序。可重复指定 `--episode episode_20261220_001 --episode episode_20261220_003`，按给定顺序导出。帧率为正整数，默认 20。用 `--robot-type single_arm_7d` 指定整批本体标识。
 - 预检完整读取视频，返回 JSON 摘要，不创建数据集。批次有错误即非零退出并报告失败来源，处理好输入或显式选取合格子集后再运行。转换使用相邻临时目录，成功关闭官方写入器后才发布，拒绝覆盖已有目录。保持源目录和待验证目录静止，避免转换、验证期间并发修改。
 - 通常以阻塞队列流式编码，不丢帧。若含单帧段，官方流式编码器无法为该段提供图像统计，整批使用官方逐图暂存编码，需预留额外磁盘空间。两条路径均保留原分辨率。图像有损，原始视频请长期保存。
 - 回读命令需要对应 RAW。它会重做预检、核对映射、逐段确认本地 Parquet 和 MP4 分片齐备，缺片直接报错，再以 PyTorch DataLoader 遍历所有行，校验原始匹配、双摄 RGB、指令窗口和统计量。CPU 解码可能需要数分钟。验收以验证命令成功为准。详细字段见[数据规范](data_format.md)，实测数据见[验证报告](lerobot_validation.md)。

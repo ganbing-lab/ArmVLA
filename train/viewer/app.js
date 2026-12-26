@@ -480,10 +480,16 @@ function quality() {
         ),
       );
   }
+  const files = el("details");
+  files.append(
+    el("summary", "数据目录与标注位置"),
+    el("p", "数据目录名 · " + catalog.name),
+    el("p", "标注文件 · " + catalog.labels),
+  );
   nodes.push(
     el("h3", "任务结果 · " + outcomes[c.label.outcome]),
     el("p", "标注按源轨迹保存，同源各片段共享。数据质量与任务成败分别判定。"),
-    el("p", "标注文件 · " + catalog.labels),
+    files,
   );
   modal("质量检查", ...nodes);
 }
@@ -608,7 +614,7 @@ window.addEventListener("resize", render);
 get("/api/catalog")
   .then((result) => {
     catalog = result;
-    $("dataset").textContent = catalog.name;
+    $("dataset").textContent = catalog.paired ? "RAW + LeRobot" : "RAW";
     if (!catalog.paired) mode = "raw";
     select(0);
   })

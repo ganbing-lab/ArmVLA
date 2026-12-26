@@ -217,6 +217,10 @@ class ViewerTest(unittest.TestCase):
                     with urlopen(Request(url + f"/api/{instance}/label/0", payload, headers), timeout=5) as response:
                         return json.load(response)["updated"]
 
+                with urlopen(url + "/", timeout=5) as response:
+                    html = response.read().decode("utf8")
+                    self.assertIn("<title>机器人数据集查看器 · 轨迹验收</title>", html)
+                    self.assertIn("机器人数据集查看器", html.split("<header>")[1].split("</header>")[0])
                 with urlopen(url+"/api/catalog", timeout=5) as response:
                     self.assertEqual(json.load(response)["clips"][0]["task"], "夹起螺丝刀")
                 with urlopen(url+f"/api/{server.instance}/frame/0/lr/1/6", timeout=5) as response:

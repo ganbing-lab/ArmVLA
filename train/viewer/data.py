@@ -1,4 +1,4 @@
-"""Read ORCA RAW v2 and the paired v3.0 export without loading a training stack."""
+"""Read RAW v2 and the paired v3.0 export without loading a training stack."""
 from __future__ import annotations
 
 import hashlib

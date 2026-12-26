@@ -1,19 +1,20 @@
-# ORCA Arm 轨迹验收 · Phase 1.5
+# 机器人数据集查看器 · 轨迹验收
 
 ## 启动
 
-在查看器所在工作树根目录打开 PowerShell。这里使用独立 Python 环境，采集程序不需要安装查看器、LeRobot 或 PyTorch。下面两个输入路径指向本机已有的 RAW 和 Phase 1 导出目录。
+在查看器所在工作树根目录打开 PowerShell。这里使用独立 Python 环境，采集程序不需要安装查看器、LeRobot 或 PyTorch。将下方两个输入路径设为本机已有的 RAW 和 Phase 1 导出目录。
 
 ```powershell
-Set-Location E:/ORCA/Arm-worktrees/dataset-viewer
 # 新工作树首次安装时运行以下两行。已有查看器环境可直接启动。
-uv venv --python 3.13.9 .venv
-uv pip install --python .venv/Scripts/python.exe -r train/viewer/requirements.txt
+uv venv --python 3.13.9 train/viewer/.venv
+uv pip install --python train/viewer/.venv/Scripts/python.exe -r train/viewer/requirements.txt
 
-.venv/Scripts/python.exe -m train.viewer --raw E:/ORCA/Arm/dataset/raw --dataset E:/ORCA/Arm-worktrees/lerobot-dataset/dataset/orca20
+$raw = "dataset/raw"
+$dataset = "dataset/lerobot"
+train/viewer/.venv/Scripts/python.exe -m train.viewer --raw $raw --dataset $dataset
 ```
 
-服务会先完整解码并检查视频。终端显示地址后浏览器自动打开 [本机页面](http://127.0.0.1:8765/)。关掉标签页不会停止服务，手动前台启动时按 Ctrl+C 退出。用 `--no-open` 关闭自动打开，用 `--port 8766` 更改端口。服务只监听 127.0.0.1。静态资源来自本机，运行时无需联网，不连接机械臂。Linux 下使用相同的依赖清单和参数，将解释器路径换为 `.venv/bin/python` 并指定本地数据路径。
+服务会先完整解码并检查视频。终端显示地址后浏览器自动打开 [本机页面](http://127.0.0.1:8765/)。关掉标签页不会停止服务，手动前台启动时按 Ctrl+C 退出。用 `--no-open` 关闭自动打开，用 `--port 8766` 更改端口。服务只监听 127.0.0.1。静态资源来自本机，运行时无需联网，不连接机械臂。Linux 下使用相同的依赖清单和参数，将解释器路径换为 `train/viewer/.venv/bin/python` 并指定本地数据路径。
 
 **仅看采集数据**时省略 `--dataset`。此时逐条浏览 RAW 下的 `episode_*` 目录，包括质检异常的记录。对照模式只列出导出清单中的片段，未导出的轨迹请在仅 RAW 模式查看。两种模式都要求数据录制已经完成，输入保持不变。更新数据后重启服务。
 
@@ -28,17 +29,17 @@ uv pip install --python .venv/Scripts/python.exe -r train/viewer/requirements.tx
 ## 数据和标注约定
 
 - RAW v2 使用 `meta.json` 的相机列表、配置快照、`<相机名>.mp4` 和 `<相机名>_frames.csv`。相机名称使用字母、数字、下划线、中文或短横线，保留 `joints` 给关节流。相机按元数据顺序排版。单摄、双摄、三摄都有合成测试。更改相机数量不需要改查看器，前提是采集与导出能生成这些对应数据。当前既有采集流程和 Phase 1 转换仍按胸口、腕部双摄使用。关节侧沿用七维校验。
-- 对照模式面向 ORCA 导出的 LeRobotDataset v3.0，要求根目录含 `orca.json`、`meta/`、`data/`、`videos/`，两边相机名集合一致。用 PyArrow 读取分片和任务表，用 PyAV 解码视频。查看器不依赖模型权重或训练环境。官方 Dataset API 的重载验收由 Phase 1 执行。
+- 对照模式面向 Phase 1 转换工具导出的 LeRobotDataset v3.0，要求根目录含 `orca.json`、`meta/`、`data/`、`videos/`，两边相机名集合一致。用 PyArrow 读取分片和任务表，用 PyAV 解码视频。查看器不依赖模型权重或训练环境。官方 Dataset API 的重载验收由 Phase 1 执行。
 - 对照时，RAW 视图也使用导出采样网格。共享 `training_indices` 根据逐帧时间戳选取网格时刻附近的编码器反馈和画面，以及未来一步附近的实际发送目标。每个不连续片段单独回放。仅 RAW 模式按原关节采样周期显示同周期指令和最近相机帧，时间间隔异常时要结合质检判断。预览最大 960×640，按组更新，解码慢时播放可能跳过显示帧，逐帧检查可用方向键。视频质检覆盖解码、帧数、尺寸和时序，无法判断画面内容是否正确。
-- 标注只写入当前目录下的 `output/annotations.json`，首次更改时创建。也可用 `--labels` 指向输入目录之外的独立 JSON。以 RAW 绝对目录和源轨迹 ID 确定归属，同源各片段共享结果。未人工标注时沿用 RAW 中布尔型 `success`，缺省为未知。人工选择后立即保存 `success`、`failure` 或 `unknown`，保留任务文本和 UTC 更新时间。不会回写两份输入，也不会自动筛选训练集。
+- 标注只写入当前目录下的 `output/annotations.json`，首次更改时创建。也可用 `--labels` 指向输入目录之外的独立 JSON。在「质量检查」里展开「数据目录与标注位置」可核实当前路径。切换工作树时，用 `--labels` 指向原标注文件可继续使用已有结果。以 RAW 绝对目录和源轨迹 ID 确定归属，同源各片段共享结果。未人工标注时沿用 RAW 中布尔型 `success`，缺省为未知。人工选择后立即保存 `success`、`failure` 或 `unknown`，保留任务文本和 UTC 更新时间。不会回写两份输入，也不会自动筛选训练集。
 - 同一个标注文件请只开一个服务。多个标签页提交过期结果时会提示刷新。请单独备份标注文件，尤其在清理工作树前，Git 不跟踪 `output/`。源目录迁移后保持原标注备份，并在核实 ID 后单独处理路径变更。
 - 启动会扫描全部视频、将表格和时间索引载入内存，适合本地分批验收。先修复无法解析的全局导出清单或索引再启动。单条轨迹异常可在列表查看原因，无法建立对应关系时不显示该条的同步回放。
 
 ## 回归验证
 
 ```powershell
-.venv/Scripts/python.exe -m unittest discover -s train/tests -t train/tests -v
-uv pip check --python .venv/Scripts/python.exe
+train/viewer/.venv/Scripts/python.exe -m unittest discover -s train/tests -t train/tests -v
+uv pip check --python train/viewer/.venv/Scripts/python.exe
 node --check train/viewer/app.js
 ```
 
@@ -50,4 +51,4 @@ node --check train/viewer/app.js
 | episode_20261220_002 | 860 | 通过 | 通过 |
 | episode_20261220_003 | 721 | 通过 | 通过 |
 
-对本机 orca20 的 2,357 个样本，检查了导出状态、动作与 RAW 的 float32 一致性，并将服务返回的网格时刻、反馈与指令时间、七维值及相机帧索引逐条与 `training_rows(..., 20)` 核对。两份数据各视角都执行了完整解码，另经 HTTP 读取首、中、尾帧并回跳。浏览器手动检查播放、切轨、并排对照、曲线定位、逐帧数值及质检。标注写入回归仅使用临时合成数据。
+对本机 20 Hz 数据集的 2,357 个样本，检查了导出状态、动作与 RAW 的 float32 一致性，并将服务返回的网格时刻、反馈与指令时间、七维值及相机帧索引逐条与 `training_rows(..., 20)` 核对。两份数据各视角都执行了完整解码，另经 HTTP 读取首、中、尾帧并回跳。浏览器手动检查播放、切轨、并排对照、曲线定位、逐帧数值及质检。标注写入回归仅使用临时合成数据。
