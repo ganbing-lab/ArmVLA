@@ -41,7 +41,7 @@ def movie(path, count, channel):
         stream.width = stream.height = 32
         for i in range(count):
             pixels = np.zeros((32, 32, 3), dtype="uint8")
-            pixels[:, :, channel] = 80 + i * 15
+            pixels[:, :, channel] = 80 + (i % 10) * 15
             out.mux(stream.encode(av.VideoFrame.from_ndarray(pixels, format="rgb24")))
         out.mux(stream.encode())
 
@@ -152,6 +152,40 @@ class ViewerTest(unittest.TestCase):
         table(self.ep / "wrist_frames.csv", [["frame_index", "timestamp"], [0, .1], [1, .1]])
         self.assertIn("时间戳", str(load(self.raw)[0].errors))
 
+    def test_missing_raw_neighbors_in_shared_shard(self):
+        self.prepare(["front"])
+        info = self.ds / "meta/info.json"
+        mapping = self.ds / "orca.json"
+        meta = self.ds / "meta/episodes/0/0.parquet"
+        data = self.ds / "data/0/0.parquet"
+        record, = json.loads(mapping.read_text(encoding="utf8"))["episodes"]
+        ep, = pq.ParquetFile(meta).read().to_pylist()
+        rows = pq.ParquetFile(data).read().to_pylist()
+        episodes, records, values = [], [], []
+        key = "videos/observation.images.front"
+        for i in range(3):
+            start = i * 7
+            records.append(dict(record, source=f"episode_{i:03d}", episode_index=i))
+            item = dict(ep, episode_index=i, dataset_from_index=start, dataset_to_index=start + 7)
+            item[key+"/from_timestamp"] = start/20
+            item[key+"/to_timestamp"] = (start+7)/20
+            episodes.append(item)
+            values.extend(dict(row, episode_index=i, index=start + row["index"]) for row in rows)
+        write(info, dict(json.loads(info.read_text(encoding="utf8")), total_frames=21, total_episodes=3))
+        write(mapping, dict(fps=20, total_frames=21, episodes=records))
+        parquet(meta, episodes)
+        parquet(data, values)
+        movie(self.ds / key / "0.mp4", 21, 0)
+        with Viewer(0, self.raw, self.ds, self.labels) as server:
+            first, middle, last = server.clips
+            self.assertTrue(first.errors and last.errors)
+            self.assertEqual(middle.errors, [])
+            self.assertEqual(middle.media["lr", "front"][1], range(7, 14))
+        episodes[-1][key+"/from_timestamp"] = 0
+        parquet(meta, episodes)
+        with self.assertRaisesRegex(ValueError, "视频分片偏移异常"):
+            load(self.raw, self.ds)
+
     def test_stale_quality_report(self):
         self.prepare()
         write(self.ep / "quality.json", dict(valid=True, duration_sec=.41, training_rows=9))
@@ -177,18 +211,23 @@ class ViewerTest(unittest.TestCase):
             thread.start()
             url = "http://" + server.host
             try:
-                def save(value, updated=None, origin=url):
-                    payload = json.dumps(dict(outcome=value, updated=updated)).encode()
+                def save(value, updated=None, origin=url, instance=server.instance, source=self.ep.name):
+                    payload = json.dumps(dict(source=source, outcome=value, updated=updated)).encode()
                     headers = {"Origin": origin, "Content-Type": "application/json"}
-                    with urlopen(Request(url + "/api/label/0", payload, headers), timeout=5) as response:
+                    with urlopen(Request(url + f"/api/{instance}/label/0", payload, headers), timeout=5) as response:
                         return json.load(response)["updated"]
 
                 with urlopen(url+"/api/catalog", timeout=5) as response:
                     self.assertEqual(json.load(response)["clips"][0]["task"], "夹起螺丝刀")
-                with urlopen(url+"/api/frame/0/lr/1/6", timeout=5) as response:
+                with urlopen(url+f"/api/{server.instance}/frame/0/lr/1/6", timeout=5) as response:
                     self.assertEqual(response.headers["Content-Type"], "image/jpeg")
                 with self.assertRaises(HTTPError):
                     save("success", origin="http://other.invalid")
+                with self.assertRaises(HTTPError):
+                    save("failure", instance="deadbeef")
+                with self.assertRaises(HTTPError):
+                    save("failure", source="episode_002")
+                self.assertFalse(self.labels.exists())
                 v = save("success")
                 with self.assertRaises(HTTPError):
                     save("failure")

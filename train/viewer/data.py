@@ -48,6 +48,7 @@ class Clip:
     series: dict = field(default_factory=dict)
     errors: list = field(default_factory=list)
     media: dict = field(default_factory=dict)
+    video_counts: dict = field(default_factory=dict)
 
     def check(self, valid, message):
         if not valid:
@@ -76,6 +77,7 @@ class Export:
                         if k.startswith("observation.images.") and v["dtype"] == "video"]
         self.data = {}
         self.segments = {}
+        self.video_counts = {}
         for record in self.records:
             self.segments.setdefault(record["source"], []).append(record["segment"])
         start = 0
@@ -83,6 +85,16 @@ class Export:
             require(i == ep["episode_index"] == record["episode_index"]
                     and start == ep["dataset_from_index"]
                     and ep["length"] == record["frames"] > 0, f"片段 {i} 索引异常")
+            # Shared MP4 offsets include every episode, even those missing their RAW input.
+            for camera in self.cameras:
+                key = "videos/observation.images." + camera
+                shard = (key, ep[key + "/chunk_index"], ep[key + "/file_index"])
+                first = self.video_counts.get(shard, 0)
+                end = first + ep["length"]
+                require(abs(ep[key + "/from_timestamp"] * self.fps - first) < .01
+                        and abs(ep[key + "/to_timestamp"] * self.fps - end) < .01,
+                        f"片段 {i} · {camera} 视频分片偏移异常")
+                self.video_counts[shard] = end
             start += ep["length"]
             require(start == ep["dataset_to_index"], f"片段 {i} 边界异常")
         require(start == self.info["total_frames"] == self.mapping["total_frames"], "总样本数异常")
@@ -125,11 +137,10 @@ class Export:
             feature = self.info["features"]["observation.images." + c]
             require(feature["shape"] == [h, w, 3], f"{c} 视频元数据尺寸不符")
             key = "videos/observation.images." + c
-            first = ep[key + "/from_timestamp"] * self.fps
-            last = ep[key + "/to_timestamp"] * self.fps
-            require(first >= 0 and abs(round(first) - first) < .01 and abs(last-first-len(data)) < .01,
-                    f"{c} 分片偏移异常")
-            clip.media["lr", c] = self.path(ep, key), range(round(first), round(last))
+            first = round(ep[key + "/from_timestamp"] * self.fps)
+            clip.media["lr", c] = self.path(ep, key), range(first, first + len(data))
+            shard = (key, ep[key + "/chunk_index"], ep[key + "/file_index"])
+            clip.video_counts[c] = self.video_counts[shard]
 
 
 def load_clip(raw, export, i, record):

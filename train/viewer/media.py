@@ -59,7 +59,6 @@ class Video:
 
 def inspect_videos(clips):
     videos = {}
-    expected = {}
     for clip in clips:
         if not clip.series:
             continue
@@ -78,14 +77,8 @@ def inspect_videos(clips):
                 clip.check(len(video.pts) == clip.series["streams"][camera]["count"],
                            f"{camera} 实际视频帧数不符")
             else:
-                count = expected.get(path, 0)
-                clip.check(indices.start == count, f"{camera} 视频片段不连续")
-                expected[path] = indices.stop
+                clip.check(len(video.pts) == clip.video_counts[camera], f"{camera} 分片总帧数不符")
                 clip.check(indices.stop <= len(video.pts) and all(
                     abs(video.pts[n]*video.unit - n/clip.series["fps"]) < 1e-4 for n in indices),
                     f"{camera} LeRobot 视频时基异常")
-    for clip in clips:
-        for (kind, c), (path, _) in clip.media.items():
-            if kind == "lr" and path in expected:
-                clip.check(expected[path] == len(videos[path].pts), f"{c} 分片总帧数不符")
     return videos

@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
 from urllib.parse import urlsplit
+from uuid import uuid4
 import webbrowser
 
 from .data import load, read, require
@@ -61,6 +62,7 @@ class Viewer(ThreadingHTTPServer):
         labels = labels.resolve()
         require(labels.suffix == ".json" and not any(labels.is_relative_to(p.resolve())
                 for p in (raw, dataset) if p), "请在输入数据目录之外指定 JSON 标注文件")
+        self.instance = uuid4().hex
         self.labels = Labels(labels, raw)
         self.clips = load(raw, dataset)
         self.videos = inspect_videos(self.clips)
@@ -104,12 +106,14 @@ class Handler(BaseHTTPRequestHandler):
                 filename, kind = ASSETS[key]
                 return self.send_data((STATIC / filename).read_bytes(), kind)
             if key == "api/catalog":
-                return self.send_data(dict(name=s.name, paired=s.paired, labels=str(s.labels.path),
+                return self.send_data(dict(instance=s.instance, name=s.name, paired=s.paired, labels=str(s.labels.path),
                                            clips=[dict(**c.summary(), label=s.labels.get(c))
                                                   for c in s.clips]))
-            if match := re.fullmatch(r"api/clip/(\d+)", key):
+            require(key.startswith(f"api/{s.instance}/"), "服务已更新，请刷新页面")
+            key = key.removeprefix(f"api/{s.instance}/")
+            if match := re.fullmatch(r"clip/(\d+)", key):
                 return self.send_data(s.clips[int(match[1])].series)
-            if match := re.fullmatch(r"api/frame/(\d+)/(raw|lr)/(\d+)/(\d+)", key):
+            if match := re.fullmatch(r"frame/(\d+)/(raw|lr)/(\d+)/(\d+)", key):
                 clip = s.clips[int(match[1])]
                 camera = clip.series["cameras"][int(match[3])]
                 video, indices = clip.media[match[2], camera]
@@ -124,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         s = self.server
-        match = re.fullmatch(r"/api/label/(\d+)", self.path)
+        match = re.fullmatch(r"/api/([a-f0-9]+)/label/(\d+)", self.path)
         if (not match or self.headers.get("Host") != s.host
                 or self.headers.get("Origin") != "http://" + s.host
                 or self.headers.get_content_type() != "application/json"):
@@ -133,7 +137,10 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             require(0 < size <= 1024, "请求长度异常")
             data = json.loads(self.rfile.read(size))
-            record = s.labels.save(s.clips[int(match[1])], data["outcome"], data["updated"])
+            clip = s.clips[int(match[2])]
+            require(match[1] == s.instance and data["source"] == clip.source,
+                    "服务或源轨迹已更改，请刷新页面")
+            record = s.labels.save(clip, data["outcome"], data["updated"])
             self.send_data(record)
         except (OSError, LookupError, ValueError, TypeError) as exc:
             self.send_data(dict(error=str(exc)), status=400)

@@ -74,6 +74,7 @@ let generation = 0,
   focus = -1,
   saving = false;
 const current = () => catalog.clips[episode];
+const api = (path) => "/api/" + catalog.instance + "/" + path;
 function list() {
   const clips = catalog.clips;
   const query = $("search").value.trim().toLowerCase(),
@@ -94,7 +95,7 @@ function list() {
     const img = el("img");
     img.alt = "";
     img.loading = "lazy";
-    if (c.count) img.src = "/api/frame/" + i + "/raw/0/0";
+    if (c.count) img.src = api("frame/") + i + "/raw/0/0";
     const info = el("div");
     info.append(
       el("small", "#" + c.source.split("_").at(-1) + part(catalog, i)),
@@ -128,10 +129,10 @@ async function save(outcome) {
   saving = true;
   labels();
   try {
-    const record = await get("/api/label/" + episode, {
+    const record = await get(api("label/") + episode, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ outcome, updated: c.label.updated }),
+      body: JSON.stringify({ source: c.source, outcome, updated: c.label.updated }),
     });
     for (const clip of catalog.clips) if (clip.source === c.source) clip.label = record;
     list();
@@ -172,7 +173,7 @@ async function select(i) {
     return;
   }
   try {
-    const series = await get("/api/clip/" + i);
+    const series = await get(api("clip/") + i);
     if (generation !== token) return;
     data = series;
     $("player").hidden = $("plots").hidden = false;
@@ -238,7 +239,7 @@ async function drawFrame(n) {
   try {
     const response = await Promise.all(
       group.map((f) =>
-        request("/api/frame/" + [episode, f.kind, f.j, n].join("/"), { signal: controller.signal }).then(
+        request(api("frame/") + [episode, f.kind, f.j, n].join("/"), { signal: controller.signal }).then(
           (r) => r.blob(),
         ),
       ),
