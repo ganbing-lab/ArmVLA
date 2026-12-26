@@ -16,13 +16,19 @@ COMMON_SIZES = (
 )
 
 
+class CameraOpenError(RuntimeError):
+    def __init__(self, device_id):
+        self.device_id = device_id
+        super().__init__(f'无法打开相机设备 {device_id}')
+
+
 def capture(device_id):
     # DirectShow 编号与下面枚举设备、同名设备的顺序保持一致。
     backend = cv2.CAP_DSHOW if sys.platform == 'win32' else cv2.CAP_ANY
     cap = cv2.VideoCapture(device_id, backend)
     if not cap.isOpened():
         cap.release()
-        raise RuntimeError(f'无法打开相机设备 {device_id}')
+        raise CameraOpenError(device_id)
     return cap
 
 
@@ -118,7 +124,7 @@ def combinations(cameras):
             sizes = [size for size, rate in cam.modes.items()
                      if rate is None or rate >= cfg.fps * 0.98]
             if not sizes:
-                raise RuntimeError(f'{cfg.name} 没有支持 {cfg.fps} FPS 的分辨率，请手动选择')
+                raise RuntimeError(f'{cfg.name} 没有支持 {cfg.fps} FPS 的分辨率，请检查设备')
         else:
             sizes = [(cfg.width, cfg.height)]
         choices.append(sizes)

@@ -79,7 +79,21 @@ class TestModes(unittest.TestCase):
         self.assertEqual(pair.wrist.cfg.width, 640)
         detect.assert_called_once_with(pair.chest.cfg, pair.cancel)
 
-    def test_sampling_both_live_streams_rejects_wrong_size_and_slow_auto(self):
+    @patch.object(modes, 'detect', return_value={(1920, 1080): 30, (1280, 720): 30})
+    def test_second_open_fails_then_lower_first_camera_succeeds(self, _):
+        pair = self.pair
+        chest, wrist = pair.chest, pair.wrist
+        with (patch.object(chest, 'start'), patch.object(chest, 'stop') as close_chest,
+              patch.object(wrist, 'stop') as close_wrist,
+              patch.object(wrist, 'start', side_effect=[modes.CameraOpenError(1), None]),
+              patch.object(pair.cancel, 'wait'), patch.object(chest, 'end_sample', return_value=True),
+              patch.object(wrist, 'end_sample', return_value=True)):
+            pair.start()
+        close_chest.assert_called_once()
+        close_wrist.assert_called_once()
+        self.assertEqual((chest.cfg.width, wrist.cfg.width), (1280, 1920))
+
+    def test_sampling_both_live_streams_rejects_wrong_size_and_slow_manual_or_auto(self):
         pair = self.pair
         chest, wrist = pair.chest, pair.wrist
 
@@ -94,8 +108,10 @@ class TestModes(unittest.TestCase):
               patch('collect.core.camera.time.perf_counter', side_effect=[0., 2.] * 2)):
             self.assertFalse(pair._test_pair())
             self.assertEqual(wrist.measured_fps, 15)
-            wrist.cfg.auto_resolution = False
-            self.assertTrue(pair._test_pair())
+            chest.cfg.auto_resolution = wrist.cfg.auto_resolution = False
+            with self.assertRaisesRegex(RuntimeError, '15.0 FPS'):
+                pair.start()
+            self.assertFalse(pair.is_ready)
 
         def read():
             wrist._running = False

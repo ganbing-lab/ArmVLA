@@ -92,7 +92,7 @@ class Camera:
             return False
         self.measured_fps, stable = modes.measure(
             [ts for ts, _ in samples], start, end, self.cfg.fps)
-        return stable if self.cfg.auto_resolution else self.measured_fps > 0
+        return stable
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -366,8 +366,11 @@ class DualCamera:
         self.detect(auto_only=True)
         pairs = modes.combinations(cameras)
         last_error = ''
+        blocked = set()
         for i, pair in enumerate(pairs, 1):
             self._check_cancel()
+            if pair[0] in blocked:
+                continue
             for cam, (width, height) in zip(cameras, pair):
                 cam.cfg.width, cam.cfg.height = width, height
             sizes = ' / '.join(f'{w}×{h}' for w, h in pair)
@@ -375,12 +378,20 @@ class DualCamera:
             try:
                 if self._test_pair():
                     return
-                last_error = ' / '.join(f'{cam.measured_fps:.1f}' for cam in cameras)
+                last_error = ' / '.join(
+                    f'{cam.measured_fps:.1f} FPS（目标 {cam.cfg.fps}）'
+                    if cam.measured_fps else '无有效画面或尺寸不符' for cam in cameras)
+            except modes.CameraOpenError as error:
+                if error.device_id == self.chest.cfg.device_id:
+                    raise
+                # 第二路尚未设置尺寸即打开失败。释放两路，换第一路的档位再试。
+                blocked.add(pair[0])
+                last_error = str(error)
             except cv2.error as error:
                 last_error = str(error)
             self.stop()
-        raise RuntimeError(f'没有满足要求的双路组合，最后测试 {sizes}：{last_error} FPS。'
-                           '请检查设备或手动选择分辨率。')
+        raise RuntimeError(f'没有满足要求的双路组合，最后测试 {sizes}：{last_error}。'
+                           '请检查设备或手动选择较低分辨率。')
 
     def stop(self):
         try:
