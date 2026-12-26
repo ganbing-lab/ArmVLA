@@ -1,3 +1,4 @@
+# 可选旧版 LingBot 适配草案，未通过训练加载验证。
 # Lingbot VLA 机器人配置
 # 单臂6DOF + 夹爪，2相机
 # 文件名必须与训练配置中的 data.data_name 一致
@@ -32,6 +33,6 @@ actions:
 
 images:
   - observation.images.camera_chest:
-      origin_keys: observation.images.camera_chest
+      origin_keys: observation.images.chest
   - observation.images.camera_wrist:
-      origin_keys: observation.images.camera_wrist
+      origin_keys: observation.images.wrist

@@ -1,12 +1,14 @@
-# 背负式单臂机械臂 × Lingbot VLA 训练系统
+# ORCA Arm 机器人学习框架
 
-## 项目背景
+自研硬件与采集系统负责记录可复用的 RAW v2 示教。独立转换环境在本地生成并验证 LeRobotDataset v3.0。后续策略共享这一数据接口，优先接入 ACT、SmolVLA 和 X-VLA。
 
-本项目开发一套背负式机械臂的示教采集与VLA训练流水线。硬件为单臂6DOF + 夹爪（共7个Feetech舵机），通过同构双臂示教方案收集训练数据，微调 [Lingbot VLA](https://github.com/Robbyant/lingbot-vla) 预训练模型实现自主操控。
+- [分层架构、独立环境与转换命令](docs/training.md)
+- [数据字段、时间同步和质量门槛](docs/data_format.md)
+- [三条真实轨迹的回读报告](docs/lerobot_validation.md)
 
 **示教方案：** 操控臂（舵机11-17）扭矩关闭，由人手操控；其中11-16号关节一一控制执行臂1-6号，17号作为循环增量旋钮控制7号夹爪开合，每转一圈对应一次夹爪全行程，到达开合限位后继续同向转动不会造成跳变。摄像头安装在执行臂上，录制的是执行臂视角。
 
-**开发环境：** 数据采集在 Windows 端完成，数据转换和模型训练在 Linux 服务器完成。
+**开发环境：** 数据采集在 Windows 端完成，数据转换和官方回读已在 Windows CPU 环境验证，Linux GPU 训练在规划中。
 
 ---
 
@@ -31,18 +33,15 @@ Arm/
 │   ├── config.yaml             # 串口、舵机映射、相机参数配置
 │   └── requirements.txt        # Windows端依赖
 │
-├── train/                      # 【Linux】训练端
+├── train/                      # 独立的机器人学习环境
 │   ├── convert/
-│   │   ├── align.py            # 视频帧 ↔ 关节样本的时间戳最近邻匹配
-│   │   └── to_lerobot.py       # （待写）原始数据 → LeRobot v3.0
-│   ├── configs/
-│   │   ├── robot_config.yaml   # Lingbot机器人配置（关节/相机映射）
-│   │   └── train_config.yaml   # 训练超参配置（基于real_load20000h.yaml修改）
-│   ├── scripts/
-│   │   ├── compute_norm.sh     # （计划）计算归一化统计量
-│   │   └── train.sh            # （计划）启动训练
-│   └── tests/
-│       └── test_align.py       # 时间戳对齐测试
+│   │   ├── align.py            # 执行臂回读和未来一步指令对齐
+│   │   ├── raw.py              # RAW v2 预检、视频解码与分段
+│   │   ├── to_lerobot.py       # 官方 API 本地导出
+│   │   └── validate.py         # 官方回读和逐行核验
+│   ├── configs/                # 可选 LingBot 适配草案
+│   ├── requirements*.txt       # 独立的转换依赖和平台版本
+│   └── tests/                  # 时间同步、异常输入和官方往返测试
 │
 ├── deploy/                     # 【Linux→Windows】部署与推理
 │   └── run_policy.py           # （计划）加载checkpoint，推理→发送关节角度给执行臂
@@ -51,6 +50,9 @@ Arm/
 │   ├── raw/                    # Windows采集的原始数据
 │   │   └── episode_YYYYMMDD_NNN/
 │   │       ├── joints.csv      # 执行臂实际角度时序（含采样时间戳）
+│   │       ├── motion.csv      # 实际发送指令和操控臂输入
+│   │       ├── config.json     # 配置快照
+│   │       ├── quality.json    # 采集质量
 │   │       ├── chest.mp4       # 胸口全景视频
 │   │       ├── wrist.mp4       # 腕部视角视频
 │   │       ├── chest_frames.csv  # 胸口视频逐帧时间戳
@@ -61,7 +63,7 @@ Arm/
 ├── docs/
 │   ├── hardware.md             # 硬件接线与舵机编号说明
 │   ├── data_format.md          # 数据格式详细说明
-│   └── training.md             # Linux端训练流程
+│   └── training.md             # 分层架构、环境与模型路线
 │
 └── README.md                   # 本文件
 ```
@@ -141,41 +143,9 @@ wrist_frames.csv    frame_index,timestamp     # 与 wrist.mp4 帧顺序一一对
 }
 ```
 
-转换为 LeRobot v3.0 后的配置见 `train/configs/robot_config.yaml`。
+## 开发进度
 
----
-
-## 开发路线图
-
-```
-Phase 1 ── 采集系统（代码完成，待实机联调）
-  [x] 项目结构与文档
-  [x] servo.py：舵机读写封装
-  [x] mirror.py：操控臂→执行臂实时镜像 + 实际位置回读
-  [x] camera.py：双相机采集 + 逐帧时间戳
-  [x] recorder.py：episode录制与存储（实际角度）
-  [x] config.yaml：硬件配置文件
-  [x] app.py：采集控制界面
-  [x] tests/：无硬件单元测试
-  [ ] 实机联调（串口/舵机方向与零位/相机设备号）
-
-Phase 2 ── 数据转换
-  [x] align.py：视频帧 ↔ 关节样本时间戳匹配
-  [x] robot_config.yaml：Lingbot机器人配置
-  [ ] to_lerobot.py：raw → LeRobot v3.0
-  [ ] 验证数据格式可被Lingbot正确加载
-
-Phase 3 ── 模型训练
-  [ ] 计算归一化统计量
-  [ ] 微调Lingbot VLA-4B
-  [ ] 评估checkpoint质量
-
-Phase 4 ── 部署闭环
-  [ ] run_policy.py：推理→控制
-  [ ] 实机测试与迭代
-```
-
----
+已实现控制、标定、遥操作、双摄采集、质量检查和单臂数据转换回读。后续实现通用训练、离线与闭环评估、本地和远程推理以及部署安全控制。旧版 LingBot 配置仅保留作模型适配参考。
 
 ## 快速开始
 
@@ -218,25 +188,14 @@ cd E:\ORCA\Arm
 .venv\Scripts\python -m unittest discover -s train/tests -t train/tests -v
 ```
 
-**转换数据（Linux）**
+**数据转换与验证**
+
+在[独立环境](docs/training.md)中，从仓库根目录执行以下命令。输出目录必须尚不存在。
 
 ```bash
-cd train
-# 计划接口，尚未实现
-python convert/to_lerobot.py --input ../dataset/raw --output ../dataset/lerobot
+python -m train.convert.to_lerobot --input dataset/raw --dry-run
+python -m train.convert.to_lerobot --input dataset/raw --output dataset/lerobot
+python -m train.convert.validate --input dataset/raw --dataset dataset/lerobot
 ```
 
-**训练（Linux）**
-
-```bash
-# 计划接口，尚未实现
-bash scripts/train.sh
-```
-
----
-
-## 依赖
-
-采集端（Windows）：`pyserial`、`opencv-python`、`numpy`
-
-训练端（Linux）：参考 [Lingbot VLA 安装文档](https://github.com/Robbyant/lingbot-vla)，Python 3.12、PyTorch 2.8、CUDA 12.8
+根项目的 `uv sync` 只安装采集依赖。完整往返测试需要独立环境。
