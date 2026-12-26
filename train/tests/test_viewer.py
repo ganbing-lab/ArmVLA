@@ -1,0 +1,201 @@
+"""End-to-end fixtures for the local review tool. Never touch a real label file."""
+import csv
+import hashlib
+import json
+import tempfile
+import threading
+import unittest
+from io import BytesIO
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from collect.timestamps import DEFAULT_NAMES
+
+try:
+    import av
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from PIL import Image
+except ModuleNotFoundError:
+    av = None
+else:
+    from train.viewer.__main__ import Labels, Viewer
+    from train.viewer.data import load
+
+
+def write(path, obj):
+    path.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf8")
+
+
+def table(path, rows):
+    with path.open("w", newline="", encoding="utf8") as f:
+        csv.writer(f).writerows(rows)
+
+
+def movie(path, count, channel):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with av.open(str(path), "w") as out:
+        stream = out.add_stream("mpeg4", rate=20)
+        stream.width = stream.height = 32
+        for i in range(count):
+            pixels = np.zeros((32, 32, 3), dtype="uint8")
+            pixels[:, :, channel] = 80 + i * 15
+            out.mux(stream.encode(av.VideoFrame.from_ndarray(pixels, format="rgb24")))
+        out.mux(stream.encode())
+
+
+def parquet(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    t = pa.Table.from_pylist(rows)
+    for col in ("observation.state", "action"):
+        if col in t.column_names:
+            t = t.set_column(t.column_names.index(col), col, t[col].cast(pa.list_(pa.float32(), 7)))
+    pq.write_table(t, path)
+
+
+@unittest.skipUnless(av, "Install train/viewer/requirements.txt for viewer integration tests")
+class ViewerTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.raw, self.ds, self.labels = root / "raw", root / "ds", root / "labels.json"
+        self.ep = self.raw / "episode_001"
+        self.ep.mkdir(parents=True)
+        self.times = [i / 20 + .002 for i in range(9)]
+        self.state = [[i / 100] * 7 for i in range(9)]
+        self.target = [[i / 100 + .5] * 7 for i in range(9)]
+        table(self.ep / "joints.csv", [["timestamp", *DEFAULT_NAMES]] + [
+            [t, *s] for t, s in zip(self.times, self.state)])
+        table(self.ep / "motion.csv", [
+            ["timestamp", "command_timestamp", *["command_" + n for n in DEFAULT_NAMES],
+             "controller_timestamp", "controller_1"]] + [
+            [t, t-.001, *a, t-.0015, 0] for t, a in zip(self.times, self.target)])
+        write(self.ep / "quality.json", dict(valid=True, duration_sec=.41, training_rows=7, errors=[]))
+
+    def prepare(self, cams=("chest", "wrist"), shift=1, segment=0):
+        config = self.ep / "config.json"
+        write(config, dict(cameras={c: dict(width=32, height=32, fps=20) for c in cams}))
+        sha = hashlib.sha256(config.read_bytes()).hexdigest()
+        task = "夹起螺丝刀"
+        write(self.ep / "meta.json", dict(episode_id=self.ep.name, schema_version=2, cameras=cams,
+              duration_sec=.402, motion_file="motion.csv",
+              timestamp_files={c: f"{c}_frames.csv" for c in cams},
+              language=task, joint_sample_source="encoder", training_candidate=True, num_frames=9,
+              fps=20, frame_counts={c: 9 for c in cams}, config_sha256=sha))
+        self.ds.mkdir(exist_ok=True)
+        features = {name: dict(names=DEFAULT_NAMES, dtype="float32", shape=[7])
+                    for name in ("observation.state", "action")}
+        ep = dict(episode_index=0, length=7, dataset_from_index=0, dataset_to_index=7,
+                  **{"data/chunk_index": 0, "data/file_index": 0})
+        for j, c in enumerate(cams):
+            table(self.ep / (c + "_frames.csv"), [["frame_index", "timestamp"],
+                  *enumerate(t + .0001*j for t in self.times)])
+            movie(self.ep / (c + ".mp4"), 9, j)
+            key = "observation.images." + c
+            features[key] = dict(dtype="video", shape=[32, 32, 3])
+            prefix = "videos/" + key
+            for k, v in dict(chunk_index=0, file_index=0, from_timestamp=0, to_timestamp=.35).items():
+                ep[prefix + "/" + k] = v
+            movie(self.ds / prefix / "0.mp4", 7, j)
+        start = self.times[0] + .0001*(len(cams)-1)
+        write(self.ds / "orca.json", dict(fps=20, total_frames=7, episodes=[dict(
+            episode_index=0, frames=7, source=self.ep.name, task=task, config_sha256=sha,
+            segment=segment, outcome="unknown", grid_start=start, grid_end=start+.3)]))
+        parquet(self.ds / "meta/episodes/0/0.parquet", [ep])
+        parquet(self.ds / "meta/tasks.parquet", [dict(task=task, task_index=0)])
+        parquet(self.ds / "data/0/0.parquet", [
+            dict(index=i, episode_index=0, frame_index=i, timestamp=i/20, task_index=0,
+                 action=self.target[i+shift], **{"observation.state": self.state[i]}) for i in range(7)])
+        write(self.ds / "meta/info.json", dict(codebase_version="v3.0", fps=20, total_episodes=1,
+              total_tasks=1, total_frames=7, features=features, data_path="data/{chunk_index}/{file_index}.parquet",
+              video_path="videos/{video_key}/{file_index}.mp4"))
+
+    def test_dynamic_views_and_seeking(self):
+        for count in (1, 2, 3):
+            cams = ["front", "wrist", "侧面"][:count]
+            self.prepare(cams)
+            with self.subTest(count=count), Viewer(0, self.raw, self.ds, self.labels) as server:
+                clip, = server.clips
+                self.assertEqual(clip.errors, [])
+                self.assertEqual(clip.series["cameras"], cams)
+                self.assertEqual(clip.series["action"], self.target[1:8])
+                self.assertEqual(clip.series["state"], self.state[:7])
+                for (_, c), (path, indices) in clip.media.items():
+                    for n in (0, 6, 2, 3, 3):
+                        pixel = Image.open(BytesIO(server.videos[path].preview(indices[n]))).getpixel((1, 1))
+                        self.assertAlmostEqual(pixel[cams.index(c)], 80+n*15, delta=6)
+            self.assertFalse(self.labels.exists())
+
+    def test_raw_cycle_and_failed_qualification(self):
+        self.prepare()
+        write(self.ep / "quality.json", dict(valid=False, duration_sec=.41))
+        clip, = load(self.raw)
+        self.assertEqual(clip.series["action"], self.target)
+        self.assertIn("采集质检未通过", clip.errors)
+        self.assertEqual(clip.outcome, "unknown")
+
+    def test_bad_motion_and_missing_video(self):
+        self.prepare()
+        (self.ep / "chest.mp4").unlink()
+        self.assertIn("chest.mp4", str(load(self.raw)[0].errors))
+        table(self.ep / "motion.csv", [["broken"]])
+        self.assertIn("motion.csv", str(load(self.raw)[0].errors))
+
+    def test_bad_video_and_camera_time(self):
+        self.prepare()
+        (self.ep / "wrist.mp4").write_bytes(b"corrupt")
+        with Viewer(0, self.raw, self.ds, self.labels) as server:
+            self.assertIn("解码失败", str(server.clips[0].errors))
+        table(self.ep / "wrist_frames.csv", [["frame_index", "timestamp"], [0, .1], [1, .1]])
+        self.assertIn("时间戳", str(load(self.raw)[0].errors))
+
+    def test_stale_quality_report(self):
+        self.prepare()
+        write(self.ep / "quality.json", dict(valid=True, duration_sec=.41, training_rows=9))
+        self.assertIn("采集质检样本数不符", load(self.raw, self.ds)[0].errors)
+
+    def test_action_shift_and_bad_segment(self):
+        self.prepare(shift=0)
+        self.assertIn("action 与 RAW 不一致", load(self.raw, self.ds)[0].errors)
+        self.prepare(segment=-1)
+        self.assertTrue(load(self.raw, self.ds)[0].errors)
+
+    def test_local_labels_and_concurrent_edits(self):
+        self.prepare()
+        def snapshot():
+            return {p: hashlib.sha256(p.read_bytes()).digest() for root in (self.raw, self.ds)
+                    for p in root.rglob("*") if p.is_file()}
+
+        before = snapshot()
+        with self.assertRaises(ValueError):
+            Viewer(0, self.raw, self.ds, self.raw / "unsafe.json")
+        with Viewer(0, self.raw, self.ds, self.labels) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            url = "http://" + server.host
+            try:
+                def save(value, updated=None, origin=url):
+                    payload = json.dumps(dict(outcome=value, updated=updated)).encode()
+                    headers = {"Origin": origin, "Content-Type": "application/json"}
+                    with urlopen(Request(url + "/api/label/0", payload, headers), timeout=5) as response:
+                        return json.load(response)["updated"]
+
+                with urlopen(url+"/api/catalog", timeout=5) as response:
+                    self.assertEqual(json.load(response)["clips"][0]["task"], "夹起螺丝刀")
+                with urlopen(url+"/api/frame/0/lr/1/6", timeout=5) as response:
+                    self.assertEqual(response.headers["Content-Type"], "image/jpeg")
+                with self.assertRaises(HTTPError):
+                    save("success", origin="http://other.invalid")
+                v = save("success")
+                with self.assertRaises(HTTPError):
+                    save("failure")
+                for expected in ("failure", "unknown"):
+                    v = save(expected, v)
+                    self.assertEqual(Labels(self.labels, self.raw).get(server.clips[0])["outcome"], expected)
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(snapshot(), before)

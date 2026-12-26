@@ -1,0 +1,616 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+const fmt = (v, n = 4) => Number(v).toFixed(n);
+const paths = {
+  database: "M4 5a8 3 0 1 0 16 0 8 3 0 1 0-16 0v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0",
+  keys: "M2 5H22V19H2ZM6 9h.2M10 9h.2M14 9h.2M18 9h.2M6 12h.2M10 12h.2M14 12h.2M18 12h.2M8 15h8",
+  shield: "M12 2l8 3v6q0 7-8 11-8-4-8-11V5ZM8 12l3 3 5-6",
+  search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6",
+  check: "M4 12l5 5L20 6",
+  minus: "M6 12h12",
+  x: "M6 6l12 12M18 6L6 18",
+  split: "M3 4h18v16H3ZM12 4v16",
+  video: "M3 6h12v12H3ZM15 10l6-3v10l-6-3",
+  wave: "M2 12h5l3-9 4 18 3-9h5",
+  table: "M3 4h18v16H3ZM3 10h18M3 15h18M10 4v16",
+  prev: "M6 5v14M18 5L8 12l10 7Z",
+  next: "M18 5v14M6 5l10 7-10 7Z",
+  play: "M7 4l12 8-12 8Z",
+  pause: "M6 5h4v14H6ZM14 5h4v14h-4Z",
+};
+function icon(name) {
+  return (
+    '<svg viewBox="0 0 24 24" fill="' +
+    (["prev", "next", "play", "pause"].includes(name) ? "currentColor" : "none") +
+    '" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="' +
+    paths[name] +
+    '"/></svg>'
+  );
+}
+document.querySelectorAll("[data-icon]").forEach((el) => (el.innerHTML = icon(el.dataset.icon)));
+const el = (tag, text, cls) => {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+};
+async function request(url, options) {
+  const response = await fetch(url, options);
+  if (!response.ok)
+    throw Error((await response.json().catch(() => ({}))).error || "请求失败 " + response.status);
+  return response;
+}
+const get = async (url, opts) => (await request(url, opts)).json();
+let hideToast;
+function notify(text, good = false) {
+  clearTimeout(hideToast);
+  $("toast").textContent = text;
+  $("toast").className = good ? "success" : "";
+  $("toast").hidden = false;
+  hideToast = setTimeout(() => ($("toast").hidden = true), 3500);
+}
+const outcomes = { unknown: "未标注", success: "成功", failure: "失败" };
+const cameraTitle = (c) => (c === "chest" ? "胸口" : c === "wrist" ? "腕部" : c);
+const part = (data, i) =>
+  data.clips.filter((x) => x.source === data.clips[i].source).length > 1
+    ? " · 片段 " + (data.clips[i].segment + 1)
+    : "";
+const pad = (n) => String(n).padStart(2, "0");
+function stamp(seconds) {
+  const ticks = Math.round(seconds * 100);
+  return pad(Math.floor(ticks / 6000)) + ":" + pad(Math.floor(ticks / 100) % 60) + "." + pad(ticks % 100);
+}
+let catalog,
+  data,
+  episode = -1,
+  mode = "lr",
+  pos = 0,
+  wanted = 0,
+  playing = false;
+let generation = 0,
+  activeRequest,
+  feeds = [],
+  plots = [],
+  focus = -1,
+  saving = false;
+const current = () => catalog.clips[episode];
+function list() {
+  const clips = catalog.clips;
+  const query = $("search").value.trim().toLowerCase(),
+    filter = $("filter").value;
+  const unique = new Map(clips.map((c) => [c.source, c.label.outcome]));
+  const done = [...unique.values()].filter((x) => x !== "unknown").length;
+  $("progress").textContent = done + " / " + unique.size;
+  $("track").firstElementChild.style.width = (100 * done) / unique.size + "%";
+  $("summary").textContent =
+    unique.size + " 条源轨迹 · " + clips.reduce((n, c) => n + c.count, 0).toLocaleString() + " 帧";
+  $("total").textContent = clips.length;
+  $("clips").replaceChildren();
+  clips.forEach((c, i) => {
+    if ((filter && filter !== c.label.outcome) || !(c.source + c.task).toLowerCase().includes(query)) return;
+    const btn = el("button", null, i === episode ? "active" : "");
+    btn.onclick = () => select(i);
+    btn.title = c.source + part(catalog, i);
+    const img = el("img");
+    img.alt = "";
+    img.loading = "lazy";
+    if (c.count) img.src = "/api/frame/" + i + "/raw/0/0";
+    const info = el("div");
+    info.append(
+      el("small", "#" + c.source.split("_").at(-1) + part(catalog, i)),
+      el("strong", c.task || c.source),
+    );
+    const footer = el("span");
+    footer.append(
+      el("span", c.errors.length ? "质检异常" : c.count + " 帧", c.errors.length ? "failure" : ""),
+      el("span", outcomes[c.label.outcome], "outcome " + c.label.outcome),
+    );
+    btn.append(img, info, footer);
+    $("clips").append(btn);
+  });
+  if (!$("clips").children.length) $("clips").append(el("small", "没有符合条件的轨迹"));
+}
+function labels() {
+  $("labels").hidden = false;
+  document.querySelectorAll("[data-label]").forEach((btn) => {
+    const active = btn.dataset.label === current().label.outcome;
+    btn.classList.toggle("active", active);
+    btn.classList.toggle("success", active && btn.dataset.label === "success");
+    btn.classList.toggle("failure", active && btn.dataset.label === "failure");
+    btn.setAttribute("aria-pressed", active);
+    btn.disabled = saving || !data;
+  });
+}
+async function save(outcome) {
+  if (saving || !data || current().label.outcome === outcome) return;
+  pause();
+  const c = current();
+  saving = true;
+  labels();
+  try {
+    const record = await get("/api/label/" + episode, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ outcome, updated: c.label.updated }),
+    });
+    for (const clip of catalog.clips) if (clip.source === c.source) clip.label = record;
+    list();
+    notify(c.source + " 已保存 · " + outcomes[outcome], true);
+  } catch (err) {
+    notify(err.message);
+  } finally {
+    saving = false;
+    labels();
+  }
+}
+function clearRequests() {
+  generation++;
+  activeRequest?.abort();
+  activeRequest = null;
+  pause();
+}
+async function select(i) {
+  clearRequests();
+  const token = generation;
+  episode = i;
+  data = null;
+  pos = wanted = 0;
+  focus = -1;
+  const c = current();
+  $("source").textContent = c.source + part(catalog, i);
+  $("task").textContent = c.task || "无法读取轨迹";
+  $("qstatus").textContent = c.errors.length ? "异常" : "通过";
+  $("qstatus").className = c.errors.length ? "failure" : "";
+  $("problem").hidden = !c.errors.length;
+  $("problem").textContent = c.errors.join(" · ");
+  $("player").hidden = $("plots").hidden = true;
+  $("quality").disabled = true;
+  list();
+  labels();
+  if (!c.count) {
+    $("quality").disabled = false;
+    return;
+  }
+  try {
+    const series = await get("/api/clip/" + i);
+    if (generation !== token) return;
+    data = series;
+    $("player").hidden = $("plots").hidden = false;
+    $("scrub").max = data.time.length - 1;
+    $("scrub").value = 0;
+    $("frame").textContent = "";
+    $("clock").textContent = "读取中…";
+    $("sync").textContent = data.cameras.length + " 路 · " + (data.fps ? data.fps + " Hz" : "原始周期");
+    $("modes").hidden = !catalog.paired;
+    $("camera").replaceChildren(
+      new Option("全部视角", ""),
+      ...data.cameras.map((c, j) => new Option(cameraTitle(c), j)),
+    );
+    $("camera").hidden = data.cameras.length === 1;
+    labels();
+    buildPlots();
+    buildFeeds();
+    $("quality").disabled = false;
+  } catch (err) {
+    notify(err.message);
+  }
+}
+function buildFeeds() {
+  clearRequests();
+  $("feeds").replaceChildren();
+  feeds = [];
+  document.querySelectorAll("[data-mode]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.mode === mode);
+    b.setAttribute("aria-pressed", b.dataset.mode === mode);
+  });
+  data.cameras.forEach((c, j) => {
+    if ($("camera").value !== "" && j !== Number($("camera").value)) return;
+    for (const kind of mode === "both" ? ["raw", "lr"] : [mode]) {
+      const figure = el("figure"),
+        canvas = el("canvas"),
+        badge = el("span", "", "stamp");
+      const source = kind === "lr" ? "LeRobot" : "RAW";
+      const caption = el("figcaption", cameraTitle(c) + " · " + source);
+      figure.append(canvas, caption, badge);
+      $("feeds").append(figure);
+      feeds.push({ j, c, kind, canvas, badge });
+    }
+  });
+  const columns = mode === "both" ? 2 : Math.min(3, feeds.length);
+  $("feeds").classList.toggle("compare", mode === "both" && feeds.length > 2);
+  $("feeds").style.setProperty("--cols", columns);
+  if (feeds.length === 2 && mode !== "both") {
+    $("feeds").style.gridTemplateColumns = feeds
+      .map((f) => {
+        const [w, h] = data.shape[f.c];
+        return w / h + "fr";
+      })
+      .join(" ");
+  } else $("feeds").style.gridTemplateColumns = "";
+  render();
+  seek(pos);
+}
+async function drawFrame(n) {
+  const token = generation;
+  const controller = (activeRequest = new AbortController());
+  const group = feeds;
+  let images = [];
+  try {
+    const response = await Promise.all(
+      group.map((f) =>
+        request("/api/frame/" + [episode, f.kind, f.j, n].join("/"), { signal: controller.signal }).then(
+          (r) => r.blob(),
+        ),
+      ),
+    );
+    images = await Promise.all(response.map((b) => createImageBitmap(b)));
+    if (token !== generation || (!playing && n !== wanted && n !== pos)) return;
+    group.forEach(({ canvas, c, kind, badge }, k) => {
+      const img = images[k];
+      if (canvas.width !== img.width || canvas.height !== img.height) {
+        canvas.width = img.width;
+        canvas.height = img.height;
+      }
+      canvas.getContext("2d").drawImage(img, 0, 0);
+      badge.textContent =
+        kind === "raw"
+          ? "#" + data.frames[c][n] + " · " + fmt(data.camera_time[c][n], 3) + " s"
+          : "#" + n + " · " + fmt(data.time[n], 3) + " s";
+    });
+    pos = n;
+    render();
+  } catch (err) {
+    if (token === generation) {
+      pause();
+      wanted = pos;
+      $("scrub").value = pos;
+      notify("画面读取失败 · " + err.message);
+    }
+  } finally {
+    images.forEach((im) => im.close());
+    if (token === generation) {
+      activeRequest = null;
+      if (n !== wanted && pos !== wanted) drawFrame(wanted);
+    }
+  }
+}
+function seek(n) {
+  if (!data) return;
+  wanted = Math.min(data.time.length - 1, Math.max(0, Math.round(n)));
+  if (!activeRequest) drawFrame(wanted);
+}
+let animation;
+function pause() {
+  if (playing) wanted = pos;
+  cancelAnimationFrame(animation);
+  playing = false;
+  $("play").innerHTML = icon("play");
+  $("play").setAttribute("aria-label", "播放");
+}
+function toggle() {
+  if (!data) return;
+  if (playing) {
+    pause();
+    return;
+  }
+  const begin = pos === data.time.length - 1 ? 0 : pos;
+  const start = performance.now();
+  playing = true;
+  $("play").innerHTML = icon("pause");
+  $("play").setAttribute("aria-label", "暂停");
+  let next = begin;
+  function tick(now) {
+    if (!playing) return;
+    const seconds = data.time[begin] + ((now - start) / 1000) * Number($("speed").value);
+    while (next + 1 < data.time.length && data.time[next + 1] <= seconds) next++;
+    if (wanted !== next) seek(next);
+    if (next === data.time.length - 1 && pos === next && !activeRequest) {
+      pause();
+      return;
+    }
+    animation = requestAnimationFrame(tick);
+  }
+  animation = requestAnimationFrame(tick);
+}
+function buildPlots() {
+  plots = [];
+  $("plotRows").replaceChildren();
+  data.names.forEach((name, j) => {
+    if (focus !== -1 && focus !== j) return;
+    const row = el("div", null, "plot" + (focus === j ? " focus" : ""));
+    const btn = el("button", focus === j ? "‹ " + name : name === "gripper" ? "夹爪" : name.toUpperCase());
+    btn.title = focus === j ? "显示所有关节" : "展开 " + name;
+    btn.onclick = () => {
+      focus = focus === j ? -1 : j;
+      buildPlots();
+      render();
+    };
+    const canvas = el("canvas");
+    function slide(ev) {
+      pause();
+      const box = canvas.getBoundingClientRect();
+      const t = ((ev.clientX - box.left) / box.width) * data.time.at(-1);
+      let n = data.time.findIndex((v) => v >= t);
+      if (n < 0) n = data.time.length - 1;
+      if (n && t - data.time[n - 1] < data.time[n] - t) n--;
+      seek(n);
+    }
+    canvas.onpointerdown = (e) => {
+      canvas.setPointerCapture(e.pointerId);
+      slide(e);
+    };
+    canvas.onpointermove = (e) => {
+      if (canvas.hasPointerCapture(e.pointerId)) slide(e);
+    };
+    const a = el("span"),
+      b = el("span"),
+      nums = el("div");
+    nums.append(a, b);
+    row.append(btn, canvas, nums);
+    $("plotRows").append(row);
+    plots.push({ j, canvas, a, b });
+  });
+  $("ticks").replaceChildren(
+    ...Array.from({ length: 6 }, (_, i) => el("span", fmt((i * data.time.at(-1)) / 5, 1) + "s")),
+  );
+}
+function trace(plot) {
+  const { j, canvas, a, b } = plot,
+    ratio = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth,
+    h = canvas.clientHeight;
+  const sets = mode === "lr" ? [data.lr_state, data.lr_action] : [data.state, data.action];
+  a.textContent = fmt(sets[0][pos][j], 3);
+  b.textContent = fmt(sets[1][pos][j], 3);
+  const duration = data.time.at(-1) || 1;
+  const x = (n) => (data.time[n] / duration) * (w - 2) + 1;
+  const key = [w, h, ratio, mode].join("/");
+  if (key !== plot.key) {
+    canvas.width = w * ratio;
+    canvas.height = h * ratio;
+    const base = (plot.base = document.createElement("canvas"));
+    base.width = canvas.width;
+    base.height = canvas.height;
+    const ctx = base.getContext("2d");
+    ctx.scale(ratio, ratio);
+    ctx.strokeStyle = "#2c353f";
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    for (let i = 0; i <= 5; i++) {
+      ctx.moveTo((i * (w - 2)) / 5 + 1, 0);
+      ctx.lineTo((i * (w - 2)) / 5 + 1, h);
+    }
+    ctx.moveTo(0, h - 0.5);
+    ctx.lineTo(w, h - 0.5);
+    ctx.stroke();
+    const lines = mode === "both" ? [...sets, data.lr_state, data.lr_action] : sets;
+    let lo = Infinity,
+      hi = -Infinity;
+    for (const line of lines)
+      for (const point of line) {
+        lo = Math.min(lo, point[j]);
+        hi = Math.max(hi, point[j]);
+      }
+    const span = Math.max(hi - lo, 0.01);
+    const y = (v) => h / 2 - ((v - (hi + lo) / 2) / span) * (h - 7);
+    if (focus === j) {
+      ctx.fillStyle = "#96a2b1";
+      ctx.font = "12px Consolas, monospace";
+      for (let i = 0; i <= 4; i++) {
+        const val = lo + ((hi - lo) * i) / 4;
+        ctx.fillText(fmt(val, 3), 4, Math.max(12, y(val)));
+      }
+    }
+    lines.forEach((points, l) => {
+      ctx.beginPath();
+      ctx.strokeStyle = ["#53dfc3", "#ffb460", "#81adff", "#ee93d5"][l];
+      ctx.lineWidth = l > 1 ? 1 : 1.55;
+      ctx.setLineDash(l > 1 ? [1, 5] : l === 1 ? [5, 3] : []);
+      points.forEach((p, n) => {
+        if (n === 0 || (data.time[n] - data.time[n - 1] > data.gap_limit && !data.fps))
+          ctx.moveTo(x(n), y(p[j]));
+        else ctx.lineTo(x(n), y(p[j]));
+      });
+      ctx.stroke();
+    });
+    plot.key = key;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(plot.base, 0, 0);
+  ctx.fillStyle = "#f6faffd9";
+  ctx.fillRect(Math.round(x(pos) * ratio), 0, 1.5 * ratio, canvas.height);
+}
+function render() {
+  if (!data) return;
+  $("clock").innerHTML = "<b>" + stamp(data.time[pos]) + "</b> / " + stamp(data.time.at(-1));
+  $("frame").textContent = pos + 1 + " / " + data.time.length;
+  $("scrub").value = pos;
+  $("delay").textContent =
+    (data.fps ? "未来一步" : "同周期") +
+    " · 指令相对反馈 " +
+    fmt((data.command[pos] - data.feedback[pos]) * 1000, 1) +
+    " ms";
+  plots.forEach(trace);
+}
+function table(headers, rows) {
+  const tbl = el("table");
+  for (const [i, vals] of [headers, ...rows].entries()) {
+    const tr = el("tr");
+    for (const v of vals) tr.append(el(i ? "td" : "th", v));
+    tbl.append(tr);
+  }
+  return tbl;
+}
+function modal(title, ...nodes) {
+  pause();
+  $("heading").textContent = title;
+  $("details").replaceChildren(...nodes);
+  $("modal").showModal();
+}
+function quality() {
+  const c = current();
+  const nodes = [
+    el("h3", c.errors.length ? "检查异常" : "检查通过", c.errors.length ? "failure" : "success"),
+  ];
+  nodes.push(el("p", c.source + part(catalog, episode)));
+  for (const issue of c.errors) nodes.push(el("p", issue, "failure"));
+  if (data) {
+    nodes.push(
+      table(
+        ["信号", "样本数", "均频 Hz", "最大间隔 ms", "关节覆盖率"],
+        Object.entries(data.streams).map(([name, v]) => [
+          name,
+          v.count,
+          fmt(v.mean_hz, 2),
+          fmt(v.max_gap_sec * 1000, 2),
+          v.coverage == null ? "—" : fmt(v.coverage * 100, 2) + "%",
+        ]),
+      ),
+    );
+    nodes.push(el("p", "启动时检查配置摘要、训练候选资格、关节范围、采样间隔、覆盖率与视频完整解码。"));
+    if (data.fps)
+      nodes.push(
+        el(
+          "p",
+          "已核对 " +
+            c.count +
+            " 个网格点的任务、段边界、状态和未来一步动作。视频检查尺寸、时间与帧数，画面内容请在并排对照中复核。",
+        ),
+      );
+  }
+  nodes.push(
+    el("h3", "任务结果 · " + outcomes[c.label.outcome]),
+    el("p", "标注按源轨迹保存，同源各片段共享。数据质量与任务成败分别判定。"),
+    el("p", "标注文件 · " + catalog.labels),
+  );
+  modal("质量检查", ...nodes);
+}
+function values() {
+  const n = pos;
+  const rows = data.names.map((name, j) => {
+    const s = data.state[n][j],
+      a = data.action[n][j];
+    const result = [name, fmt(s, 6), fmt(a, 6)];
+    if (data.fps) {
+      const ls = data.lr_state[n][j],
+        la = data.lr_action[n][j];
+      result.push(
+        fmt(ls, 6),
+        fmt(la, 6),
+        Math.max(Math.abs(ls - Math.fround(s)), Math.abs(la - Math.fround(a))).toExponential(1),
+      );
+    }
+    return result;
+  });
+  const heads = ["关节", "RAW 状态", "RAW 指令"];
+  if (data.fps) heads.push("LR 状态", "LR 动作", "最大差值");
+  modal(
+    "逐帧数值 · " + (n + 1) + " / " + data.time.length,
+    el(
+      "p",
+      "RAW 时刻 " +
+        fmt(data.grid[n], 6) +
+        " s　编码器 " +
+        fmt(data.feedback[n], 6) +
+        " s　指令 " +
+        fmt(data.command[n], 6) +
+        " s",
+    ),
+    table(heads, rows),
+    el(
+      "p",
+      data.fps
+        ? "单位 rad。最大差值按 float32 比较。并排时实线和虚线为 RAW，蓝色和粉色点线为 LeRobot。"
+        : "单位 rad。指令为本控制周期实际发出的目标。",
+    ),
+    table(
+      ["相机", "RAW 帧索引", "采集时间 s", "相对网格 ms"],
+      data.cameras.map((c) => [
+        c,
+        data.frames[c][n],
+        fmt(data.camera_time[c][n], 6),
+        fmt(1000 * (data.camera_time[c][n] - data.grid[n]), 2),
+      ]),
+    ),
+  );
+}
+$("quality").onclick = quality;
+$("values").onclick = values;
+$("keys").onclick = () =>
+  modal(
+    "快捷键",
+    table(
+      ["操作", "按键"],
+      [
+        ["播放 / 暂停", "空格"],
+        ["逐帧后退 / 前进", "← / →"],
+        ["首帧 / 末帧", "Home / End"],
+        ["关闭对话框", "Esc"],
+      ],
+    ),
+    el("p", "点击关节名可展开单条曲线。点击或拖动曲线可定位到对应画面。"),
+  );
+$("close").onclick = () => $("modal").close();
+$("play").onclick = toggle;
+$("prev").onclick = () => {
+  pause();
+  seek(wanted - 1);
+};
+$("next").onclick = () => {
+  pause();
+  seek(wanted + 1);
+};
+$("scrub").oninput = (e) => {
+  pause();
+  seek(+e.target.value);
+};
+$("speed").onchange = () => {
+  if (playing) {
+    pause();
+    toggle();
+  }
+};
+$("camera").onchange = buildFeeds;
+$("search").oninput = $("filter").onchange = list;
+document.querySelectorAll("[data-mode]").forEach(
+  (btn) =>
+    (btn.onclick = () => {
+      mode = btn.dataset.mode;
+      buildFeeds();
+    }),
+);
+document.querySelectorAll("[data-label]").forEach((btn) => (btn.onclick = () => save(btn.dataset.label)));
+document.addEventListener("keydown", (e) => {
+  if (
+    !data ||
+    $("modal").open ||
+    e.altKey ||
+    e.ctrlKey ||
+    e.metaKey ||
+    e.target.matches("select,input[type=text],#search")
+  )
+    return;
+  if (e.code === "Space") toggle();
+  else if (e.key === "ArrowLeft") $("prev").click();
+  else if (e.key === "ArrowRight") $("next").click();
+  else if (e.key === "Home" || e.key === "End") {
+    pause();
+    seek(e.key === "Home" ? 0 : data.time.length - 1);
+  } else return;
+  e.preventDefault();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) pause();
+});
+window.addEventListener("resize", render);
+get("/api/catalog")
+  .then((result) => {
+    catalog = result;
+    $("dataset").textContent = catalog.name;
+    if (!catalog.paired) mode = "raw";
+    select(0);
+  })
+  .catch((err) => {
+    $("task").textContent = "加载失败 · " + err.message;
+  });

@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ORCA Arm · 轨迹验收</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg viewBox="0 0 40 32" width="36" height="30" aria-hidden="true">
+          <path
+            d="M1 24Q4 9 19 7C18 4 16 3 14 1Q26 1 28 11L34 13 40 9 38 17 40 23 33 20C21 32 11 19 1 24Z"
+            fill="currentColor"
+          />
+          <path d="M10 17Q16 9 21 13Q18 18 10 17" fill="#101519" />
+        </svg>
+        ORCA <span>Arm</span>
+      </div>
+      <div class="crumb"><i data-icon="database"></i><span id="dataset"></span><b>/</b>轨迹验收</div>
+      <button id="keys" class="quiet" title="快捷键"><i data-icon="keys"></i><span>快捷键</span></button>
+      <button id="quality" disabled><i data-icon="shield"></i>质量检查<span id="qstatus"></span></button>
+    </header>
+    <div id="layout">
+      <aside>
+        <div class="asideTitle">
+          <h2>轨迹列表</h2>
+          <span id="total"></span>
+        </div>
+        <div class="filters">
+          <label
+            ><i data-icon="search"></i
+            ><input id="search" placeholder="搜索指令或编号" aria-label="搜索指令或编号"
+          /></label>
+          <select id="filter" aria-label="按结果筛选">
+            <option value="">全部结果</option>
+            <option value="unknown">未标注</option>
+            <option value="success">成功</option>
+            <option value="failure">失败</option>
+          </select>
+        </div>
+        <nav id="clips"></nav>
+        <div class="progress">
+          <div><span>标注进度</span><strong id="progress"></strong></div>
+          <div id="track"><div></div></div>
+          <small id="summary"></small>
+        </div>
+      </aside>
+      <main>
+        <div class="title">
+          <div>
+            <small id="source"></small>
+            <h1 id="task">正在加载轨迹…</h1>
+          </div>
+          <div id="labels" hidden role="group" aria-label="任务结果">
+            <span>任务结果</span>
+            <div class="switch">
+              <button data-label="unknown"><i data-icon="minus"></i>未标注</button>
+              <button data-label="success"><i data-icon="check"></i>成功</button>
+              <button data-label="failure"><i data-icon="x"></i>失败</button>
+            </div>
+          </div>
+        </div>
+        <div id="problem" hidden></div>
+        <section id="player" hidden>
+          <div class="bar">
+            <h2><i data-icon="video"></i>同步回放</h2>
+            <small id="sync"></small>
+            <div class="switch" id="modes">
+              <button data-mode="lr">LeRobot</button><button data-mode="raw">RAW</button
+              ><button data-mode="both"><i data-icon="split"></i>并排对照</button>
+            </div>
+            <select id="camera" aria-label="选择相机"></select>
+          </div>
+          <div id="feeds"></div>
+          <div class="transport">
+            <button id="prev" title="上一帧 (←)" aria-label="上一帧"><i data-icon="prev"></i></button>
+            <button id="play" aria-label="播放"></button>
+            <button id="next" title="下一帧 (→)" aria-label="下一帧"><i data-icon="next"></i></button>
+            <div id="clock"></div>
+            <input type="range" id="scrub" step="1" min="0" max="0" value="0" aria-label="回放时间" />
+            <span id="frame"></span>
+            <select id="speed" aria-label="播放速度">
+              <option value="0.25">0.25×</option>
+              <option value="0.5">0.5×</option>
+              <option selected value="1">1×</option>
+              <option value="1.5">1.5×</option>
+              <option value="2">2×</option>
+            </select>
+          </div>
+        </section>
+        <section id="plots" hidden>
+          <div class="bar">
+            <h2><i data-icon="wave"></i>关节曲线 <small>rad</small></h2>
+            <div class="legend"><span>实测状态</span><span>目标动作</span></div>
+            <small id="delay"></small>
+            <button class="quiet" id="values"><i data-icon="table"></i>逐帧数值</button>
+          </div>
+          <div id="plotRows"></div>
+          <div class="axis">
+            <span></span>
+            <div id="ticks"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+    <dialog id="modal">
+      <div class="bar">
+        <h2 id="heading"></h2>
+        <button aria-label="关闭" id="close"><i data-icon="x"></i></button>
+      </div>
+      <div id="details"></div>
+    </dialog>
+    <div id="toast" hidden role="status"></div>
+  </body>
+</html>
