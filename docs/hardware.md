@@ -49,11 +49,15 @@ angle_rad = (encoder_value - zero_position) / 4095 * physical_range_rad
 
 ## 相机
 
-| 相机 | 安装位置 | 分辨率 | FPS |
+| 相机 | 安装位置 | 默认模式 | 目标 FPS |
 |------|---------|--------|-----|
-| camera_chest | 执行臂胸口处，俯视45° | 1280×720 | 30 |
-| camera_wrist | 执行臂腕部前方 | 640×480 | 30 |
+| camera_chest | 执行臂胸口处，俯视45° | 自动 | 30 |
+| camera_wrist | 执行臂腕部前方 | 自动 | 30 |
 
-相机通过 USB 连接到 Windows 主机，使用 OpenCV `VideoCapture` 采集。
+两台 USB 相机通过 OpenCV 采集。在 Windows 上，程序按 DirectShow 设备编号打开相机。使用仓库锁定的 OpenCV 版本并将支持 DirectShow 的 FFmpeg 加入 PATH 后，程序可读取驱动列出的分辨率和帧率上限，同名设备按编号顺序区分。若无法枚举，程序通过 OpenCV 试拍常见尺寸、设备默认值和配置值，可能遗漏特殊档位，可手动输入补充。手动尺寸的宽高都需为正偶数。
 
-> 注：具体相机型号和USB设备编号（`/dev/video0` 或 Windows `cv2.VideoCapture(0)`）待采购后填写。
+`collect/config.yaml` 的 `auto_resolution` 可分别设置。为 `true` 时，`width` 和 `height` 只提供候选值。设为 `false` 时，界面默认选中这两个值指定的分辨率。改选设备会重置该路候选列表和选择。
+
+两路同时预热 0.6 秒，再共同测速 2 秒，核验实际图像尺寸。自动档要求实测帧率至少为目标的 98%（30 FPS 时为 29.4 FPS），最长间隔不超过 2.5 个帧周期（约 83 毫秒）。两路总像素相同时优先选较低一路像素更多的组合。若驱动已报告某档帧率上限不足，自动模式跳过该档。
+
+启动测速只覆盖采集，不包含持续编码和写盘。实机验收时建议同时录制两路至少 30 秒，查看 `quality.json` 中各路的 `mean_hz`、`max_gap_sec` 和 `coverage`，并核对录像尺寸与 `config.json`。若录制负载导致掉帧，可手动降低其中一路的分辨率。

@@ -35,6 +35,11 @@ class TestCameraDeviceSelection(unittest.TestCase):
         self.app._closing = False
         self.app._connected = False
         self.app._btn_camera = Mock()
+        self.app._btn_scan = Mock()
+        self.app._resolution_selectors = {name: Mock() for name in App.CAMERA_ROLES}
+        self.app._resolution_labels = {name: Mock() for name in App.CAMERA_ROLES}
+        for selector in self.app._resolution_selectors.values():
+            selector.get.return_value = App.AUTO
         self.app._btn_record = Mock()
         self.app._preview_labels = {'chest': Mock(), 'wrist': Mock()}
         self.app._preview_images = {'chest': None, 'wrist': None}
@@ -44,14 +49,15 @@ class TestCameraDeviceSelection(unittest.TestCase):
     def test_selected_devices_are_used_and_can_be_changed_after_stopping(self, make_cameras):
         original_config = deepcopy(self.app.cfg['cameras'])
         cameras = make_cameras.return_value
+        cameras.chest, cameras.wrist = Mock(modes={}, measured_fps=30.), Mock(modes={}, measured_fps=30.)
         with patch('collect.ui.app.threading.Thread') as make_thread:
             self.app._on_toggle_camera()
         make_thread.assert_called_once()
         self.assertTrue(self.app._camera_starting)
 
         make_cameras.assert_called_once_with({
-            'chest': {**original_config['chest'], 'device_id': 1},
-            'wrist': {**original_config['wrist'], 'device_id': 2},
+            'chest': {**original_config['chest'], 'device_id': 1, 'auto_resolution': True},
+            'wrist': {**original_config['wrist'], 'device_id': 2, 'auto_resolution': True},
         })
         self.assertEqual(self.app.cfg['cameras'], original_config)
         cameras.start.assert_not_called()  # Opening is delegated to the worker.
@@ -94,6 +100,7 @@ class TestCameraDeviceSelection(unittest.TestCase):
     @patch('collect.ui.app.messagebox.showerror')
     def test_start_error_releases_cameras_and_allows_retry(self, dialog, make_cameras):
         cameras = make_cameras.return_value
+        cameras.chest, cameras.wrist = Mock(modes={}, measured_fps=30.), Mock(modes={}, measured_fps=30.)
         cameras.start.side_effect = RuntimeError('device 2 busy')
         with patch('collect.ui.app.threading.Thread'):
             self.app._on_toggle_camera()
@@ -109,19 +116,75 @@ class TestCameraDeviceSelection(unittest.TestCase):
         for selector in (self.chest, self.wrist):
             selector.config.assert_any_call(state='readonly')
 
+    def test_scan_lists_modes_for_each_device_without_starting_streams(self):
+        app = self.app
+        with patch('collect.ui.app.threading.Thread'):
+            app._on_toggle_camera(scan_only=True)
+        cameras = app._pending_cameras
+        with (patch('collect.core.camera_modes.detect',
+                    side_effect=[{(800, 600): 30, (1920, 1080): 15}, {(640, 480): 30}]),
+              patch.object(cameras, 'start') as start):
+            app._open_cameras(cameras)
+            app._finish_camera_start()
+        start.assert_not_called()
+        self.assertIsNone(app._cameras)
+        app._resolution_selectors['chest'].config.assert_any_call(
+            values=[App.AUTO, '1920x1080', '800x600'])
+        app._resolution_selectors['wrist'].config.assert_any_call(values=[App.AUTO, '640x480'])
+        app._reset_resolution('wrist')
+        app._resolution_selectors['wrist'].set.assert_called_with(App.AUTO)
+
+    def test_mixed_selection_records_actual_dimensions_and_preserves_yaml(self):
+        app = self.app
+        original = deepcopy(app.cfg)
+        app._resolution_selectors['chest'].get.return_value = '800×600'
+        with patch('collect.ui.app.threading.Thread'):
+            app._on_toggle_camera()
+        cameras = app._pending_cameras
+        self.assertFalse(cameras.chest.cfg.auto_resolution)
+        self.assertTrue(cameras.wrist.cfg.auto_resolution)
+        cameras.wrist.cfg.width, cameras.wrist.cfg.height = 1920, 1080
+        with patch.object(cameras, 'start'):
+            app._open_cameras(cameras)
+            app._finish_camera_start()
+        self.assertEqual(app._active_cameras['wrist']['width'], 1920)
+        self.assertEqual(app._active_cameras['wrist']['height'], 1080)
+        self.assertEqual(app._active_cameras['chest']['height'], 600)
+        self.assertEqual(app.cfg, original)
+
+    @patch('collect.ui.app.messagebox.showerror')
+    def test_invalid_manual_resolution_and_cancellation(self, dialog):
+        app = self.app
+        for bad in ('garbage', '0x480', '721x480'):
+            app._resolution_selectors['wrist'].get.return_value = bad
+            app._on_toggle_camera()
+            self.assertFalse(app._camera_starting)
+        self.assertEqual(dialog.call_count, 3)
+        app._resolution_selectors['wrist'].get.return_value = App.AUTO
+        with patch('collect.ui.app.threading.Thread'):
+            app._on_toggle_camera()
+            app._on_toggle_camera()
+        app._open_cameras(app._pending_cameras)
+        app._finish_camera_start()
+        self.assertIsNone(app._cameras)
+        self.assertFalse(app._camera_starting)
+        app._btn_scan.config.assert_called_with(state='normal')
+        self.assertEqual(dialog.call_count, 3)
+
     @patch('collect.ui.app.cv2.resize')
     @patch('collect.ui.app.cv2.cvtColor')
     @patch('collect.ui.app.ImageTk.PhotoImage', side_effect=['chest-photo', 'wrist-photo'])
     @patch('collect.ui.app.Image.fromarray')
     def test_preview_updates_both_camera_views(self, _image, _photo, _color, _resize):
         cameras = Mock()
-        cameras.chest.grab.return_value = Mock(image='chest-frame', timestamp=time.perf_counter())
-        cameras.wrist.grab.return_value = Mock(image='wrist-frame', timestamp=time.perf_counter())
+        cameras.chest.grab.return_value = Mock(image=Mock(shape=(720, 1280, 3)), timestamp=time.perf_counter())
+        cameras.wrist.grab.return_value = Mock(image=Mock(shape=(480, 640, 3)), timestamp=time.perf_counter())
         self.app._cameras = cameras
         self.app._preview_images = {'chest': None, 'wrist': None}
 
         self.app._update_preview()
 
+        self.assertEqual([c.args[1] for c in _resize.call_args_list], [(320, 180), (320, 240)])
         cameras.chest.grab.assert_called_once_with()
         cameras.wrist.grab.assert_called_once_with()
         self.app._preview_labels['chest'].config.assert_called_once_with(

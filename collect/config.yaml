@@ -64,14 +64,17 @@ servo_calibration:
   16: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
   17: {zero_pos: 2047, range_enc: 2048, range_rad: 3.1416, min_enc: 1023, max_enc: 3071, reverse: false}
 cameras:
+  # auto_resolution: true 开启双路测速，width/height 保留为手动候选值
   # rotate_180: true 将预览和录制画面旋转 180°，false 或省略则不旋转
   chest:
+    auto_resolution: true
     rotate_180: true
     device_id: 0          # cv2.VideoCapture(0)，根据实际修改
     width: 1280
     height: 720
     fps: 30
   wrist:
+    auto_resolution: true
     rotate_180: true
     device_id: 1
     width: 640

@@ -38,6 +38,7 @@ from collect.ui.serial_port import port_selector
 from collect.core.servo import load_from_config
 from collect.core.mirror import MirrorController
 from collect.core.camera import dual_camera_from_config
+from collect.core.camera_modes import pixels
 from collect.core.recorder import EpisodeRecorder
 
 
@@ -50,6 +51,9 @@ class App(tk.Tk):
     PREVIEW_W = 320
     PREVIEW_H = 240
     UPDATE_MS = 100   # UI 刷新间隔（ms）
+    AUTO = '自动'
+    _pending_cameras = None
+    _scan_only = False
     CAMERA_ROLES = {'chest': '胸口', 'wrist': '腕部'}
 
     def __init__(self):
@@ -163,12 +167,25 @@ class App(tk.Tk):
             if isinstance(device_id, int) and device_id >= 0:
                 device_ids.add(device_id)
         self._camera_device_selectors = {}
-        for row, (name, label) in enumerate(self.CAMERA_ROLES.items(), start=5):
+        self._resolution_selectors = {}
+        self._resolution_labels = {}
+        for index, (name, label) in enumerate(self.CAMERA_ROLES.items()):
+            row = 5 + 2 * index
             tk.Label(frm, text=label, bg='#1e1e1e', fg='#aaaaaa',
                      font=('Consolas', 9)).grid(row=row, column=0, sticky='w', padx=8, pady=2)
             selector = ttk.Combobox(frm, values=sorted(device_ids), state='readonly', width=5)
             selector.grid(row=row, column=1, padx=8, pady=2, sticky='e')
             self._camera_device_selectors[name] = selector
+            resolution = ttk.Combobox(frm, width=14)
+            resolution.grid(row=row + 1, column=0, columnspan=2, padx=8, pady=2, sticky='ew')
+            self._resolution_selectors[name] = resolution
+            self._reset_resolution(name)
+            selector.bind('<<ComboboxSelected>>', lambda _, key=name: self._reset_resolution(key))
+
+        self._btn_scan = tk.Button(
+            frm, text='检测分辨率', width=12, bg='#444444', fg='white', relief='flat',
+            command=lambda: self._on_toggle_camera(scan_only=True))
+        self._btn_scan.grid(row=9, column=0, columnspan=2, padx=8, pady=4)
 
         self._btn_camera = tk.Button(
             frm, text='开启相机', width=12,
@@ -176,7 +193,7 @@ class App(tk.Tk):
             font=('Consolas', 10),
             command=self._on_toggle_camera
         )
-        self._btn_camera.grid(row=7, column=0, columnspan=2, padx=8, pady=4)
+        self._btn_camera.grid(row=10, column=0, columnspan=2, padx=8, pady=4)
 
     def _build_center_panel(self, parent):
         source = '执行臂实际' if self.cfg['recording'].get('read_executor_feedback', True) else '指令目标'
@@ -205,8 +222,10 @@ class App(tk.Tk):
         for name, role_label in self.CAMERA_ROLES.items():
             column = tk.Frame(previews, bg='#1e1e1e')
             column.pack(side='left', fill='both', expand=True, padx=4)
-            tk.Label(column, text=role_label, bg='#1e1e1e', fg='#cccccc',
-                     font=('Consolas', 10, 'bold')).pack(pady=(0, 4))
+            title = tk.Label(column, text=role_label, bg='#1e1e1e', fg='#cccccc',
+                             font=('Consolas', 10, 'bold'))
+            title.pack(pady=(0, 4))
+            self._resolution_labels[name] = title
             preview = tk.Frame(column, width=self.PREVIEW_W, height=self.PREVIEW_H)
             preview.pack(fill='both', expand=True)
             preview.pack_propagate(False)
@@ -402,8 +421,40 @@ class App(tk.Tk):
         else:
             self._set_status('模仿中；可开始录制，或保持录制关闭。')
 
-    def _on_toggle_camera(self):
-        if self._camera_starting or self._closing:
+    def _reset_resolution(self, name):
+        cfg = (self.cfg.get('cameras') or {}).get(name) or {}
+        selector = self._resolution_selectors[name]
+        values = [self.AUTO]
+        if 'width' in cfg and 'height' in cfg:
+            values.append(f"{cfg['width']}x{cfg['height']}")
+        selector.config(values=values)
+        selector.set(self.AUTO if cfg.get('auto_resolution', True) else values[-1])
+
+    def _lock_camera_options(self, locked):
+        for selector in self._camera_device_selectors.values():
+            selector.config(state='disabled' if locked else 'readonly')
+        for selector in self._resolution_selectors.values():
+            selector.config(state='disabled' if locked else 'normal')
+        self._btn_scan.config(state='disabled' if locked else 'normal')
+        if not locked:
+            for name, title in self._resolution_labels.items():
+                title.config(text=self.CAMERA_ROLES[name])
+
+    def _apply_resolution(self, name, cfg):
+        value = self._resolution_selectors[name].get().strip()
+        cfg['auto_resolution'] = value == self.AUTO
+        if not cfg['auto_resolution']:
+            try:
+                cfg['width'], cfg['height'] = map(int, value.lower().replace('×', 'x').split('x'))
+            except ValueError:
+                raise ValueError(f'{self.CAMERA_ROLES[name]}请选择自动或输入宽x高，例如 1280x720') from None
+
+    def _on_toggle_camera(self, scan_only=False):
+        if self._closing:
+            return
+        if self._camera_starting:
+            self._pending_cameras.cancel.set()
+            self._btn_camera.config(text='取消中…', state='disabled')
             return
         if self._cameras is None:
             selection = {
@@ -420,6 +471,9 @@ class App(tk.Tk):
                     name: {**self.cfg['cameras'][name], 'device_id': int(device_id)}
                     for name, device_id in selection.items()
                 }
+                if not scan_only:
+                    for name, cfg in camera_cfg.items():
+                        self._apply_resolution(name, cfg)
                 cameras = dual_camera_from_config(camera_cfg)
                 self._active_cameras = camera_cfg
             except (KeyError, TypeError, ValueError) as error:
@@ -427,9 +481,10 @@ class App(tk.Tk):
                 return
 
             self._camera_starting = True
-            self._btn_camera.config(text='正在连接…', state='disabled')
-            for selector in self._camera_device_selectors.values():
-                selector.config(state='disabled')
+            self._pending_cameras = cameras
+            self._scan_only = scan_only
+            self._btn_camera.config(text='取消检测')
+            self._lock_camera_options(True)
             for name, label in self._preview_labels.items():
                 label.config(image='', text='正在连接…')
             self._set_status('正在连接两路相机，界面仍可响应…')
@@ -443,8 +498,8 @@ class App(tk.Tk):
             except RuntimeError as error:
                 self._camera_starting = False
                 self._btn_camera.config(text='开启相机', state='normal', bg='#444444')
-                for selector in self._camera_device_selectors.values():
-                    selector.config(state='readonly')
+                self._pending_cameras = None
+                self._lock_camera_options(False)
                 messagebox.showerror('相机错误', f'无法启动相机连接：{error}')
         else:
             error = self._stop_record()
@@ -469,14 +524,17 @@ class App(tk.Tk):
                 messagebox.showerror('录制保存失败', str(error))
             else:
                 self._set_status('相机已关闭，可以重新选择设备编号。')
-            for selector in self._camera_device_selectors.values():
-                selector.config(state='readonly')
+            self._lock_camera_options(False)
             self._sync_mode_controls()
 
     def _open_cameras(self, cameras):
         error = None
         try:
-            cameras.start()
+            if self._scan_only:
+                cameras.detect()
+                cameras = None
+            else:
+                cameras.start()
         except Exception as exc:
             error = exc
             try:
@@ -492,7 +550,10 @@ class App(tk.Tk):
         try:
             cameras, error = self._camera_start_result.get_nowait()
         except Empty:
+            if self._pending_cameras and self._pending_cameras.progress and not self._closing:
+                self._set_status(self._pending_cameras.progress)
             return
+        pending, self._pending_cameras = self._pending_cameras, None
         self._camera_starting = False
         self._camera_start_thread = None
         if self._closing:
@@ -500,15 +561,28 @@ class App(tk.Tk):
             if cameras is not None:
                 self._btn_camera.config(text='重试关闭相机', state='normal')
             return
+        if pending is not None:
+            for name, selector in self._resolution_selectors.items():
+                modes = getattr(pending, name).modes
+                if modes:
+                    sizes = sorted(modes, key=pixels, reverse=True)
+                    selector.config(values=[self.AUTO, *(f'{w}x{h}' for w, h in sizes)])
         if error is not None and cameras is not None:
             self._cameras = cameras
             self._btn_camera.config(text='重试关闭相机', state='normal')
             self._set_status(str(error), error=True)
             return
+        if cameras is None and (error is None or isinstance(error, InterruptedError)):
+            self._btn_camera.config(text='开启相机', state='normal', bg='#444444')
+            self._lock_camera_options(False)
+            for label in self._preview_labels.values():
+                label.config(image='', text='相机未开启')
+            self._set_status('已取消检测' if error else '检测完成，可分别选择分辨率或保留自动。')
+            self._sync_mode_controls()
+            return
         if error is not None:
             self._btn_camera.config(text='开启相机', state='normal', bg='#444444')
-            for selector in self._camera_device_selectors.values():
-                selector.config(state='readonly')
+            self._lock_camera_options(False)
             for label in self._preview_labels.values():
                 label.config(image='', text='连接失败，请重试')
             self._set_status('相机连接失败；请检查编号或改选设备。', error=True)
@@ -516,10 +590,19 @@ class App(tk.Tk):
             self._sync_mode_controls()
             return
         self._cameras = cameras
+        if pending is not None:
+            for name, title in self._resolution_labels.items():
+                cam = getattr(cameras, name)
+                width, height = cam.cfg.width, cam.cfg.height
+                self._active_cameras[name].update(width=width, height=height)
+                title.config(text=f'{self.CAMERA_ROLES[name]}  {width}×{height}  测速 {cam.measured_fps:.1f} FPS')
         for name, label in self._preview_labels.items():
             label.config(image='', text=f'等待{self.CAMERA_ROLES[name]}相机画面')
         self._btn_camera.config(text='关闭相机', state='normal', bg='#c0392b')
-        self._set_status('两路相机已连接；可同时查看胸口和腕部预览。')
+        if pending and any(None in getattr(cameras, key).modes.values() for key in self.CAMERA_ROLES):
+            self._set_status('已连接。驱动模式列表不完整，已从 OpenCV 实测候选中选择。')
+        else:
+            self._set_status('两路相机已连接，可同时查看胸口和腕部预览。')
         self._sync_mode_controls()
 
     def _on_toggle_record(self):
@@ -698,7 +781,9 @@ class App(tk.Tk):
                     label.config(image='', text=f'等待{self.CAMERA_ROLES[name]}相机画面')
                     self._preview_images[name] = None
                 continue
-            img = cv2.resize(frame.image, (self.PREVIEW_W, self.PREVIEW_H))
+            h, w = frame.image.shape[:2]
+            scale = min(self.PREVIEW_W / w, self.PREVIEW_H / h)
+            img = cv2.resize(frame.image, (max(1, round(w * scale)), max(1, round(h * scale))))
             img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
             photo = ImageTk.PhotoImage(Image.fromarray(img))
             label.config(image=photo, text='')
@@ -735,6 +820,8 @@ class App(tk.Tk):
         self._finish_close()
 
     def _finish_close(self):
+        if self._pending_cameras is not None:
+            self._pending_cameras.cancel.set()
         if self._camera_starting or self._record_job:
             self._set_status('等待相机或录制线程结束，窗口将在资源释放后关闭。')
             return False
