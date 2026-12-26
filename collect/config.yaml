@@ -69,17 +69,21 @@ servo_calibration:
 cameras:
   # overhead:
   #   device_id: 2
+  #   auto_resolution: true
   #   width: 640
   #   height: 480
   #   fps: 30
+  # auto_resolution: true 自动选档，false 固定 width/height，全部视角同时测速
   # rotate_180: true 将预览和录制画面旋转 180°，false 或省略则不旋转
   chest:
+    auto_resolution: true
     rotate_180: true
     device_id: 0          # cv2.VideoCapture(0)，根据实际修改
     width: 1280
     height: 720
     fps: 30
   wrist:
+    auto_resolution: true
     rotate_180: true
     device_id: 1
     width: 640

@@ -26,6 +26,8 @@ from ..camera_schema import camera_names
 import cv2
 import numpy as np
 
+from . import camera_modes as modes
+
 
 @dataclass
 class CameraConfig:
@@ -35,6 +37,7 @@ class CameraConfig:
     height: int
     fps: int
     rotate_180: bool = False
+    auto_resolution: bool = False
 
 
 @dataclass
@@ -48,6 +51,9 @@ class Camera:
 
     def __init__(self, cfg: CameraConfig):
         self.cfg = cfg
+        self.modes = {}
+        self.measured_fps = 0.
+        self._samples = None
         self._write_lock = threading.Lock()
         self._cap: Optional[cv2.VideoCapture] = None
         self._latest: Optional[Frame] = None
@@ -71,19 +77,36 @@ class Camera:
     # ------------------------------------------------------------------
 
     def open(self):
-        self._cap = cv2.VideoCapture(self.cfg.device_id)
-        if not self._cap.isOpened():
-            raise RuntimeError(f'[camera:{self.cfg.name}] 无法打开设备 {self.cfg.device_id}')
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH,  self.cfg.width)
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.cfg.height)
-        self._cap.set(cv2.CAP_PROP_FPS,          self.cfg.fps)
-        self._cap.set(cv2.CAP_PROP_BUFFERSIZE,   1)  # 减小缓冲，降低延迟
+        self._cap = modes.capture(self.cfg.device_id)
+        modes.configure(self._cap, (self.cfg.width, self.cfg.height), self.cfg.fps)
+
+    def begin_sample(self):
+        with self._lock:
+            self._samples = []
+
+    def end_sample(self, start, end):
+        with self._lock:
+            samples, self._samples = self._samples, None
+        samples = [(ts, ok) for ts, ok in samples if start <= ts <= end]
+        if not samples or not all(ok for _, ok in samples):
+            self.measured_fps = 0.
+            return False
+        self.measured_fps, stable = modes.measure(
+            [ts for ts, _ in samples], start, end, self.cfg.fps)
+        return stable
 
     def start(self):
         if self._thread and self._thread.is_alive():
             raise RuntimeError("相机线程尚未退出")
         self._latest = None
-        self.open()
+        self._samples = None
+        try:
+            self.open()
+        except Exception:
+            if self._cap is not None:
+                self._cap.release()
+                self._cap = None
+            raise
         self._running = True
         self._thread = threading.Thread(
             target=self._loop, daemon=True, name=f'cam_{self.cfg.name}'
@@ -104,6 +127,8 @@ class Camera:
             if self._thread.is_alive():
                 raise TimeoutError(f"{self.cfg.name} 相机线程未退出")
             self._thread = None
+        self._samples = None
+        self._latest = None
         try:
             self.stop_recording()
         finally:
@@ -129,6 +154,9 @@ class Camera:
             frame = Frame(image=img, timestamp=ts)
             with self._lock:
                 self._latest = frame
+                if self._samples is not None:
+                    valid = img.shape == (self.cfg.height, self.cfg.width, 3) and img.dtype == np.uint8
+                    self._samples.append((ts, valid))
             if self._recording:
                 with self._write_lock:
                     self._write_frame(frame)
@@ -302,17 +330,78 @@ class CameraGroup:
     def __init__(self, configs: dict[str, CameraConfig]):
         camera_names(list(configs))
         self.devices = {name: Camera(cfg) for name, cfg in configs.items()}
+        self.cancel = threading.Event()
+        self.progress = ''
+
+    def detect(self, *, auto_only=False):
+        for cam in self.devices.values():
+            if auto_only and not cam.cfg.auto_resolution:
+                continue
+            self._check_cancel()
+            self.progress = f'正在检测设备 {cam.cfg.device_id} 支持的分辨率…'
+            cam.modes = modes.detect(cam.cfg, self.cancel)
+            self._check_cancel()
+
+    def _check_cancel(self):
+        if self.cancel.is_set():
+            raise InterruptedError('已取消相机检测')
+
+    def _test_combination(self):
+        cameras = self.devices.values()
+        for cam in cameras:
+            self._check_cancel()
+            cam.start()
+        # 全部相机启动后预热，再在同一时间段采样。通过后保留原采集线程。
+        self.cancel.wait(0.6)
+        self._check_cancel()
+        for cam in cameras:
+            cam.begin_sample()
+        start = time.perf_counter()
+        self.cancel.wait(2.0)
+        end = time.perf_counter()
+        passed = [cam.end_sample(start, end) for cam in cameras]
+        self._check_cancel()
+        return all(passed)
 
     def start(self):
-        try:
-            for camera in self.devices.values():
-                camera.start()
-        except Exception as exc:
+        cameras = list(self.devices.values())
+        self.detect(auto_only=True)
+        blocked = set()
+        last_error = ''
+        for attempt, sizes in enumerate(modes.combinations(cameras, blocked), 1):
+            self._check_cancel()
+            for cam, (width, height) in zip(cameras, sizes):
+                cam.cfg.width, cam.cfg.height = width, height
+            summary = ' / '.join(f'{cam.cfg.name} {w}×{h}' for cam, (w, h) in zip(cameras, sizes))
+            self.progress = f'{len(cameras)} 路测速 · 第 {attempt} 组  {summary}'
             try:
+                if self._test_combination():
+                    return
+                last_error = ' / '.join(
+                    f'{cam.cfg.name} {cam.measured_fps:.1f} FPS（目标 {cam.cfg.fps}）'
+                    if cam.measured_fps else f'{cam.cfg.name} 无有效画面或尺寸不符'
+                    for cam in cameras)
+            except modes.CameraOpenError as error:
+                # Opening happens before setting this camera's size. Only the
+                # preceding devices can affect the bandwidth available to it.
+                index = next(i for i, cam in enumerate(cameras) if cam.cfg.device_id == error.device_id)
                 self.stop()
-            except Exception as cleanup:
-                exc.add_note(f'相机启动回滚失败: {cleanup}')
-            raise
+                if index == 0:
+                    raise
+                blocked.add(sizes[:index])
+                last_error = str(error)
+                continue
+            except cv2.error as error:
+                last_error = str(error)
+            except Exception as exc:
+                try:
+                    self.stop()
+                except Exception as cleanup:
+                    exc.add_note(f'相机启动回滚失败: {cleanup}')
+                raise
+            self.stop()
+        raise RuntimeError(f'没有满足要求的分辨率组合，最后测试 {summary}：{last_error}。'
+                           '请检查设备或手动选择较低分辨率。')
 
     def stop(self):
         # Even if a driver times out, try all other devices and retain failed handles.
@@ -385,10 +474,9 @@ class CameraGroup:
 
     @property
     def readiness_error(self):
-        now = time.perf_counter()
         for name, cam in self.devices.items():
             frame = cam.grab()
-            if frame is None or now - frame.timestamp > 0.5:
+            if frame is None or time.perf_counter() - frame.timestamp > 0.5:
                 return f'{name} 相机画面缺失或过期'
             if frame.image.shape != (cam.cfg.height, cam.cfg.width, 3) or frame.image.dtype != np.uint8:
                 return (f'{name} 图像格式或分辨率不符，实际 {frame.image.shape}，'
@@ -413,7 +501,7 @@ def _camera_configs(camera_cfg: dict) -> dict[str, CameraConfig]:
             value = cfg.get(field)
             if type(value) is not int or value < (0 if field == 'device_id' else 1):
                 raise ValueError(f'cameras.{name}.{field} 无效')
-        if cfg['width'] % 2 or cfg['height'] % 2:
+        if not modes.recordable((cfg['width'], cfg['height'])):
             raise ValueError(f'cameras.{name} 视频宽高必须为偶数')
         if cfg['device_id'] in devices:
             raise ValueError(f'cameras.{name} 设备编号重复')
@@ -421,8 +509,13 @@ def _camera_configs(camera_cfg: dict) -> dict[str, CameraConfig]:
         rotate = cfg.get('rotate_180', False)
         if not isinstance(rotate, bool):
             raise ValueError(f'cameras.{name}.rotate_180 必须为 true 或 false')
-        configs[name] = CameraConfig(name=name, device_id=cfg['device_id'], width=cfg['width'],
-                                     height=cfg['height'], fps=cfg['fps'], rotate_180=rotate)
+        auto = cfg.get('auto_resolution', False)
+        if not isinstance(auto, bool):
+            raise ValueError(f'cameras.{name}.auto_resolution 必须为 true 或 false')
+        configs[name] = CameraConfig(
+            name=name, device_id=cfg['device_id'], width=cfg['width'],
+            height=cfg['height'], fps=cfg['fps'], rotate_180=rotate, auto_resolution=auto,
+        )
     return configs
 
 

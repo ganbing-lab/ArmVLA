@@ -23,7 +23,7 @@ episode_YYYYMMDD_NNN/
 
 - motion.csv 与 joints.csv 逐行对应。首列是共同的周期时间。随后依次为指令写入完成时间、按执行臂关节名排列的七个目标角度、操控臂读取完成时间、按操控臂 ID 排列的原始标定角度。目标已过限位和编码器量化。夹爪实际值与目标值分别在两份表中，旋钮角度不等同夹爪开度。
 - 队列最多缓存 4096 个完整周期，满时进入故障。缺少输入或回读的周期无法形成配对，不补造数据。关闭回读时首列使用指令时刻。
-- config.json 保存本次使用的串口、设备编号、设定分辨率、标定、夹爪和质量阈值。设备编号并非相机序列号。按配置文件的 SHA-256 归档，meta.json 另记软件版本和 Git 提交，无法读取时为 null。
+- config.json 保存本次使用的串口、设备编号、各路启动时核验的实际分辨率、标定、夹爪和质量阈值。设备编号并非相机序列号。按配置文件的 SHA-256 归档，meta.json 另记软件版本和 Git 提交，无法读取时为 null。
 - quality.json 记录验收结果。默认每路至少两个样本，首尾与内部间隔上限 250 ms，视频平均帧率至少为标称的 80%，关节与所有相机的时间交集加一帧容差至少覆盖录制时长的 85%。相邻反馈及指令变化默认不超过 0.8 rad。旧数据无标定时仅做 ±2π 粗筛。阈值需按实机评估。按每台相机的配置帧率计算帧率门槛和匹配容差。后台逐帧解码核对 MP4，避免只依赖容器声明的帧数。启动、回滚和保存都在后台执行。启动或收尾失败时保留已经创建的文件并尽量写入首发原因 `reason` 和清理异常 `secondary_errors`；磁盘不可写时报告也可能缺失。仅成功时最后发布 meta.json。
 - `quality.json.training_rows` 为按 `recording.fps` 可生成的候选行数。零行可以作为原始记录留存，但 `meta.json.training_candidate` 为 false。有效原始记录不代表可以直接训练。
 - 相机时间为程序收到图像的时刻。做实机标定时让待测视角看到夹爪，重复开合，分别对照图像中过中点的时刻与反馈过中点的插值时刻，按方向、设备和分辨率记录偏差中位数与离散度。测量前不做固定补偿，保留原始时间。
@@ -117,9 +117,9 @@ hit, total, ratio = coverage(cam_ts, joint_ts, tolerance=1.5 / 30)
 |---|---|
 | `observation.state` | float32[7]，第 t 秒附近的 joints.csv 编码器反馈，rad |
 | `action` | float32[7]，第 t + 1/fps 秒附近的 motion.csv 中七列 command_* 绝对目标，rad |
-| `observation.images.<name>` | 每路一个 RGB 特征，按名称匹配，读取为 [3,H,W]，以下两行为默认示例 |
-| `observation.images.chest` | RGB，默认 1280×720，读取为 [3,720,1280] |
-| `observation.images.wrist` | RGB，默认 640×480，读取为 [3,480,640] |
+| `observation.images.<name>` | 每路一个 RGB 特征，按名称匹配，读取为 [3,H,W]，以下两行为示例，实际尺寸由本次选档决定 |
+| `observation.images.chest` | RGB，示例 1280×720，读取为 [3,720,1280] |
+| `observation.images.wrist` | RGB，示例 640×480，读取为 [3,480,640] |
 | `task` 与 `task_index` | 从 meta.language 原样得到非空中英文文本，官方按文本去重，整数索引查表 |
 | `timestamp` | float32 秒，每个输出段从 0 开始，值为 frame_index / fps |
 | `episode_index`、`frame_index`、`index` | int64，分别为输出段号、段内行号、全局行号，从 0 开始 |
