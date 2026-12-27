@@ -20,7 +20,7 @@
 
 从仓库根目录执行。根 `pyproject.toml` 和采集虚拟环境保持原样。训练目录下的 `.venv` 单独管理，避免用根项目的 `uv run` 启动转换。建议 uv 0.12.0、CPython 3.13.9 x64。Windows 测试用 PyTorch 2.9.1 CPU、torchvision 0.24.1、PyAV 15.1.0。读写显式选择 PyAV，避免依赖本机 TorchCodec 的动态库发现。
 
-选择 [LeRobot v0.7.1 正式发布](https://github.com/huggingface/lerobot/releases/tag/v0.7.1)，确认[依赖声明](https://github.com/huggingface/lerobot/blob/v0.7.1/pyproject.toml)要求 Python ≥3.12，使用 dataset extra。[数据格式版本常量](https://github.com/huggingface/lerobot/blob/v0.7.1/src/lerobot/datasets/dataset_metadata.py)为 v3.0。[官方 Dataset API](https://github.com/huggingface/lerobot/blob/v0.7.1/src/lerobot/datasets/lerobot_dataset.py)负责建库、逐帧写入、分段保存及 finalize。TorchCodec 0.9.1 与 PyTorch 2.9 的配对见[兼容表](https://github.com/meta-pytorch/torchcodec#installing-torchcodec)。升级须重跑真实往返测试。
+选择 [LeRobot v0.7.1 正式发布](https://github.com/huggingface/lerobot/releases/tag/v0.7.1)，确认[依赖声明](https://github.com/huggingface/lerobot/blob/v0.7.1/pyproject.toml)要求 Python ≥3.12，使用 dataset extra。[数据格式版本常量](https://github.com/huggingface/lerobot/blob/v0.7.1/src/lerobot/datasets/dataset_metadata.py)为 v3.0。[官方 Dataset API](https://github.com/huggingface/lerobot/blob/v0.7.1/src/lerobot/datasets/lerobot_dataset.py)负责完整回读。导出使用同版本 LeRobotDatasetMetadata、特征表和统计接口，按源轨迹直接写 PyArrow 和 PyAV 分片。TorchCodec 0.9.1 与 PyTorch 2.9 的配对见[兼容表](https://github.com/meta-pytorch/torchcodec#installing-torchcodec)。升级须重跑真实往返测试。
 
 Windows PowerShell，使用新的终端。以下变量也让临时文件和缓存留在当前工作树内。
 
@@ -65,9 +65,10 @@ python -m unittest discover -s train/tests -t train/tests -v
 ```
 
 - 默认枚举输入目录下所有 `episode_*` 子目录，按名称排序。可重复指定 `--episode episode_20261220_001 --episode episode_20261220_003`，按给定顺序导出。帧率为正整数，默认 20。用 `--robot-type single_arm_7d` 指定整批本体标识。
-- 预检完整读取视频，返回 JSON 摘要，不创建数据集。批次有错误即非零退出并报告失败来源，处理好输入或显式选取合格子集后再运行。转换使用相邻临时目录，成功关闭官方写入器后才发布，拒绝覆盖已有目录。保持源目录和待验证目录静止，避免转换、验证期间并发修改。
-- 全部片段走阻塞队列流式编码，保留原分辨率，无需逐帧保存 PNG。LeRobot 0.7.1 对单帧片段会编码视频但省略图像统计，适配器用同一帧的 RGB 像素按官方采样方式补齐。不会补帧、删段或合并时间断点。为避免短片段重排，关闭 H.264 B 帧。超过 16 段时将视频分片目标大小设为 16 MB，减少反复合并大文件的开销。视频有损，应保留 RAW。
-- 导出时分别实测原视频硬件解码和所有相机分辨率的并发编码。优先尝试 NVIDIA NVDEC 和 NVENC，其他平台按本机 PyAV 和驱动可用性选择。任一方向不支持时，该方向使用 CPU。硬件处理出错时丢弃临时结果，用 CPU 从头重试一次，仍失败则报告错误。命令行可加 `--cpu` 强制软件编解码。预检和验证保留独立的 CPU 解码。
+- 单独运行 `--dry-run` 会完整解码视频，返回 JSON 摘要，不创建数据集。正常导出先检查表格、对齐和视频容器，在编码过程中顺序解码至末尾，核对实际帧数、损坏标志和尺寸，包括未选中的尾帧。转换使用相邻临时目录，失败不发布，拒绝覆盖已有目录。保持输入和待验证目录静止。
+- 每条 RAW 每路相机连续编码一个 H.264 MP4，保留原分辨率，关闭 B 帧，最多四路并行。一个源轨迹写一个 Parquet，片段各占一组行，在元数据中分别记录起止偏移。物理文件共享不影响训练片段边界，单帧片段也保留。各段图像统计沿用官方空间抽样网格，以 256 档直方图计算 RGB 均值、标准差和经验分位数，分位数与原近似算法可能略有差异。视频有损，应保留 RAW。
+- 导出按行组回读 Parquet，核对视频包数与全部时间戳，并比较每条源轨迹每路首、中、尾样本的 RGB。网页在发布前还会用 RAW 核对全部关节、动作和片段映射。抽检不能保证未抽中画面正确，训练前建议运行完整验证。
+- 导出时分别实测首条源轨迹各相机的硬件解码和所有相机分辨率的并发编码。优先尝试 NVIDIA NVDEC 和 NVENC，其他平台按本机 PyAV 和驱动可用性选择。任一方向不支持时，该方向使用 CPU。硬件处理出错时丢弃临时结果，用 CPU 从头重试一次，仍失败则报告错误。命令行可加 `--cpu` 强制软件编解码。单独预检和完整验证保留独立的 CPU 解码。
 - 回读命令需要对应 RAW。它会复核表格和映射、逐段确认本地 Parquet 和 MP4 分片齐备，缺片直接报错。RAW 顺序解码时同时核对帧数和画面，检查未入选的尾帧。PyTorch DataLoader 遍历所有行，片段内相邻帧合并为一次 LeRobot 多时间戳请求，各片段分别读取，逐帧校验原始匹配、各路 RGB、指令窗口和统计量。升级 LeRobot 时需复测流式接口和批量读取与逐条读取的一致性。CPU 解码可能需要数分钟。验收以验证命令成功为准。详细字段见[数据规范](data_format.md)，实测数据见[验证报告](lerobot_validation.md)。
 
 ### 不同相机配置的轨迹

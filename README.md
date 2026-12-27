@@ -38,7 +38,8 @@ Arm/
 │   ├── convert/
 │   │   ├── align.py            # 执行臂回读和未来一步指令对齐
 │   │   ├── raw.py              # RAW v2 预检、视频解码与分段
-│   │   ├── to_lerobot.py       # 官方 API 本地导出
+│   │   ├── to_lerobot.py       # 本地导出与发布
+│   │   ├── writer.py           # 按源轨迹流式编码、分段写表与快检
 │   │   └── validate.py         # 官方回读和逐行核验
 │   ├── configs/                # 可选 LingBot 适配草案
 │   ├── requirements*.txt       # 独立的转换依赖和平台版本

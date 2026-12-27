@@ -619,7 +619,17 @@ const sourceBoxes = () => [...$("sourceList").querySelectorAll("input")];
 const checked = () => sourceBoxes().filter((box) => !box.disabled && box.checked).map((box) => box.value);
 
 function updateForm() {
-  const count = checked().length;
+  const selected = new Set(checked());
+  const count = selected.size;
+  const rate = $("fps").value;
+  const estimates = options.sources.filter((s) => selected.has(s.source)).map((s) => s.estimates[rate]);
+  const frames = estimates.reduce((n, item) => n + item.frames, 0);
+  const segments = estimates.reduce((n, item) => n + item.segments, 0);
+  const empty = estimates.some((item) => !item.frames);
+  $("estimate").classList.toggle("split", empty || segments > count);
+  $("estimate").textContent = !count ? "" : empty ? "部分轨迹无可用样本，请调整帧率或选择。" :
+    "预计 " + frames.toLocaleString() + " 帧 · " + segments + " 段" +
+    (segments > count ? " · 有时间点超出对齐容差，训练序列会在缺口处分段。" : " · 轨迹连续");
   $("selection").textContent = "已选 " + count + " / " + options.sources.length + " 条 RAW";
   const parts = [options.root, $("group").value.trim(), $("exportName").value.trim()];
   $("outputPath").textContent = parts.filter(Boolean).join(options.root.includes("\\") ? "\\" : "/");
@@ -628,11 +638,11 @@ function updateForm() {
   $("createFields").hidden = !create;
   $("verifyFields").hidden = create;
   $("installNotice").hidden = !options.setup;
-  $("startJob").textContent = create ? "转换并验证" : "开始验证";
-  $("jobHint").textContent = create ? "质检异常项不可选。验证通过后自动打开对照。" :
+  $("startJob").textContent = create ? "转换并快检" : "开始完整验证";
+  $("jobHint").textContent = create ? "逐行核对数据，抽查视频首、中、尾。训练前建议完整验证。" :
     options.datasets.length ? "验证期间可以继续浏览。" : "还没有可验证的数据集。";
   $("startJob").disabled = busy || (options.setup && !$("install").checked) ||
-    (create ? !count || !$("exportName").value.trim() : !$("verifyTarget").value);
+    (create ? empty || !count || !$("exportName").value.trim() : !$("verifyTarget").value);
   document.querySelectorAll("[data-action]").forEach((button) =>
     button.setAttribute("aria-pressed", button.dataset.action === action));
 }
@@ -701,7 +711,16 @@ function showStatus(job) {
 function setBusy(value, title = "数据集转换") {
   busy = value;
   $("settings").disabled = value;
-  $("dataset").disabled = value || options.datasets.length === 0;
+  const picker = $("dataset");
+  picker.title = value ? "任务完成后可切换数据集" : "切换数据集";
+  if (value && !picker.querySelector("[data-wait]")) {
+    const hint = new Option("任务完成后可切换数据集", "");
+    hint.disabled = true;
+    hint.dataset.wait = "true";
+    picker.append(hint);
+  }
+  if (!value) picker.querySelector("[data-wait]")?.remove();
+  for (const item of picker.options) item.disabled = value && !item.selected;
   $("jobButton").textContent = title;
   updateForm();
 }
@@ -713,7 +732,7 @@ async function refreshOptions() {
   $("dataset").value = options.current;
   $("verifyTarget").replaceChildren(...entries.map((e) => new Option(e.text, e.value)));
   if (options.current) $("verifyTarget").value = options.current;
-  $("dataset").disabled = busy || !entries.length;
+  $("dataset").disabled = false;
 }
 
 async function loadCatalog() {
@@ -736,8 +755,7 @@ async function monitor(job) {
         await monitor(await get("/api/job"));
       } catch (err) {
         jobError(err.message + "，请刷新页面查看任务状态");
-        $("jobButton").textContent = "重新连接";
-        busy = false;
+        setBusy(false, "重新连接");
       }
     }, 850);
     return;
@@ -770,7 +788,13 @@ async function submitJob(params) {
   }
 }
 
-$("dataset").onchange = () => submitJob({ action: "open", key: $("dataset").value });
+$("dataset").onchange = () => {
+  if (busy) {
+    $("dataset").value = options.current;
+    return;
+  }
+  submitJob({ action: "open", key: $("dataset").value });
+};
 $("convert").onclick = async () => {
   pause();
   if (!busy) {

@@ -976,12 +976,18 @@ th:first-child {
   min-width: 0;
   width: 100%;
 }
-#outputPath, #jobPath, #installNotice, #verifyFields p {
+#estimate, #outputPath, #jobPath, #installNotice, #verifyFields p {
   display: block;
   color: var(--muted);
   font-size: 12px;
   margin-top: 9px;
   overflow-wrap: anywhere;
+}
+#estimate {
+  color: var(--accent);
+}
+#estimate.split {
+  color: var(--target);
 }
 #startJob {
   background: var(--accent);

@@ -155,7 +155,9 @@ class ViewerTest(unittest.TestCase):
         self.ds.rename(root)
         with Viewer(0, self.raw, None, self.labels, root, auto=True) as server:
             self.assertEqual(server.active.path, root)
-            self.assertEqual(server.options(server.active)["current"], ".")
+            options = server.options(server.active)
+            self.assertEqual(options["current"], ".")
+            self.assertEqual(options["sources"][0]["estimates"][20], dict(frames=7, segments=1))
             self.assertEqual(len(server.clips[0].series["lr_action"]), 7)
             server.activate(None)
             self.assertEqual(len(server.clips[0].series["time"]), 9)

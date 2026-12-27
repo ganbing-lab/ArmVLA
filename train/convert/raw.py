@@ -39,7 +39,7 @@ def decode(path, shape, device=None):
             yield frame
 
 
-def selected_frames(source, camera, rows, device=None):
+def selected_frames(source, camera, rows, device=None, *, native=False):
     """Monotone sidecar indices allow a bounded-memory sequential decode."""
     path = source.path / f"{camera}.mp4"
     frames = decode(path, source.shapes[camera], device)
@@ -52,7 +52,7 @@ def selected_frames(source, camera, rows, device=None):
                 if frame is None:
                     raise ValueError(f"{source.path}: missing {camera} frame {target}")
                 index += 1
-            yield frame.to_ndarray(format="rgb24")
+            yield frame if native else frame.to_ndarray(format="rgb24")
         # Unselected tail frames also have to decode, even past the last training sample.
         count = index + 1 + sum(1 for _ in frames)
         expected = source.streams[camera]["count"]
@@ -130,6 +130,11 @@ def inspect_episode(path, fps, *, check_video=True):
             count = sum(1 for _ in decode(path / f"{c}.mp4", shape))
             if count != len(times[c]):
                 raise ValueError(f"{c}: decoded {count} frames for {len(times[c])} timestamps")
+        else:
+            # Catch missing inputs and invalid containers across the batch before writing.
+            with av.open(str(path / f"{c}.mp4")) as video:
+                if not video.streams.video:
+                    raise ValueError(f"{c}.mp4: no video stream")
         shapes[c] = shape
 
     segments = [[rows[0]]]
