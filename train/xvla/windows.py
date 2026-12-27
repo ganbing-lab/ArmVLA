@@ -14,10 +14,11 @@ from .inputs import STATE, observation, open_export
 
 def fingerprint(root, files):
     digest = hashlib.sha256()
-    for name in sorted(files):
+    # Compare normalized strings, never platform-specific (case-folding) path objects.
+    for name in sorted(Path(item).as_posix() for item in files):
         path = root / name
         require(path.is_file() and path.resolve().is_relative_to(root.resolve()), f"缺失或外部文件 {path}")
-        digest.update(Path(name).as_posix().encode())
+        digest.update(name.encode())
         with path.open("rb") as f:
             digest.update(hashlib.file_digest(f, "sha256").digest())
     return digest.hexdigest()

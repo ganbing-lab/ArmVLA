@@ -2,7 +2,7 @@
 import io
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import find_spec
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import tarfile
 import tempfile
 import unittest
@@ -15,7 +15,7 @@ if HAS_DATASET:
     from train.convert.to_lerobot import convert
     from train.tests.test_conversion import fixture
     from train.xvla.fit import arguments, checkpoint_dir, plot_loss
-    from train.xvla.windows import Windows, normalize, split_windows
+    from train.xvla.windows import Windows, fingerprint, normalize, split_windows
 
 
 class TestPackaging(unittest.TestCase):
@@ -41,6 +41,20 @@ class TestPackaging(unittest.TestCase):
 
 @unittest.skipUnless(HAS_DATASET, "requires isolated train environment")
 class TestTraining(unittest.TestCase):
+    def test_cross_platform_camera_order(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            names = ["videos/chest/0.mp4", "videos/Wrist/0.mp4"]
+            for name in names:
+                (root / name).parent.mkdir(parents=True)
+                (root / name).write_bytes(name.encode())
+            linux = fingerprint(root, list(map(PurePosixPath, names)))
+            windows = fingerprint(root, list(map(PureWindowsPath, names)))
+            self.assertEqual(linux, windows)
+            self.assertEqual(windows, fingerprint(root, names))
+            (root / names[0]).write_bytes(b"changed")
+            self.assertNotEqual(linux, fingerprint(root, names))
+
     def test_source_grouping_and_final_window(self):
         records = [dict(source=s, episode_index=i, frames=n)
                    for i, (s, n) in enumerate([("A", 4), ("B", 5), ("A", 3)])]
