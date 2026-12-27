@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 import webbrowser
 
+import av
+
 from .jobs import Jobs, needs_setup
 from .data import load, read, require
 from .media import inspect_videos
@@ -59,11 +61,11 @@ class Labels:
 
 
 class Catalog:
-    def __init__(self, raw, dataset=None, shared=None, *, fresh=False):
+    def __init__(self, raw, dataset=None, shared=None):
         self.instance = uuid4().hex
         self.path = dataset
         self.clips = load(raw, dataset)
-        self.videos = inspect_videos(self.clips, shared, fresh=fresh)
+        self.videos = inspect_videos(self.clips, shared)
         self.name = (dataset or raw).name
 
     def close(self, shared):
@@ -104,8 +106,8 @@ class Viewer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
         self.host = f"127.0.0.1:{self.server_port}"
 
-    def activate(self, path, strict=False, *, fresh=False):
-        view = Catalog(self.raw, path, self.library.videos, fresh=fresh) if path else self.library
+    def activate(self, path, strict=False):
+        view = Catalog(self.raw, path, self.library.videos) if path else self.library
         if strict:
             require(all(c.series and not c.errors for c in view.clips), "数据与当前 RAW 不匹配或质检异常")
         old, self.active = self.active, view
@@ -197,7 +199,11 @@ class Handler(BaseHTTPRequestHandler):
                 video, indices = clip.media[match[2], camera]
                 decoder = view.videos[video]
                 require(not isinstance(decoder, str), str(decoder))
-                return self.send_data(decoder.preview(indices[int(match[4])]), "image/jpeg")
+                try:
+                    image = decoder.preview(indices[int(match[4])])
+                except (av.FFmpegError, ValueError, OSError) as exc:
+                    raise ValueError(f"{camera} · {video.name} · {exc}") from exc
+                return self.send_data(image, "image/jpeg")
             return self.send_error(404)
         except ConnectionError:
             pass
@@ -239,7 +245,6 @@ def main():
     parser.add_argument("--labels", type=Path, default=Path("output/annotations.json"))
     parser.add_argument("--no-open", action="store_true")
     args = parser.parse_args()
-    print("正在核对轨迹并解码视频…", flush=True)
     with Viewer(args.port, args.raw, args.dataset, args.labels, args.exports, args.auto) as server:
         url = "http://" + server.host + "/"
         print(url, flush=True)

@@ -256,6 +256,66 @@ class ViewerTest(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def test_startup_and_switch_only_read_headers(self):
+        from train.viewer.media import Video
+
+        self.prepare()
+        real_open = av.open
+
+        def header_only(*args, **kwargs):
+            video = real_open(*args, **kwargs)
+            wrapper = Mock(streams=video.streams)
+            wrapper.__enter__ = Mock(return_value=wrapper)
+            wrapper.__exit__ = Mock(side_effect=lambda *_: video.close())
+            wrapper.decode.side_effect = AssertionError("unexpected startup decode")
+            wrapper.demux.side_effect = AssertionError("unexpected packet scan")
+            return wrapper
+
+        with patch("av.open", side_effect=header_only):
+            server = Viewer(0, self.raw, None, self.labels)
+        with server:
+            with patch("av.open", side_effect=header_only):
+                server.activate(self.ds)
+                server.activate(None)
+                server.activate(self.ds)
+            self.assertTrue(all(v.pts is None for v in server.videos.values()))
+            clip, = server.clips
+            path, indices = clip.media["raw", "chest"]
+            video = server.videos[path]
+            with patch.object(video, "_index", wraps=video._index) as build:
+                with patch("av.open", wraps=av.open) as opened:
+                    self.assertEqual(video.preview(0), video.preview(0))
+                    opened.assert_called_once()
+                build.assert_not_called()
+                self.assertIsNone(video.container)
+                for n in (0, 6, 2):
+                    self.assertTrue(video.preview(indices[n]).startswith(b"\xff\xd8"))
+                build.assert_called_once()
+            self.assertTrue(all(v.pts is None for p, v in server.videos.items() if p != path))
+            with self.assertRaisesRegex(ValueError, "帧率"):
+                Video(path, fps=30)
+
+    def test_packet_index_uses_display_order_and_rejects_mismatch(self):
+        from train.viewer.media import Video
+        from types import SimpleNamespace
+
+        self.prepare()
+        video = Video(self.ep / "wrist.mp4", fps=20)
+        stream = SimpleNamespace(time_base=1/20)
+        packets = [SimpleNamespace(pts=i, is_corrupt=False, size=4) for i in (0, 2, 1, 4, 3, 6, 5, 8, 7)]
+        container = Mock()
+        container.demux.return_value = packets
+        self.assertEqual(video._index(container, stream), list(range(9)))
+        packets[-1].pts = 9
+        with self.assertRaisesRegex(ValueError, "时基"):
+            video._index(container, stream)
+        packets[-1].pts = 8
+        with self.assertRaisesRegex(ValueError, "重复"):
+            video._index(container, stream)
+        packets.pop()
+        with self.assertRaisesRegex(ValueError, "包数"):
+            video._index(container, stream)
+
     def test_dynamic_views_and_seeking(self):
         for count in (1, 2, 3):
             cams = ["front", "wrist", "侧面"][:count]

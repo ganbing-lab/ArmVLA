@@ -1,4 +1,4 @@
-"""Index video presentation timestamps once, then serve synchronized previews."""
+"""Read MP4 headers when opening a catalog. Index and decode only requested videos."""
 from io import BytesIO
 from threading import Lock
 
@@ -7,33 +7,88 @@ from PIL import Image
 
 
 class Video:
-    def __init__(self, path, *, packet_index=False):
+    def __init__(self, path, *, fps=None):
         self.path = path
         self.lock = Lock()
         self.container = None
         self.index = -1
-        self.pts = []
+        self.fps = fps
+        self.pts = None
+        self.poster = None
         with av.open(str(path)) as video:
             stream = video.streams.video[0]
-            stream.codec_context.options = {"err_detect": "explode"}
             self.shape = [stream.width, stream.height]
-            self.unit = float(stream.time_base)
-            # Only a just-checked export guarantees one ordered H.264 packet per frame.
-            items = (p for p in video.demux(stream) if p.size) if packet_index else video.decode(stream)
-            for item in items:
-                if (item.is_corrupt or item.pts is None
-                        or (self.pts and item.pts <= self.pts[-1])
-                        or (not packet_index and [item.width, item.height] != self.shape)):
-                    raise ValueError("视频帧损坏或时间戳异常")
-                self.pts.append(item.pts)
-        if not self.pts:
-            raise ValueError("视频为空")
+            self.count = stream.frames
+            if fps and stream.average_rate and abs(float(stream.average_rate) - fps) > 0.01:
+                raise ValueError("LeRobot 视频帧率异常")
+            if fps and stream.start_time is not None and abs(stream.start_time * stream.time_base) >= 1e-4:
+                raise ValueError("LeRobot 视频起点异常")
+            # Some containers don't declare their frame count. Scan packets only in that case.
+            if not self.count:
+                self.pts = self._index(video, stream)
+                self.count = len(self.pts)
+
+    def _index(self, video, stream):
+        # One sample per packet in the project's MP4s. B-frames can arrive out of display order.
+        pts = []
+        for packet in video.demux(stream):
+            if not packet.size:
+                continue
+            if packet.is_corrupt or packet.pts is None:
+                raise ValueError("视频包损坏或时间戳缺失")
+            pts.append(packet.pts)
+        if not pts or (self.count and len(pts) != self.count):
+            raise ValueError("视频包数与文件头不符")
+        pts.sort()
+        if any(a == b for a, b in zip(pts, pts[1:])):
+            raise ValueError("视频时间戳重复")
+        if self.fps and any(abs(t * float(stream.time_base) - i / self.fps) >= 1e-4
+                            for i, t in enumerate(pts)):
+            raise ValueError("LeRobot 视频时基异常")
+        return pts
+
+    def _jpeg(self, frame):
+        image = frame.to_image()
+        image.thumbnail((960, 640), Image.Resampling.BILINEAR)
+        buf = BytesIO()
+        image.save(buf, format="JPEG", quality=88)
+        return buf.getvalue()
+
+    def _check_frame(self, frame):
+        if frame.is_corrupt or frame.pts is None or [frame.width, frame.height] != self.shape:
+            raise ValueError("视频帧损坏、尺寸或时间戳异常")
 
     def preview(self, index):
         with self.lock:
+            if not 0 <= index < self.count:
+                raise ValueError("视频帧索引越界")
+            # A trajectory's first aligned sample may be a few frames into the MP4.
+            # Decode that short prefix once without indexing or retaining an open decoder.
+            if self.poster is not None and self.poster[0] == index:
+                return self.poster[1]
+            if self.poster is None and self.container is None and index <= 8:
+                with av.open(str(self.path)) as video:
+                    stream = video.streams.video[0]
+                    stream.codec_context.options = {"err_detect": "explode"}
+                    for i, frame in enumerate(video.decode(stream)):
+                        self._check_frame(frame)
+                        if self.fps and abs(float(frame.pts * stream.time_base) - i / self.fps) >= 1e-4:
+                            raise ValueError("LeRobot 视频时基异常")
+                        if i == index:
+                            self.poster = (index, self._jpeg(frame))
+                            return self.poster[1]
+                    raise ValueError("缺少视频帧")
             if self.container is None:
-                self.container = av.open(str(self.path))
-                self.stream = self.container.streams.video[0]
+                video = av.open(str(self.path))
+                try:
+                    self.stream = video.streams.video[0]
+                    self.stream.codec_context.options = {"err_detect": "explode"}
+                    if self.pts is None:
+                        self.pts = self._index(video, self.stream)
+                except Exception:
+                    video.close()
+                    raise
+                self.container = video
             target = self.pts[index]
             if self.index == index:
                 return self.image
@@ -42,12 +97,9 @@ class Video:
                 self.iterator = self.container.decode(self.stream)
             self.index = -1
             for frame in self.iterator:
+                self._check_frame(frame)
                 if frame.pts == target:
-                    image = frame.to_image()
-                    image.thumbnail((960, 640), Image.Resampling.BILINEAR)
-                    buf = BytesIO()
-                    image.save(buf, format="JPEG", quality=88)
-                    self.image = buf.getvalue()
+                    self.image = self._jpeg(frame)
                     self.index = index
                     return self.image
                 if frame.pts > target:
@@ -62,7 +114,7 @@ class Video:
                 self.index = -1
 
 
-def inspect_videos(clips, shared=None, *, fresh=False):
+def inspect_videos(clips, shared=None):
     videos = dict(shared or {})
     for clip in clips:
         if not clip.series:
@@ -70,7 +122,7 @@ def inspect_videos(clips, shared=None, *, fresh=False):
         for (kind, camera), (path, indices) in clip.media.items():
             if path not in videos:
                 try:
-                    videos[path] = Video(path, packet_index=fresh and kind == "lr")
+                    videos[path] = Video(path, fps=clip.series["fps"] if kind == "lr" else None)
                 except (ValueError, OSError, IndexError, av.FFmpegError) as exc:
                     videos[path] = str(exc)
             video = videos[path]
@@ -79,11 +131,9 @@ def inspect_videos(clips, shared=None, *, fresh=False):
                 continue
             clip.check(video.shape == clip.series["shape"][camera], f"{kind} · {camera} 尺寸异常")
             if kind == "raw":
-                clip.check(len(video.pts) == clip.series["streams"][camera]["count"],
-                           f"{camera} 实际视频帧数不符")
+                clip.check(video.count == clip.series["streams"][camera]["count"],
+                           f"{camera} 视频文件头帧数不符")
             else:
-                clip.check(len(video.pts) == clip.video_counts[camera], f"{camera} 分片总帧数不符")
-                clip.check(indices.stop <= len(video.pts) and all(
-                    abs(video.pts[n]*video.unit - n/clip.series["fps"]) < 1e-4 for n in indices),
-                    f"{camera} LeRobot 视频时基异常")
+                clip.check(video.count == clip.video_counts[camera], f"{camera} 分片总帧数不符")
+                clip.check(indices.stop <= video.count, f"{camera} LeRobot 视频帧索引越界")
     return videos
