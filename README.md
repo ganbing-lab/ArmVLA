@@ -1,8 +1,9 @@
 # 机器人学习框架
 
-自研硬件与采集系统负责记录可复用的 RAW v2 示教。独立转换环境在本地生成并验证 LeRobotDataset v3.0。后续策略共享这一数据接口，优先接入 ACT、SmolVLA 和 X-VLA。
+自研硬件与采集系统负责记录可复用的 RAW v2 示教。独立转换环境在本地生成并验证 LeRobotDataset v3.0。X-VLA 离线基准使用同一数据接口，测试单臂和模拟双臂负载。
 
 - [分层架构、独立环境与转换命令](docs/training.md)
+- [X-VLA 本地推理与性能测试](docs/xvla.md)
 - [数据字段、时间同步和质量门槛](docs/data_format.md)
 - [三条真实轨迹的回读报告](docs/lerobot_validation.md)
 - [机器人数据集查看器、任务标注与一键转换](docs/dataset_viewer.md)
@@ -41,6 +42,7 @@ Arm/
 │   │   ├── to_lerobot.py       # 本地导出与发布
 │   │   ├── writer.py           # 按源轨迹流式编码、分段写表与快检
 │   │   └── validate.py         # 官方回读和逐行核验
+│   ├── xvla/                   # X-VLA 离线动作块与性能报告
 │   ├── configs/                # 可选 LingBot 适配草案
 │   ├── requirements*.txt       # 独立的转换依赖和平台版本
 │   └── tests/                  # 时间同步、异常输入和官方往返测试
@@ -160,7 +162,7 @@ wrist_frames.csv    frame_index,timestamp     # 与 wrist.mp4 帧顺序一一对
 
 ## 开发进度
 
-已实现控制、标定、遥操作、多相机采集、质量检查、单臂数据转换与回读、轨迹验收和任务标注。后续实现通用训练、离线与闭环评估、本地和远程推理以及部署安全控制。旧版 LingBot 配置仅保留作模型适配参考。
+已实现控制、标定、遥操作、多相机采集、质量检查、单臂数据转换与回读、轨迹验收和任务标注。X-VLA 已支持本地离线算力测试。后续实现通用训练、策略评估和实机部署。旧版 LingBot 配置仅保留作模型适配参考。
 
 ## 快速开始
 

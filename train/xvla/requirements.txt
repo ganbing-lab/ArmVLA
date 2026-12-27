@@ -1,0 +1,12 @@
+# Isolated from conversion. LeRobot 0.7.1 imports Praxis with an option absent from torch 2.9.
+lerobot[dataset,xvla]==0.7.0
+transformers==5.22.2
+torch==2.9.1
+torchvision==0.24.1
+torchcodec==0.9.1
+av==15.1.0
+numpy==2.2.6
+datasets==5.2.0
+pyarrow==27.0.0
+pandas==2.3.3
+opencv-python-headless==4.13.0.92
