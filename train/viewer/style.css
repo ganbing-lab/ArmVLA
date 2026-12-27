@@ -999,6 +999,21 @@ th:first-child {
   width: 100%;
   height: 8px;
 }
+#jobStats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 28px;
+  margin: 12px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+#jobStats strong {
+  display: block;
+  margin-top: 4px;
+  color: var(--accent);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
 #jobLog {
   padding: 10px;
   white-space: pre-wrap;

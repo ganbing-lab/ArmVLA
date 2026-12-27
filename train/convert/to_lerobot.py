@@ -5,12 +5,15 @@ from contextlib import ExitStack, closing
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 
+import av
 import numpy as np
 
+from .codecs import mode_label, select_codecs
 from .publish import publish
-from .raw import ACTION, STATE, image_key, inspect_batch, manifest, selected_frames
+from .raw import ACTION, STATE, finish_frames, image_key, inspect_batch, manifest, selected_frames
 
 REPO = "local/orca"
 MAPPING = "orca.json"
@@ -23,19 +26,15 @@ def features(source):
                                           names=["height", "width", "channels"]) for c in source.shapes}}
 
 
-def write_dataset(root, sources, report, progress=None):
-    from lerobot.configs.video import RGBEncoderConfig
-    from lerobot.datasets import LeRobotDataset
+def write_dataset(root, sources, report, decoder, encoder, progress=None):
+    from .streaming import OfflineDataset
 
-    # The streaming writer needs >=2 frames for per-camera statistics.
-    stream = all(r["frames"] >= 2 for r in report["episodes"])
-    ds = LeRobotDataset.create(
+    ds = OfflineDataset.create(
         repo_id=REPO, root=root, fps=report["fps"], robot_type=report["robot_type"],
         features=features(sources[0]), video_backend="pyav",
-        # Avoid reordered DTS when a single-frame clip precedes a longer one.
-        rgb_encoder=RGBEncoderConfig(vcodec="h264", crf=16, preset="veryfast",
-                                     extra_options={} if stream else {"bf": "0"}),
-        streaming_encoding=stream, encoder_drop_on_full=False, encoder_queue_maxsize=8,
+        rgb_encoder=encoder, streaming_encoding=True, encoder_drop_on_full=False, encoder_queue_maxsize=8,
+        # Bound remux work when appending many short segments to a physical MP4.
+        video_files_size_in_mb=16 if len(report["episodes"]) > 16 else None,
         encoder_threads=3,
     )
     saved = 0
@@ -43,7 +42,7 @@ def write_dataset(root, sources, report, progress=None):
         for source in sources:
             with ExitStack() as stack:
                 images = {c: stack.enter_context(closing(selected_frames(
-                    source, c, (row for segment in source.segments for row in segment)
+                    source, c, (row for segment in source.segments for row in segment), decoder
                 ))) for c in source.shapes}
                 for segment in source.segments:
                     for row in segment:
@@ -53,16 +52,20 @@ def write_dataset(root, sources, report, progress=None):
                             **{image_key(c): next(images[c]) for c in source.shapes},
                             "task": source.task,
                         })
+                        saved += 1
+                        if progress and saved % 25 == 0 and saved < report["total_frames"]:
+                            progress("", saved, report["total_frames"])
                     ds.save_episode(parallel_encoding=False)
-                    saved += len(segment)
-                    if progress:
-                        progress(source.path.name, saved, report["total_frames"])
+                finish_frames(images)
+                if progress:
+                    progress(source.path.name, saved, report["total_frames"])
     finally:
         ds.finalize()
     (root / MAPPING).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def convert(raw, output=None, episodes=None, fps=20, dry_run=False, robot_type="orca_arm", progress=None):
+def convert(raw, output=None, episodes=None, fps=20, dry_run=False, robot_type="orca_arm", progress=None,
+            *, cpu=False, on_mode=None):
     raw = Path(raw).resolve(strict=True)
     if not robot_type.strip():
         raise ValueError("empty robot_type")
@@ -79,10 +82,23 @@ def convert(raw, output=None, episodes=None, fps=20, dry_run=False, robot_type="
     report = manifest(sources, fps, robot_type)
     if not dry_run:
         output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=output.parent, prefix=".orca-") as temp:
-            root = Path(temp) / "dataset"
-            write_dataset(root, sources, report, progress)
-            publish(root, output)
+        decoder, encoder = select_codecs(sources, fps, cpu)
+        while True:
+            if on_mode:
+                on_mode(mode_label(decoder, encoder))
+            with tempfile.TemporaryDirectory(dir=output.parent, prefix=".orca-") as temp:
+                root = Path(temp) / "dataset"
+                try:
+                    write_dataset(root, sources, report, decoder, encoder, progress)
+                except (av.FFmpegError, RuntimeError, ValueError) as exc:
+                    if not decoder and encoder.vcodec == "h264":
+                        raise
+                    if on_mode:
+                        on_mode(f"硬件处理失败，使用 CPU 重新转换 · {str(exc)[:200]}")
+                    decoder, encoder = select_codecs(sources, fps, cpu=True)
+                    continue
+                publish(root, output)
+                break
     return report
 
 
@@ -94,11 +110,12 @@ def main():
     parser.add_argument("--fps", type=int, default=20)
     parser.add_argument("--robot-type", default="orca_arm")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--cpu", action="store_true", help="Force software decoding and encoding")
     args = parser.parse_args()
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     try:
-        report = convert(**vars(args))
+        report = convert(**vars(args), on_mode=lambda mode: print(mode, file=sys.stderr, flush=True))
     except Exception as exc:
         parser.exit(1, f"{type(exc).__name__}: {exc}\n")
     print(json.dumps(report, ensure_ascii=False, indent=2))

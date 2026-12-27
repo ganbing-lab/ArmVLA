@@ -684,6 +684,13 @@ function showStatus(job) {
     $("meter").max = job.total;
     $("meter").value = job.done;
   } else $("meter").removeAttribute("value");
+  $("jobStats").hidden = !job.mode || job.status !== "running";
+  $("codecMode").textContent = job.mode || "";
+  $("rate").textContent = job.speed ? fmt(job.speed, 1) + " 帧/秒" : "—";
+  const seconds = Math.ceil(job.eta);
+  $("eta").textContent = job.speed
+    ? seconds > 0 ? "约 " + Math.floor(seconds / 60) + " 分 " + pad(seconds % 60) + " 秒" : "收尾中"
+    : "估算中…";
   const log = job.log.join("\n");
   if ($("jobLog").textContent !== log) {
     $("jobLog").textContent = log;

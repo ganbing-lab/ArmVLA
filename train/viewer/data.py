@@ -143,78 +143,82 @@ class Export:
             clip.video_counts[c] = self.video_counts[shard]
 
 
-def load_clip(raw, export, i, record):
-    name = record["source"]
-    clip = Clip(name, segment=record.get("segment", 0))
-    try:
-        path = (raw / name).resolve()
-        require(path.parent == raw and path.name.startswith("episode_") and path.name == name,
-                "源轨迹路径无效")
-        meta = read(local(path, "meta.json"))
-        require(isinstance(meta["language"], str), "无效任务文本")
-        clip.task = meta["language"]
-        success = meta.get("success")
-        require(success is None or isinstance(success, bool), "任务结果字段无效")
-        clip.outcome = {True: "success", False: "failure", None: "unknown"}[success]
-        quality = read(local(path, "quality.json"))
-        config_path = local(path, "config.json")
-        config = read(config_path)
-        sha = hashlib.sha256(config_path.read_bytes()).hexdigest()
-        clip.check(meta["schema_version"] == 2 and meta["episode_id"] == name, "RAW 版本或 ID 不符")
-        clip.check(meta["config_sha256"] == sha, "配置快照摘要不符")
-        clip.check(quality["valid"] is True and not quality.get("errors"), "采集质检未通过")
-        clip.check(meta["training_candidate"] is True, "非训练候选")
-        clip.check(bool(clip.task.strip()), "缺少任务指令")
-        require(meta["joint_sample_source"] == "encoder"
-                and config.get("recording", {}).get("read_executor_feedback", True) is True,
-                "无真实编码器反馈")
-        cameras = episode_cameras(meta, config)
-        clip.check(meta.get("motion_file") == "motion.csv", "采集文件映射不符")
-        local(path, "joints.csv")
-        local(path, "motion.csv")
-        joints, states = load_joint_table(path)
-        commands, targets = load_commands(path, joints)
-        require(len(joints) == meta["num_frames"] > 0, "关节行数异常")
-        times = {c: load_frame_timestamps(local(path, c + "_frames.csv"), strict=True) for c in cameras}
-        require(math.isfinite(quality["duration_sec"]) and quality["duration_sec"] > 0,
-                "采集时长异常")
-        policy = config.get("recording", {})
-        clip.check(meta.get("duration_sec") == round(joints[-1], 3), "关节时长不符")
-        for key in ("max_step_rad", "max_gap_sec", "min_overlap_ratio", "min_fps_ratio"):
-            value = policy.get(key, 1)
-            require(math.isfinite(value) and value > 0 and (not key.endswith("ratio") or value <= 1),
-                    f"无效质检参数 {key}")
-        for rate in (meta["fps"], *(config["cameras"][c]["fps"] for c in cameras)):
-            require(math.isfinite(rate) and rate > 0, "采集帧率异常")
-        limit = policy.get("max_gap_sec", .25)
-        require(all(0 < b-a <= limit for a, b in zip(commands, commands[1:])),
-                "指令时间戳中断或重复")
-        report = inspect_streams(joints, times, quality["duration_sec"], meta["fps"],
-                                 config.get("recording", {}), config["cameras"])
-        clip.errors.extend(report["errors"])
-        accepted = sum(1 for _ in training_indices(joints, commands, times, meta["fps"]))
-        clip.check(accepted > 0 and quality.get("training_rows") == accepted, "采集质检样本数不符")
-        for c in cameras:
-            require(len(times[c]) == meta["frame_counts"][c] > 0, f"{c} 帧数不符")
+def prepare_source(raw, export, base):
+    """Read and align a RAW episode once, then populate its clips independently."""
+    name = base.source
+    path = (raw / name).resolve()
+    require(path.parent == raw and path.name.startswith("episode_") and path.name == name,
+            "源轨迹路径无效")
+    meta = read(local(path, "meta.json"))
+    require(isinstance(meta["language"], str), "无效任务文本")
+    base.task = meta["language"]
+    success = meta.get("success")
+    require(success is None or isinstance(success, bool), "任务结果字段无效")
+    base.outcome = {True: "success", False: "failure", None: "unknown"}[success]
+    quality = read(local(path, "quality.json"))
+    config_path = local(path, "config.json")
+    config = read(config_path)
+    sha = hashlib.sha256(config_path.read_bytes()).hexdigest()
+    base.check(meta["schema_version"] == 2 and meta["episode_id"] == name, "RAW 版本或 ID 不符")
+    base.check(meta["config_sha256"] == sha, "配置快照摘要不符")
+    base.check(quality["valid"] is True and not quality.get("errors"), "采集质检未通过")
+    base.check(meta["training_candidate"] is True, "非训练候选")
+    base.check(bool(base.task.strip()), "缺少任务指令")
+    require(meta["joint_sample_source"] == "encoder"
+            and config.get("recording", {}).get("read_executor_feedback", True) is True,
+            "无真实编码器反馈")
+    cameras = episode_cameras(meta, config)
+    base.check(meta.get("motion_file") == "motion.csv", "采集文件映射不符")
+    local(path, "joints.csv")
+    local(path, "motion.csv")
+    joints, states = load_joint_table(path)
+    commands, targets = load_commands(path, joints)
+    require(len(joints) == meta["num_frames"] > 0, "关节行数异常")
+    times = {c: load_frame_timestamps(local(path, c + "_frames.csv"), strict=True) for c in cameras}
+    require(math.isfinite(quality["duration_sec"]) and quality["duration_sec"] > 0,
+            "采集时长异常")
+    policy = config.get("recording", {})
+    base.check(meta.get("duration_sec") == round(joints[-1], 3), "关节时长不符")
+    for key in ("max_step_rad", "max_gap_sec", "min_overlap_ratio", "min_fps_ratio"):
+        value = policy.get(key, 1)
+        require(math.isfinite(value) and value > 0 and (not key.endswith("ratio") or value <= 1),
+                f"无效质检参数 {key}")
+    for rate in (meta["fps"], *(config["cameras"][c]["fps"] for c in cameras)):
+        require(math.isfinite(rate) and rate > 0, "采集帧率异常")
+    limit = policy.get("max_gap_sec", .25)
+    require(all(0 < b-a <= limit for a, b in zip(commands, commands[1:])),
+            "指令时间戳中断或重复")
+    report = inspect_streams(joints, times, quality["duration_sec"], meta["fps"],
+                             config.get("recording", {}), config["cameras"])
+    base.errors.extend(report["errors"])
+    fps = export.fps if export else None
+    grid = list(training_indices(joints, commands, times, fps)) if export else []
+    accepted = len(grid) if fps == meta["fps"] else sum(
+        1 for _ in training_indices(joints, commands, times, meta["fps"]))
+    base.check(accepted > 0 and quality.get("training_rows") == accepted, "采集质检样本数不符")
+    for c in cameras:
+        require(len(times[c]) == meta["frame_counts"][c] > 0, f"{c} 帧数不符")
+    if export:
+        require(set(cameras) == set(export.cameras), "两份数据相机列表不一致")
+        segments = []
+        for item in grid:
+            if not segments or not math.isclose(item[0]-segments[-1][-1][0], 1/fps, abs_tol=1e-8):
+                segments.append([])
+            segments[-1].append(item)
+        require(export.segments[name] == list(range(len(segments))),
+                "源轨迹片段缺失、重复或顺序错误")
+    videos = {c: local(path, c + ".mp4") for c in cameras}
+    json.dumps(report["streams"], allow_nan=False)
+
+    def populate(clip, i, record):
         if export:
-            require(set(cameras) == set(export.cameras), "两份数据相机列表不一致")
             clip.check(record.get("outcome") == clip.outcome, "导出时任务结果不符")
             clip.check(record["config_sha256"] == sha, "导出时配置摘要不符")
-            fps = export.fps
-            grid = list(training_indices(joints, commands, times, fps))
-            segments = []
-            for item in grid:
-                if not segments or not math.isclose(item[0]-segments[-1][-1][0], 1/fps, abs_tol=1e-8):
-                    segments.append([])
-                segments[-1].append(item)
-            require(export.segments[name] == list(range(len(segments))),
-                    "源轨迹片段缺失、重复或顺序错误")
             selected = segments[clip.segment]
             require(len(selected) == record["frames"]
                     and abs(selected[0][0]-record["grid_start"]) < 1e-6
                     and abs(selected[-1][0]-record["grid_end"]) < 1e-6, "RAW 时间段不匹配")
         else:
-            fps = None
             selected = [(t, j, j, {c: nearest_index(t, times[c]) for c in cameras})
                         for j, t in enumerate(joints)]
         series = dict(names=joint_names(config), gap_limit=limit, cameras=cameras, streams=report["streams"],
@@ -227,19 +231,19 @@ def load_clip(raw, export, i, record):
                       camera_time={}, shape={}, frames={})
         for c in cameras:
             indices = [r[3][c] for r in selected]
-            clip.media["raw", c] = local(path, c + ".mp4"), indices
+            clip.media["raw", c] = videos[c], indices
             series["camera_time"][c] = [times[c][j] for j in indices]
             series["frames"][c] = indices
             cfg = config["cameras"][c]
             series["shape"][c] = [cfg["width"], cfg["height"]]
-        json.dumps(report["streams"], allow_nan=False)
         clip.series = series
         if export:
             export.compare(clip, i, record, selected)
-    except (OSError, LookupError, AttributeError, TypeError, ValueError, ArithmeticError) as exc:
-        clip.errors.append(str(exc) or type(exc).__name__)
-        clip.series.clear()
-    return clip
+
+    return populate
+
+
+LOAD_ERRORS = (OSError, LookupError, AttributeError, TypeError, ValueError, ArithmeticError)
 
 
 def load(raw, dataset=None):
@@ -248,4 +252,25 @@ def load(raw, dataset=None):
     records = export.records if export else [dict(source=p.name)
                                             for p in sorted(raw.glob("episode_*")) if p.is_dir()]
     require(records, "没有找到轨迹")
-    return [load_clip(raw, export, i, r) for i, r in enumerate(records)]
+    groups = {}
+    for i, record in enumerate(records):
+        groups.setdefault(record["source"], []).append(i)
+    clips = [None] * len(records)
+    for name, indices in groups.items():
+        base = Clip(name)
+        try:
+            populate = prepare_source(raw, export, base)
+        except LOAD_ERRORS as exc:
+            base.errors.append(str(exc) or type(exc).__name__)
+            populate = None
+        for i in indices:
+            record = records[i]
+            clip = clips[i] = Clip(name, task=base.task, outcome=base.outcome,
+                                    segment=record.get("segment", 0), errors=base.errors.copy())
+            if populate:
+                try:
+                    populate(clip, i, record)
+                except LOAD_ERRORS as exc:
+                    clip.errors.append(str(exc) or type(exc).__name__)
+                    clip.series.clear()
+    return clips

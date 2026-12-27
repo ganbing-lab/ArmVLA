@@ -7,6 +7,7 @@ from itertools import pairwise
 from pathlib import Path
 
 import av
+from av.codec.hwaccel import HWAccel
 
 from collect.services.validation import inspect_streams
 from collect.timestamps import joint_names
@@ -24,10 +25,13 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def decode(path, shape):
+def decode(path, shape, device=None):
     """Decode to EOF, including unselected frames. Never use the container frame count."""
-    with av.open(str(path)) as video:
+    accel = HWAccel(device, allow_software_fallback=False) if device else None
+    with av.open(str(path), hwaccel=accel) as video:
         stream = video.streams.video[0]
+        if device and not stream.codec_context.is_hwaccel:
+            raise RuntimeError(f"{path}: {device} decoder unavailable")
         stream.codec_context.options = {"err_detect": "explode"}
         for index, frame in enumerate(video.decode(stream)):
             if frame.is_corrupt or (frame.height, frame.width, 3) != shape:
@@ -35,9 +39,10 @@ def decode(path, shape):
             yield frame
 
 
-def selected_frames(source, camera, rows):
+def selected_frames(source, camera, rows, device=None):
     """Monotone sidecar indices allow a bounded-memory sequential decode."""
-    frames = decode(source.path / f"{camera}.mp4", source.shapes[camera])
+    path = source.path / f"{camera}.mp4"
+    frames = decode(path, source.shapes[camera], device)
     index = -1
     try:
         for row in rows:
@@ -48,8 +53,19 @@ def selected_frames(source, camera, rows):
                     raise ValueError(f"{source.path}: missing {camera} frame {target}")
                 index += 1
             yield frame.to_ndarray(format="rgb24")
+        # Unselected tail frames also have to decode, even past the last training sample.
+        count = index + 1 + sum(1 for _ in frames)
+        expected = source.streams[camera]["count"]
+        if count != expected:
+            raise ValueError(f"{path}: decoded {count} frames for {expected} timestamps")
     finally:
         frames.close()
+
+
+def finish_frames(images):
+    for frames in images.values():
+        if next(frames, None) is not None:
+            raise ValueError("Unconsumed training samples")
 
 
 @dataclass
@@ -64,7 +80,7 @@ class Source:
     segments: list[list[dict]]
 
 
-def inspect_episode(path, fps):
+def inspect_episode(path, fps, *, check_video=True):
     data = load_training_data(path)
     meta, quality, config = data.meta, data.quality, data.config
     if meta["episode_id"] != path.name or meta["motion_file"] != "motion.csv":
@@ -110,9 +126,10 @@ def inspect_episode(path, fps):
         shape = (cameras[c]["height"], cameras[c]["width"], 3)
         if any(type(n) is not int or n <= 0 or n % 2 for n in shape[:2]):
             raise ValueError(f"{c}: H.264 yuv420p requires even dimensions")
-        count = sum(1 for _ in decode(path / f"{c}.mp4", shape))
-        if count != len(times[c]):
-            raise ValueError(f"{c}: decoded {count} frames for {len(times[c])} timestamps")
+        if check_video:
+            count = sum(1 for _ in decode(path / f"{c}.mp4", shape))
+            if count != len(times[c]):
+                raise ValueError(f"{c}: decoded {count} frames for {len(times[c])} timestamps")
         shapes[c] = shape
 
     segments = [[rows[0]]]
@@ -124,7 +141,7 @@ def inspect_episode(path, fps):
                   report["streams"], segments)
 
 
-def inspect_batch(raw, episodes, fps):
+def inspect_batch(raw, episodes, fps, *, check_video=True):
     if type(fps) is not int or fps <= 0:
         raise ValueError("fps must be a positive integer")
     available = {p.name: p for p in raw.iterdir() if p.is_dir() and p.name.startswith("episode_")}
@@ -136,7 +153,7 @@ def inspect_batch(raw, episodes, fps):
         try:
             if name not in available:
                 raise ValueError("episode not found")
-            source = inspect_episode(available[name], fps)
+            source = inspect_episode(available[name], fps, check_video=check_video)
             if sources and source.names != sources[0].names:
                 raise ValueError("incompatible joint names")
             if sources and source.shapes != sources[0].shapes:

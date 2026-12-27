@@ -199,6 +199,109 @@ class TestConversion(unittest.TestCase):
         self.assertGreater(len(report["episodes"]), 2)
         self.assertEqual(validate(self.raw, self.output)["frames"], report["total_frames"])
 
+    def test_viewer_reuses_source_without_sharing_segment_errors(self):
+        from train.viewer import data
+        fixture(self.raw, "episode_split", missing=(1,))
+        report = convert(self.raw, self.output, ["episode_split"], cpu=True)
+        report["episodes"][0]["task"] = "wrong"
+        save(self.output / "orca.json", report)
+        with patch.object(data, "load_joint_table", wraps=data.load_joint_table) as read:
+            first, rest = data.load(self.raw, self.output)
+            read.assert_called_once()
+        self.assertIn("任务文本不匹配", first.errors)
+        self.assertEqual(rest.errors, [])
+        self.assertEqual(len(rest.series["time"]), 21)
+        self.assertEqual(rest.segment, 1)
+
+    def test_streaming_singleton_stats_and_batched_readback(self):
+        from lerobot.datasets.dataset_writer import DatasetWriter
+        from train.convert.validate import check_local_shards
+
+        other = fixture(self.raw, "episode_split", missing=(1,))
+        modes = []
+        with patch.object(DatasetWriter, "_save_image", side_effect=AssertionError("PNG path used")):
+            report = convert(self.raw, self.output, [other.name], cpu=True, on_mode=modes.append)
+        self.assertEqual([r["frames"] for r in report["episodes"]], [1, 21])
+        self.assertEqual(modes, ["解码 CPU · 编码 CPU H.264"])
+        self.assertFalse(list(self.output.rglob("*.png")))
+        windows = {"action": [-.05, 0, .05]}
+        ds = LeRobotDataset(REPO, root=self.output, video_backend="pyav", delta_timestamps=windows)
+        reader = check_local_shards(self.output, report["episodes"], windows)
+        for camera in ("chest", "wrist"):
+            key = image_key(camera)
+            self.assertEqual(int(ds.meta.stats[key]["count"].item()), 22 * 48 * 64)
+        for start in range(0, len(ds), 6):
+            indices = list(range(start, min(start + 6, len(ds))))
+            for expected, actual in zip(ds.__getitems__(indices), reader.get_items(indices), strict=True):
+                for key in expected:
+                    if key == "task":
+                        self.assertEqual(actual[key], expected[key])
+                    else:
+                        np.testing.assert_array_equal(actual[key].numpy(), expected[key].numpy())
+
+    def test_codec_probe_allows_independent_fallback(self):
+        from types import SimpleNamespace
+        from train.convert import codecs
+        from train.convert.raw import inspect_batch
+        sources = inspect_batch(self.raw, None, 20)
+        with (patch.object(codecs, "hwdevices_available", return_value=["cuda"]),
+              patch.object(codecs, "decode", side_effect=RuntimeError("decoder unavailable")),
+              patch.object(codecs.av, "codecs_available", {"h264_nvenc"}),
+              patch("lerobot.configs.video.RGBEncoderConfig", side_effect=lambda **kw: SimpleNamespace(**kw)),
+              patch.object(codecs, "probe_encoder") as probe):
+            device, encoder = codecs.select_codecs(sources, 20)
+            self.assertIsNone(device)
+            self.assertEqual(encoder.vcodec, "h264_nvenc")
+            probe.side_effect = ValueError("encoder unavailable")
+            device, encoder = codecs.select_codecs(sources, 20)
+            self.assertIsNone(device)
+            self.assertEqual(encoder.vcodec, "h264")
+            self.assertEqual(probe.call_count, 2)
+
+    def test_failed_hardware_retry_is_clean(self):
+        from train.convert import to_lerobot
+        from train.convert.codecs import select_codecs
+        cpu = select_codecs([], 20, cpu=True)
+        attempts = []
+        original = to_lerobot.write_dataset
+
+        def attempt(root, sources, report, decoder, encoder, progress):
+            attempts.append(root)
+            if decoder:
+                root.mkdir()
+                (root / "partial").touch()
+                raise RuntimeError("device lost")
+            self.assertFalse(attempts[0].exists())
+            return original(root, sources, report, decoder, encoder, progress)
+
+        modes = []
+        with (patch.object(to_lerobot, "select_codecs", side_effect=[("cuda", cpu[1]), cpu]),
+              patch.object(to_lerobot, "write_dataset", side_effect=attempt)):
+            convert(self.raw, self.output, on_mode=modes.append)
+        self.assertEqual(len(attempts), 2)
+        self.assertIn("device lost", modes[1])
+        self.assertNotIn("GPU", modes[-1])
+        self.assertFalse((self.output / "partial").exists())
+        self.assertEqual(validate(self.raw, self.output)["frames"], 23)
+
+    def test_validation_decodes_unselected_tail_once(self):
+        from train.convert import raw
+        convert(self.raw, self.output, cpu=True)
+        original = raw.decode
+        opened = []
+
+        def extra(path, shape, device=None):
+            opened.append(path)
+            for frame in original(path, shape, device):
+                yield frame
+            if path.stem == "wrist":
+                yield frame
+
+        with patch.object(raw, "decode", side_effect=extra):
+            with self.assertRaisesRegex(ValueError, "decoded 26"):
+                validate(self.raw, self.output)
+        self.assertEqual(len(opened), 2)
+
     def test_single_frame_segment(self):
         other = fixture(self.raw, "episode_short", missing=(1,))
         report = convert(self.raw, self.output, [other.name])
