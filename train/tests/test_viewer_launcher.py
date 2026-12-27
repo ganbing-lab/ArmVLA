@@ -16,7 +16,7 @@ class LauncherTest(unittest.TestCase):
             run.return_value.returncode = 0
             self.assertEqual(app.main([]), 0)
             run.assert_called_once_with(
-                [str(python), "-m", "train.viewer", "--raw", "dataset/raw"], cwd=root)
+                [str(python), "-m", "train.viewer", "--auto", "--raw", "dataset/raw"], cwd=root)
 
     def test_forward_options_and_exit_status(self):
         with patch.object(Path, "is_file", return_value=True), patch.object(app.subprocess, "run") as run:

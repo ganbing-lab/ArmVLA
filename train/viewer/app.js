@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 const fmt = (v, n = 4) => Number(v).toFixed(n);
 const paths = {
   database: "M4 5a8 3 0 1 0 16 0 8 3 0 1 0-16 0v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0",
+  convert: "M4 7h16l-4-4m4 14H4l4 4M4 7l4 4m12 6-4-4",
   keys: "M2 5H22V19H2ZM6 9h.2M10 9h.2M14 9h.2M18 9h.2M6 12h.2M10 12h.2M14 12h.2M18 12h.2M8 15h8",
   shield: "M12 2l8 3v6q0 7-8 11-8-4-8-11V5ZM8 12l3 3 5-6",
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6",
@@ -592,6 +593,7 @@ document.addEventListener("keydown", (e) => {
   if (
     !data ||
     $("modal").open ||
+    $("conversion").open ||
     e.altKey ||
     e.ctrlKey ||
     e.metaKey ||
@@ -611,13 +613,206 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) pause();
 });
 window.addEventListener("resize", render);
-get("/api/catalog")
-  .then((result) => {
-    catalog = result;
-    $("dataset").textContent = catalog.paired ? "RAW + LeRobot" : "RAW";
-    if (!catalog.paired) mode = "raw";
-    select(0);
-  })
-  .catch((err) => {
-    $("task").textContent = "加载失败 · " + err.message;
+
+let options, busy = false, action = "convert", pollTimer;
+const sourceBoxes = () => [...$("sourceList").querySelectorAll("input")];
+const checked = () => sourceBoxes().filter((box) => !box.disabled && box.checked).map((box) => box.value);
+
+function updateForm() {
+  const count = checked().length;
+  $("selection").textContent = "已选 " + count + " / " + options.sources.length + " 条 RAW";
+  const parts = [options.root, $("group").value.trim(), $("exportName").value.trim()];
+  $("outputPath").textContent = parts.filter(Boolean).join(options.root.includes("\\") ? "\\" : "/");
+  const create = action === "convert";
+  $("exportName").required = create;
+  $("createFields").hidden = !create;
+  $("verifyFields").hidden = create;
+  $("installNotice").hidden = !options.setup;
+  $("startJob").textContent = create ? "转换并验证" : "开始验证";
+  $("jobHint").textContent = create ? "质检异常项不可选。验证通过后自动打开对照。" :
+    options.datasets.length ? "验证期间可以继续浏览。" : "还没有可验证的数据集。";
+  $("startJob").disabled = busy || (options.setup && !$("install").checked) ||
+    (create ? !count || !$("exportName").value.trim() : !$("verifyTarget").value);
+  document.querySelectorAll("[data-action]").forEach((button) =>
+    button.setAttribute("aria-pressed", button.dataset.action === action));
+}
+
+function pick(all) {
+  sourceBoxes().forEach((box, i) => {
+    const c = options.sources[i];
+    box.disabled = c.errors.length > 0 || !c.count || ($("onlySuccess").checked && c.label.outcome !== "success");
+    box.checked = !box.disabled && all;
   });
+  updateForm();
+}
+
+function prepareForm() {
+  $("sourceList").replaceChildren();
+  for (const c of options.sources) {
+    const row = el("label");
+    const box = el("input");
+    box.type = "checkbox";
+    box.value = c.source;
+    const info = el("strong", c.task || "无任务描述");
+    info.append(el("small", c.source));
+    row.append(box, info, el("span", c.errors.length ? "质检异常" : c.count + " 帧",
+      c.errors.length ? "failure" : ""), el("span", outcomes[c.label.outcome], c.label.outcome));
+    row.title = c.errors.join(" · ");
+    $("sourceList").append(row);
+  }
+  $("exportName").value = "orca_" + new Date().toLocaleDateString("sv-SE").replaceAll("-", "") +
+    "_" + new Date().toTimeString().slice(0, 8).replaceAll(":", "");
+  $("install").checked = false;
+  pick(true);
+}
+
+function jobError(message) {
+  $("jobError").textContent = message;
+  $("jobError").hidden = !message;
+}
+
+function showStatus(job) {
+  $("jobReport").hidden = job.status === "idle";
+  if ($("jobReport").hidden) return;
+  $("jobLog").hidden = !job.log.length;
+  $("stage").textContent = job.stage + (job.status === "running" ? " · 可关闭面板继续浏览" : "");
+  $("stage").className = job.status === "failed" ? "failure" : "";
+  $("jobPath").textContent = job.path;
+  $("amount").textContent = job.total ? job.done + " / " + job.total + " 帧" : "";
+  $("meter").hidden = job.status !== "running";
+  if (job.total) {
+    $("meter").max = job.total;
+    $("meter").value = job.done;
+  } else $("meter").removeAttribute("value");
+  const log = job.log.join("\n");
+  if ($("jobLog").textContent !== log) {
+    $("jobLog").textContent = log;
+    $("jobLog").scrollTop = $("jobLog").scrollHeight;
+  }
+}
+
+function setBusy(value, title = "数据集转换") {
+  busy = value;
+  $("settings").disabled = value;
+  $("dataset").disabled = value || options.datasets.length === 0;
+  $("jobButton").textContent = title;
+  updateForm();
+}
+
+async function refreshOptions() {
+  options = await get(api("options"));
+  const entries = options.datasets.map((key) => new Option("LeRobot · " + (key === "." ? options.root : key), key));
+  $("dataset").replaceChildren(new Option("全部 RAW", ""), ...entries);
+  $("dataset").value = options.current;
+  $("verifyTarget").replaceChildren(...entries.map((e) => new Option(e.text, e.value)));
+  if (options.current) $("verifyTarget").value = options.current;
+  $("dataset").disabled = busy || !entries.length;
+}
+
+async function loadCatalog() {
+  clearRequests();
+  catalog = await get("/api/catalog");
+  mode = catalog.paired ? "both" : "raw";
+  $("filter").value = $("search").value = "";
+  await select(0);
+  await refreshOptions();
+  $("convert").disabled = false;
+}
+
+async function monitor(job) {
+  clearTimeout(pollTimer);
+  showStatus(job);
+  if (job.status === "running") {
+    setBusy(true, job.stage + "中…");
+    pollTimer = setTimeout(async () => {
+      try {
+        await monitor(await get("/api/job"));
+      } catch (err) {
+        jobError(err.message + "，请刷新页面查看任务状态");
+        $("jobButton").textContent = "重新连接";
+        busy = false;
+      }
+    }, 850);
+    return;
+  }
+  if (job.status === "done") {
+    await loadCatalog();
+    prepareForm();
+    $("conversion").close();
+    notify(job.log.findLast((line) => line.startsWith("通过 ·")) || "已切换数据集", true);
+  } else if (job.status === "failed") {
+    await refreshOptions();
+    if (!$("conversion").open) notify("任务失败 · 请打开数据集转换查看日志");
+  }
+  setBusy(false);
+}
+
+async function submitJob(params) {
+  pause();
+  jobError("");
+  setBusy(true, "准备中…");
+  try {
+    const job = await get(api("job"), { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params) });
+    await monitor(job);
+  } catch (err) {
+    setBusy(false);
+    $("dataset").value = options.current;
+    if ($("conversion").open) jobError(err.message);
+    else notify(err.message);
+  }
+}
+
+$("dataset").onchange = () => submitJob({ action: "open", key: $("dataset").value });
+$("convert").onclick = async () => {
+  pause();
+  if (!busy) {
+    try {
+      await refreshOptions();
+      prepareForm();
+      jobError("");
+      const job = await get("/api/job");
+      if (job.status === "running") await monitor(job);
+      else {
+        setBusy(false);
+        showStatus(job);
+      }
+    } catch (err) {
+      notify(err.message);
+      return;
+    }
+  }
+  $("conversion").showModal();
+};
+$("closeJob").onclick = () => $("conversion").close();
+$("pickAll").onclick = $("onlySuccess").onchange = () => pick(true);
+$("pickNone").onclick = () => pick(false);
+$("jobForm").oninput = updateForm;
+document.querySelectorAll("[data-action]").forEach((btn) => {
+  btn.onclick = () => {
+    action = btn.dataset.action;
+    jobError("");
+    updateForm();
+  };
+});
+$("jobForm").onsubmit = (e) => {
+  e.preventDefault();
+  if (busy || $("startJob").disabled) return;
+  const params = { action, setup: $("install").checked };
+  if (action === "convert") Object.assign(params, {
+    sources: checked(), successOnly: $("onlySuccess").checked, fps: Number($("fps").value),
+    name: $("exportName").value.trim(), group: $("group").value.trim(),
+  });
+  else params.key = $("verifyTarget").value;
+  submitJob(params);
+};
+
+loadCatalog().then(async () => {
+  const job = await get("/api/job");
+  if (job.status === "running") {
+    prepareForm();
+    await monitor(job);
+  }
+}).catch((err) => {
+  $("task").textContent = "加载失败 · " + err.message;
+});

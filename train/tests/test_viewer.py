@@ -5,6 +5,7 @@ import json
 import tempfile
 import threading
 import unittest
+from unittest.mock import Mock, patch
 from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError
@@ -21,7 +22,7 @@ try:
 except ModuleNotFoundError:
     av = None
 else:
-    from train.viewer.__main__ import Labels, Viewer
+    from train.viewer.__main__ import Handler, Labels, Viewer
     from train.viewer.data import load
 
 
@@ -112,6 +113,126 @@ class ViewerTest(unittest.TestCase):
         write(self.ds / "meta/info.json", dict(codebase_version="v3.0", fps=20, total_episodes=1,
               total_tasks=1, total_frames=7, features=features, data_path="data/{chunk_index}/{file_index}.parquet",
               video_path="videos/{video_key}/{file_index}.mp4"))
+
+    def test_cancelled_responses_do_not_retry(self):
+        for error in (ConnectionAbortedError(10053, "aborted"), BrokenPipeError(), ConnectionResetError()):
+            for part in ("headers", "body"):
+                with self.subTest(error=error, part=part):
+                    handler = object.__new__(Handler)
+                    handler.send_response = Mock()
+                    handler.send_header = Mock()
+                    handler.end_headers = Mock(side_effect=error if part == "headers" else None)
+                    handler.wfile = Mock()
+                    handler.wfile.write.side_effect = error
+                    handler.send_data(b"jpeg", "image/jpeg")
+                    self.assertTrue(handler.close_connection)
+                    handler.send_response.assert_called_once_with(200)
+                    self.assertEqual(handler.wfile.write.call_count, int(part == "body"))
+
+    def test_auto_discovery_and_switching(self):
+        self.prepare()
+        root = self.raw.parent / "exports"
+        self.ds.rename(root)
+        with Viewer(0, self.raw, None, self.labels, root, auto=True) as server:
+            self.assertEqual(server.active.path, root)
+            self.assertEqual(server.options(server.active)["current"], ".")
+            self.assertEqual(len(server.clips[0].series["lr_action"]), 7)
+            server.activate(None)
+            self.assertEqual(len(server.clips[0].series["time"]), 9)
+        write(root / "orca.json", {})
+        with Viewer(0, self.raw, None, self.labels, root, auto=True) as server:
+            self.assertIsNone(server.active.path)
+
+    def test_existing_default_dataset_gets_separate_export_root(self):
+        from contextlib import chdir
+        self.prepare()
+        root = self.raw.parent / "dataset"
+        root.mkdir()
+        self.ds.rename(root / "lerobot")
+        with chdir(root.parent), Viewer(0, self.raw, None, self.labels, auto=True) as server:
+            self.assertEqual(server.active.path, root / "lerobot")
+            self.assertEqual(server.jobs.root, root / "lerobot-exports")
+            self.assertIn(root / "lerobot", server.jobs.choices().values())
+
+    def test_job_guards_and_failed_validation(self):
+        self.prepare()
+        root = self.raw.parent / "exports"
+        body = dict(action="convert", name="demo", group="pick", sources=[self.ep.name], fps=20)
+        with Viewer(0, self.raw, None, self.labels, root) as server:
+            jobs = server.jobs
+            sources = {c["source"]: c for c in server.summaries(server.library)}
+            for bad in [dict(group="../x"), dict(name=".."), dict(name="CON"), dict(name="C:x"),
+                        dict(name="a/b"), dict(fps=20.0), dict(fps=0), dict(sources=[]),
+                        dict(sources=["episode_missing"]), dict(sources=[self.ep.name]*2),
+                        dict(successOnly=True), dict(action="validate", key="../ds")]:
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    jobs.start({**body, **bad}, sources)
+            with patch("train.viewer.jobs.needs_setup", return_value=True):
+                with self.assertRaisesRegex(ValueError, "确认安装"):
+                    jobs.start(body, sources)
+            self.assertFalse(root.exists())
+            destination = root / "pick/demo"
+            destination.mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "已存在"):
+                jobs.start(body, sources)
+            destination.rmdir()
+            gate = threading.Event()
+            started = threading.Event()
+
+            def reject(cmd, params):
+                Path(params["dataset"]).mkdir()
+                started.set()
+                gate.wait(5)
+                raise RuntimeError("validation failed")
+
+            server.labels.save(server.clips[0], "success", None)
+            sources = {c["source"]: c for c in server.summaries(server.library)}
+            with patch("train.viewer.jobs.needs_setup", return_value=False), patch.object(jobs, "command", reject):
+                jobs.start(dict(body, successOnly=True), sources)
+                try:
+                    self.assertTrue(started.wait(5))
+                    with self.assertRaisesRegex(ValueError, "已有任务"):
+                        jobs.start(body, sources)
+                finally:
+                    gate.set()
+                    jobs.thread.join(5)
+            self.assertEqual(jobs.snapshot()["status"], "failed")
+            self.assertIn("validation failed", jobs.snapshot()["log"][-1])
+            self.assertEqual(list(destination.parent.iterdir()), [])
+            self.assertIs(server.active, server.library)
+
+    def test_job_api_origin_and_stale_instances(self):
+        self.prepare()
+        root = self.raw.parent / "exports"
+        root.mkdir()
+        self.ds.rename(root / "pick")
+        with Viewer(0, self.raw, None, self.labels, root) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            url = "http://" + server.host
+            prefix = url + f"/api/{server.instance}/"
+            try:
+                def submit(origin):
+                    request = Request(prefix + "job", b'{"action":"open","key":"pick"}',
+                                      {"Content-Type": "application/json", "Origin": origin})
+                    with urlopen(request, timeout=5) as response:
+                        self.assertEqual(response.status, 202)
+                        return json.load(response)
+                with self.assertRaises(HTTPError) as error:
+                    submit("http://invalid.test")
+                self.assertEqual(error.exception.code, 403)
+                self.assertEqual(submit(url)["status"], "running")
+                server.jobs.thread.join(5)
+                with urlopen(url + "/api/job", timeout=5) as response:
+                    self.assertEqual(json.load(response)["status"], "done")
+                self.assertEqual(server.active.path, root / "pick")
+                with self.assertRaises(HTTPError):
+                    submit(url)
+                with self.assertRaises(HTTPError):
+                    urlopen(prefix + "clip/0", timeout=5)
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_dynamic_views_and_seeking(self):
         for count in (1, 2, 3):

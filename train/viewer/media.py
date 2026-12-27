@@ -53,12 +53,15 @@ class Video:
             raise ValueError("无法定位目标帧")
 
     def close(self):
-        if self.container:
-            self.container.close()
+        with self.lock:
+            if self.container:
+                self.container.close()
+                self.container = None
+                self.index = -1
 
 
-def inspect_videos(clips):
-    videos = {}
+def inspect_videos(clips, shared=None):
+    videos = dict(shared or {})
     for clip in clips:
         if not clip.series:
             continue

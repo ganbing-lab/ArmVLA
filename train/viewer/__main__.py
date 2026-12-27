@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 import webbrowser
 
+from .jobs import Jobs, needs_setup
 from .data import load, read, require
 from .media import inspect_videos
 
@@ -57,30 +58,99 @@ class Labels:
             return record
 
 
-class Viewer(ThreadingHTTPServer):
-    def __init__(self, port, raw, dataset, labels):
-        labels = labels.resolve()
-        require(labels.suffix == ".json" and not any(labels.is_relative_to(p.resolve())
-                for p in (raw, dataset) if p), "请在输入数据目录之外指定 JSON 标注文件")
+class Catalog:
+    def __init__(self, raw, dataset=None, shared=None):
         self.instance = uuid4().hex
-        self.labels = Labels(labels, raw)
+        self.path = dataset
         self.clips = load(raw, dataset)
-        self.videos = inspect_videos(self.clips)
+        self.videos = inspect_videos(self.clips, shared)
         self.name = (dataset or raw).name
-        self.paired = bool(dataset)
+
+    def close(self, shared):
+        for path, video in self.videos.items():
+            if path not in shared and not isinstance(video, str):
+                video.close()
+
+
+class Viewer(ThreadingHTTPServer):
+    def __init__(self, port, raw, dataset, labels, exports=None, auto=False):
+        self.raw = raw.resolve()
+        labels = labels.resolve()
+        dataset = dataset.resolve() if dataset else None
+        legacy = None
+        if exports is None:
+            exports = Path("dataset/lerobot")
+            # Older CLI exports may occupy the entire default output directory.
+            if (exports / "orca.json").is_file():
+                legacy = exports.resolve()
+                exports = exports.with_name("lerobot-exports")
+        exports = exports.resolve()
+        require(not exports.is_relative_to(self.raw), "导出目录不能在 RAW 内")
+        require(labels.suffix == ".json" and not any(labels.is_relative_to(p)
+                for p in (self.raw, dataset, legacy, exports) if p), "请在输入数据目录之外指定 JSON 标注文件")
+        self.labels = Labels(labels, self.raw)
+        self.library = Catalog(self.raw)
+        self.active = self.library
+        self.jobs = Jobs(self.raw, exports, dataset or legacy, self.activate)
+        if dataset:
+            self.activate(dataset)
+        elif auto:
+            for path in sorted(self.jobs.choices().values(), key=lambda p: p.stat().st_mtime, reverse=True):
+                try:
+                    self.activate(path, strict=True)
+                    break
+                except Exception as exc:
+                    print(f"跳过无法对照的数据集 {path} · {exc}", flush=True)
         super().__init__(("127.0.0.1", port), Handler)
         self.host = f"127.0.0.1:{self.server_port}"
 
+    def activate(self, path, strict=False):
+        view = Catalog(self.raw, path, self.library.videos) if path else self.library
+        if strict:
+            require(all(c.series and not c.errors for c in view.clips), "数据与当前 RAW 不匹配或质检异常")
+        old, self.active = self.active, view
+        if old is not self.library:
+            old.close(self.library.videos)
+
+    @property
+    def clips(self):
+        return self.active.clips
+
+    @property
+    def videos(self):
+        return self.active.videos
+
+    @property
+    def instance(self):
+        return self.active.instance
+
+    def summaries(self, view):
+        with self.labels.lock:
+            return [dict(**c.summary(), label=self.labels.get(c)) for c in view.clips]
+
+    def options(self, view):
+        choices = self.jobs.choices()
+        return dict(sources=self.summaries(self.library), root=str(self.jobs.root),
+                    datasets=list(choices), setup=needs_setup(),
+                    current=next((k for k, p in choices.items() if p == view.path), ""))
+
     def server_close(self):
         super().server_close()
-        for v in self.videos.values():
-            if not isinstance(v, str):
-                v.close()
+        if self.jobs.thread:
+            self.jobs.thread.join()
+        self.active.close(self.library.videos)
+        self.library.close({})
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionError:
+            self.close_connection = True
 
     def send_data(self, data, kind="application/json", status=200):
         if kind == "application/json":
@@ -93,8 +163,12 @@ class Handler(BaseHTTPRequestHandler):
                          "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; "
                          "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except ConnectionError:
+            # A cancelled browser fetch cannot receive a second (error) response.
+            self.close_connection = True
 
     def do_GET(self):
         s = self.server
@@ -105,41 +179,50 @@ class Handler(BaseHTTPRequestHandler):
             if key in ASSETS:
                 filename, kind = ASSETS[key]
                 return self.send_data((STATIC / filename).read_bytes(), kind)
+            view = s.active
             if key == "api/catalog":
-                return self.send_data(dict(instance=s.instance, name=s.name, paired=s.paired, labels=str(s.labels.path),
-                                           clips=[dict(**c.summary(), label=s.labels.get(c))
-                                                  for c in s.clips]))
-            require(key.startswith(f"api/{s.instance}/"), "服务已更新，请刷新页面")
-            key = key.removeprefix(f"api/{s.instance}/")
+                return self.send_data(dict(instance=view.instance, name=view.name, paired=bool(view.path),
+                                           labels=str(s.labels.path), clips=s.summaries(view)))
+            if key == "api/job":
+                return self.send_data(s.jobs.snapshot())
+            require(key.startswith(f"api/{view.instance}/"), "服务或数据集已更新，请刷新页面")
+            key = key.removeprefix(f"api/{view.instance}/")
+            if key == "options":
+                return self.send_data(s.options(view))
             if match := re.fullmatch(r"clip/(\d+)", key):
-                return self.send_data(s.clips[int(match[1])].series)
+                return self.send_data(view.clips[int(match[1])].series)
             if match := re.fullmatch(r"frame/(\d+)/(raw|lr)/(\d+)/(\d+)", key):
-                clip = s.clips[int(match[1])]
+                clip = view.clips[int(match[1])]
                 camera = clip.series["cameras"][int(match[3])]
                 video, indices = clip.media[match[2], camera]
-                decoder = s.videos[video]
+                decoder = view.videos[video]
                 require(not isinstance(decoder, str), str(decoder))
                 return self.send_data(decoder.preview(indices[int(match[4])]), "image/jpeg")
             return self.send_error(404)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             pass
         except (OSError, LookupError, ValueError, RuntimeError) as exc:
             self.send_data(dict(error=str(exc)), status=422)
 
     def do_POST(self):
         s = self.server
-        match = re.fullmatch(r"/api/([a-f0-9]+)/label/(\d+)", self.path)
+        match = re.fullmatch(r"/api/([a-f0-9]+)/(?:label/(\d+)|job)", self.path)
         if (not match or self.headers.get("Host") != s.host
                 or self.headers.get("Origin") != "http://" + s.host
                 or self.headers.get_content_type() != "application/json"):
             return self.send_error(403)
         try:
+            view = s.active
+            require(match[1] == view.instance, "服务或数据集已更改，请刷新页面")
             size = int(self.headers.get("Content-Length", "0"))
-            require(0 < size <= 1024, "请求长度异常")
+            require(0 < size <= (1024 if match[2] else 1024 * 1024), "请求长度异常")
             data = json.loads(self.rfile.read(size))
-            clip = s.clips[int(match[2])]
-            require(match[1] == s.instance and data["source"] == clip.source,
-                    "服务或源轨迹已更改，请刷新页面")
+            require(isinstance(data, dict), "请求格式错误")
+            if not match[2]:
+                sources = {c["source"]: c for c in s.summaries(s.library)}
+                return self.send_data(s.jobs.start(data, sources), status=202)
+            clip = view.clips[int(match[2])]
+            require(data["source"] == clip.source, "轨迹已更改，请刷新页面")
             record = s.labels.save(clip, data["outcome"], data["updated"])
             self.send_data(record)
         except (OSError, LookupError, ValueError, TypeError) as exc:
@@ -150,12 +233,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw", type=Path, required=True)
     parser.add_argument("--dataset", type=Path)
+    parser.add_argument("--exports", type=Path)
+    parser.add_argument("--auto", action="store_true", help="open newest compatible export")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--labels", type=Path, default=Path("output/annotations.json"))
     parser.add_argument("--no-open", action="store_true")
     args = parser.parse_args()
     print("正在核对轨迹并解码视频…", flush=True)
-    with Viewer(args.port, args.raw, args.dataset, args.labels) as server:
+    with Viewer(args.port, args.raw, args.dataset, args.labels, args.exports, args.auto) as server:
         url = "http://" + server.host + "/"
         print(url, flush=True)
         if not args.no_open:
