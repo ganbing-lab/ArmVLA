@@ -235,7 +235,10 @@ class TestRecording(unittest.TestCase):
         self.assertTrue(rows)
         self.assertTrue(all(row[1:] == ['0.250000'] * 7 for row in rows))
         with open(os.path.join(rec.last_episode_dir, 'meta.json'), encoding='utf-8') as f:
-            self.assertEqual(json.load(f)['joint_sample_source'], 'command')
+            meta = json.load(f)
+            self.assertEqual(meta['joint_sample_source'], 'command')
+            self.assertIsNone(meta['telemetry_file'])
+        self.assertFalse(os.path.exists(os.path.join(rec.last_episode_dir, 'telemetry.csv')))
 
     def test_missing_joint_samples_leave_episode_unpublished(self):
         ids = list(range(1, 8))

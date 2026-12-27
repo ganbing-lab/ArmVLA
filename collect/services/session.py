@@ -2,6 +2,13 @@
 from dataclasses import dataclass
 from queue import Full, Queue
 from threading import Lock, Thread
+from typing import NamedTuple
+
+
+class JointTelemetry(NamedTuple):
+    velocity_rad_s: float
+    current_ma: float
+    load_pct: float
 
 
 @dataclass(frozen=True)
@@ -12,6 +19,7 @@ class Cycle:
     command: tuple
     controller_time: float
     controller: tuple
+    telemetry: tuple[JointTelemetry, ...] | None = None
 
 
 class SampleChannel:

@@ -52,6 +52,7 @@ Arm/
 │   ├── raw/                    # Windows采集的原始数据
 │   │   └── episode_YYYYMMDD_NNN/
 │   │       ├── joints.csv      # 执行臂实际角度时序（含采样时间戳）
+│   │       ├── telemetry.csv   # 执行臂角速度、电流和负载（开启回读时）
 │   │       ├── motion.csv      # 实际发送指令和操控臂输入
 │   │       ├── config.json     # 配置快照
 │   │       ├── quality.json    # 采集质量
@@ -128,6 +129,8 @@ timestamp, j1, j2, j3, j4, j5, j6, gripper
 
 - `timestamp`：相对 episode 起始时刻的秒数（`time.perf_counter()` 差值），每行是**实际采样时刻**，因此行间距有轻微抖动，不保证严格 1/50s。
 - 关节角度单位：**弧度**，由舵机编码器原始值（0-4095）线性映射到关节物理范围。
+
+默认开启执行臂回读。飞特 ST3215 12V 的六个关节和夹爪在读取位置时同步采集**角速度（rad/s）、电流（mA）和负载（%）**，写入同目录的 [`telemetry.csv`](docs/data_format.md#telemetrycsv)。两张表逐行使用相同的时间戳。负载是舵机的相对负载读数，不能直接当作夹持力。关闭回读时仅记录指令和操控臂输入，不生成遥测表。
 
 每个 episode 还有两份逐帧时间戳 sidecar：
 

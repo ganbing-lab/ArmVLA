@@ -9,6 +9,7 @@
 ```
 episode_YYYYMMDD_NNN/
 ├── joints.csv          # 执行臂实际关节角度时序（带采样时间戳）
+├── telemetry.csv       # 开启回读时，执行臂各关节的角速度、电流和负载
 ├── motion.csv          # 控制周期的指令、操控臂输入及时间戳
 ├── config.json         # 采集配置快照
 ├── quality.json        # 验收结果或失败原因
@@ -50,6 +51,22 @@ timestamp,j1,j2,j3,j4,j5,j6,gripper
 
 时间戳取每个样本**实际回读完成的时刻**，因此相邻行间隔在 20ms 附近轻微抖动，并不严格等间隔——这是正常的，转换时按时间戳对齐即可。
 
+### telemetry.csv
+
+开启执行臂回读时，采集程序用一次同步读请求取飞特 ST3215 12V 每台舵机的地址 56 至 70。位置和三项遥测取自同一回复。任一舵机缺少有效回复就跳过整个周期，不沿用旧值。保存前校验表头、行数、有限值及与 `joints.csv` 逐行相同的时间戳。
+
+首列为 `timestamp`（秒）。其余 21 列按 `executor_servos.joint_names` 排列，每个关节连续三列，默认从 `j1` 到 `gripper`。以下以第一个关节为例。
+
+| 列 | 单位 | 来源与方向 |
+|----|------|-----------|
+| `j1_velocity_rad_s` | rad/s | 地址 58 的实测速度（步/秒），按位置标定的 `range_rad / range_enc` 换算，应用 `reverse`，与关节角度正方向一致 |
+| `j1_current_ma` | mA | 地址 69 的电流，每计数 6.5 mA，保留舵机符号 |
+| `j1_load_pct` | % | 地址 60 的相对负载，每计数 0.1 个百分点，保留舵机方向。不能直接换算成力矩或夹持力 |
+
+[寄存器表](https://github.com/commanderfun/STS3215/blob/main/REGISTER_REFERENCE.md)和 [SMS_STS 解码实现](https://github.com/Robot-Maker-SAS/FeetechServo/blob/main/SMS_STS.cpp)中的双字节值按小端读取。速度、电流用第 15 位表示符号，负载用第 10 位（从 0 编号）。更换型号或固件时请核对单位和符号。
+
+`meta.json.telemetry_file` 指向此表。关闭回读时为 `null`，旧录制可没有此字段。此表随 RAW 数据保留，现有 LeRobot 转换仍输出七维位置和七维指令。
+
 ### 逐帧时间戳 sidecar
 
 相机线程写 mp4 的同时，把每一帧的时间戳写进 sidecar（与 mp4 帧顺序一一对应）：
@@ -78,6 +95,7 @@ frame_index,timestamp
   "duration_sec": 8.5,
   "num_frames": 425,
   "joint_sample_source": "encoder",
+  "telemetry_file": "telemetry.csv",
   "fps": 30,
   "cameras": ["chest", "wrist"],
   "frame_counts": {"chest": 255, "wrist": 254},

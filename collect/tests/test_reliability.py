@@ -14,11 +14,16 @@ from collect.config import load_config
 from collect.core.camera import CameraConfig, DualCamera, Frame, cameras_from_config
 from collect.core.mirror import MirrorController
 from collect.core.recorder import EpisodeRecorder
-from collect.services.session import Cycle, release_devices
+from collect.core.servo import ArmServos, ServoCalibration
+from collect.services.session import Cycle, JointTelemetry, release_devices
 from collect.services.validation import inspect_streams
 from collect.tests.test_mirror import FakeArm
 from collect.tests.test_recorder import FakeCameras, make_temp_dir
+from collect.tests.test_servo import feedback_response, make_bus
 from collect.timestamps import DEFAULT_NAMES, load_joint_table, load_commands
+
+
+TELEMETRY = tuple(JointTelemetry(i, i * 6.5, -i / 10) for i in range(1, 8))
 
 
 class TestReliability(unittest.TestCase):
@@ -87,10 +92,64 @@ class TestReliability(unittest.TestCase):
             for i in range(500):
                 t = 100 + i / 50
                 self.mirror.samples.publish(Cycle(t + .002, (0,) * 7, t + .001,
-                                                  (.1,) * 7, t, (.2,) * 7))
+                                                  (.1,) * 7, t, (.2,) * 7, TELEMETRY))
             clock.perf_counter.return_value = 110
             rec.stop()
         return Path(rec.last_episode_dir)
+
+    def test_serial_feedback_reaches_csv_and_missing_gripper_skips_whole_cycle(self):
+        ids = self.mirror.executor_arm.ids
+        bus = make_bus()
+        cal = ServoCalibration(load_config()['servo_calibration'])
+        self.mirror.executor_arm = ArmServos(bus, ids, cal)
+        rec = EpisodeRecorder(self.mirror, FakeCameras(2, 2), self.root)
+        with patch('collect.core.recorder.time', wraps=time) as clock, patch(
+                'collect.core.mirror.sample_clock') as sample_clock:
+            clock.perf_counter.return_value = 100
+            rec.start()
+            try:
+                for i in range(3):
+                    sample_clock.return_value = 100 + i * 0.02
+                    bus.ser._responses.append(b''.join(
+                        feedback_response(sid, 2047, 100, 0x400 | sid, i + sid)
+                        for sid in ids if not (sid == 7 and i == 1)))
+                    self.assertEqual(self.mirror._tick(), i != 1)
+            finally:
+                clock.perf_counter.return_value = 100.05
+                rec.stop()
+        ep = Path(rec.last_episode_dir)
+        with (ep / 'telemetry.csv').open() as source:
+            rows = list(csv.DictReader(source))
+        self.assertEqual([float(r['timestamp']) for r in rows], load_joint_table(ep)[0])
+        self.assertEqual([float(r['gripper_current_ma']) for r in rows], [45.5, 58.5])
+        self.assertLess(float(rows[0]['j2_velocity_rad_s']), 0)
+        self.assertEqual(float(rows[0]['gripper_load_pct']), -0.7)
+
+    def test_incomplete_or_nonfinite_telemetry_never_published(self):
+        for values in (None, TELEMETRY[:-1], (JointTelemetry(0, float('nan'), 0),) * 7):
+            with self.subTest(values=values):
+                rec = EpisodeRecorder(self.mirror, FakeCameras(), self.root)
+                rec.start()
+                t = time.perf_counter()
+                self.mirror.samples.publish(Cycle(t, (0,)*7, t, (0,)*7, t, (0,)*7, values))
+                with self.assertRaisesRegex(RuntimeError, '遥测'):
+                    rec.stop()
+                self.assertTrue(rec._telemetry.closed)
+                self.assertFalse((Path(rec.last_episode_dir) / 'meta.json').exists())
+
+    def test_misaligned_telemetry_never_published(self):
+        original = EpisodeRecorder._close_tables
+
+        def corrupt_timestamp(rec):
+            original(rec)
+            path = Path(rec.last_episode_dir) / 'telemetry.csv'
+            header, first, rest = path.read_text().split('\n', 2)
+            path.write_text(header + '\n999,' + first.split(',', 1)[1] + '\n' + rest)
+
+        with patch.object(EpisodeRecorder, '_close_tables', corrupt_timestamp):
+            with self.assertRaisesRegex(ValueError, '关节时间戳不一致'):
+                self.record(300)
+        self.assertFalse((next(self.root.iterdir()) / 'meta.json').exists())
 
     def test_adjacent_ticks_can_share_a_clock_reading(self):
         ep = self.record(300)
@@ -121,7 +180,16 @@ class TestReliability(unittest.TestCase):
         meta = json.loads((ep / 'meta.json').read_text(encoding='utf8'))
         self.assertTrue(meta['training_candidate'])
         self.assertEqual(len(meta['config_sha256']), 64)
-        self.assertEqual(len(load_joint_table(ep)[0]), 500)
+        self.assertEqual(meta['telemetry_file'], 'telemetry.csv')
+        times, _ = load_joint_table(ep)
+        self.assertEqual(len(times), 500)
+        with (ep / 'telemetry.csv').open() as source:
+            telemetry = list(csv.DictReader(source))
+        self.assertEqual([float(r['timestamp']) for r in telemetry], times)
+        self.assertEqual(len(telemetry[0]), 22)
+        self.assertEqual(float(telemetry[0]['base_velocity_rad_s']), 1)
+        self.assertEqual(float(telemetry[0]['j2_current_ma']), 13)
+        self.assertEqual(float(telemetry[-1]['gripper_load_pct']), -0.7)
         with (ep / 'motion.csv').open() as source:
             rows = list(csv.DictReader(source))
         self.assertEqual(len(rows), 500)
@@ -199,7 +267,7 @@ class TestReliability(unittest.TestCase):
             for name in ('chest', 'wrist'):
                 (ep / f'{name}_frames.csv').write_text('frame_index,timestamp\n0,0.03\n1,0.07\n')
             for t in (100.02, 100.06):
-                self.mirror.samples.publish(Cycle(t, (0,)*7, t-.001, (.1,)*7, t-.002, (.2,)*7))
+                self.mirror.samples.publish(Cycle(t, (0,)*7, t-.001, (.1,)*7, t-.002, (.2,)*7, TELEMETRY))
             clock.perf_counter.return_value = 100.074
             rec.stop()
         self.assertEqual(json.loads((ep / 'quality.json').read_text(encoding='utf8'))['training_rows'], 0)
@@ -221,7 +289,7 @@ class TestReliability(unittest.TestCase):
                 try:
                     for i in range(50):
                         t = 100 + i / 50
-                        self.mirror.samples.publish(Cycle(t+.002, (0,)*7, t+.001, (.1,)*7, t, (.2,)*7))
+                        self.mirror.samples.publish(Cycle(t+.002, (0,)*7, t+.001, (.1,)*7, t, (.2,)*7, TELEMETRY))
                     for camera in cameras.devices.values():
                         spec = camera.cfg
                         for i in range(spec.fps):
@@ -263,7 +331,7 @@ class TestReliability(unittest.TestCase):
                 for i in range(500):
                     t = 100 + i / 50
                     self.mirror.samples.publish(Cycle(t+.002, (i/2000,)*7, t+.001,
-                                                      (i/1000,)*7, t, (i/1000,)*7))
+                                                      (i/1000,)*7, t, (i/1000,)*7, TELEMETRY))
                 for i in range(300):
                     frame = Frame(np.full((48, 64, 3), i % 256, dtype=np.uint8), 100+i/30)
                     for camera in (cameras.chest, cameras.wrist):
@@ -273,7 +341,7 @@ class TestReliability(unittest.TestCase):
                 clock.perf_counter.return_value = 110
                 rec.stop()
         ep = Path(rec.last_episode_dir)
-        self.assertEqual(len(list(ep.iterdir())), 9)
+        self.assertEqual(len(list(ep.iterdir())), 10)
         quality = json.loads((ep / 'quality.json').read_text(encoding='utf8'))
         self.assertEqual(quality['streams']['joints']['count'], 500)
         for name in ('chest', 'wrist'):

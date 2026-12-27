@@ -94,7 +94,7 @@ recording:
   output_dir: "../dataset/raw" # 相对本配置文件，录制与查看器共用
   fps: 30                 # 采集质检网格频率，各相机独立配置 fps
   mirror_hz: 50           # 镜像控制频率（Hz），高于录制帧率
-  # 是否回读执行臂实际位置作为录制数据（true=录实际角度，推荐）
+  # 是否同步回读执行臂位置、速度、电流和负载（飞特 ST3215 12V，推荐开启）
   # false 时只用操控臂映射出的指令目标值，仅用于无反馈调试
   read_executor_feedback: true
   max_step_rad: 0.8  # 相邻实际关节样本的最大变化，需实机标定

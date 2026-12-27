@@ -1,7 +1,7 @@
 """
 操控臂 → 执行臂实时镜像控制
 - 以 50Hz 轮询操控臂关节角度，映射后写入执行臂
-- 同时回读执行臂实际位置（录制数据与界面显示都用这个值）
+- 同时回读执行臂实际位置、速度、电流和负载
 - 支持对指定关节做角度钳位（如操控臂11/12为180度但只用中间90度）
 - 线程安全，可随时暂停/恢复
 
@@ -217,7 +217,7 @@ class MirrorController:
         if self._running and controller_time - (self.last_sample or (self.started_at,))[0] > max(0.25, 3 * self.interval):
             raise TimeoutError("关节反馈过期")
         sent = False
-        actual = None
+        actual = telemetry = None
         ctrl_rad = self.controller_arm.cal.enc_dict_to_rad(ctrl_enc)
         if all(ctrl_rad.get(i) is not None for i in self.controller_arm.ids):
             self._update_gripper_target(ctrl_enc)
@@ -232,8 +232,9 @@ class MirrorController:
         # 两臂共用串口，回读最多使用本周期剩余时间，且不会等待完整的串口超时。
         remaining = deadline - time.perf_counter()
         if self.read_feedback and remaining > 0:
-            actual = self.executor_arm.read_as_list(timeout=remaining)
-            if actual is not None:
+            feedback = self.executor_arm.read_feedback(timeout=remaining)
+            if feedback is not None:
+                actual, telemetry = feedback
                 if self._close_lead is not None:
                     sid = int(self.gripper_control['executor_servo_id'])
                     self._gripper_actual_enc = self.executor_arm.last_positions_enc[sid]
@@ -252,6 +253,7 @@ class MirrorController:
             tuple(actual if self.read_feedback else self._last_command_rad),
             self._last_command_ts, tuple(self._last_command_rad),
             controller_time, tuple(ctrl_rad[i] for i in self.controller_arm.ids),
+            telemetry=telemetry,
         ))
         return True
 

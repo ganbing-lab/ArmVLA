@@ -10,9 +10,11 @@ Episode 录制器
 """
 
 import csv
+from contextlib import ExitStack
 import math
 from queue import Empty
 from ..services.diagnostics import provenance, save_json
+from ..services.session import JointTelemetry
 from ..services.validation import inspect_streams
 import os
 import threading
@@ -152,23 +154,26 @@ class EpisodeRecorder:
         self._last_row_ts = 0.0
         self._sample_error = None
         self._report = {}
-        self._motion = None
+        self._motion = self._telemetry = None
+        self._tables = ExitStack()
         self._queue = None
 
         self._csv_file = None
         opening_video = False
         try:
             # 先创建关节 CSV，所有相机使用同一个起始时刻。
-            self._csv_file = open(os.path.join(ep_dir, 'joints.csv'), 'w', newline='', encoding='utf-8')
-            self._csv_writer = csv.writer(self._csv_file)
-            self._csv_writer.writerow(['timestamp', *self.names])
+            self._csv_file, self._csv_writer = self._open_table('joints.csv', ['timestamp', *self.names])
             self.version = provenance(ep_dir, self.config)
             if self.channel:
-                self._motion = open(os.path.join(ep_dir, 'motion.csv'), 'w', newline='', encoding='utf8')
-                self._motion_writer = csv.writer(self._motion)
-                self._motion_writer.writerow([
+                self._motion, self._motion_writer = self._open_table('motion.csv', [
                     'timestamp', 'command_timestamp', *['command_' + n for n in self.names],
                     'controller_timestamp', *[f'controller_{i}' for i in self.mirror.controller_arm.ids]])
+                if self.mirror.read_feedback:
+                    self._telemetry_header = ['timestamp', *(
+                        f'{name}_{field}' for name in self.names for field in JointTelemetry._fields
+                    )]
+                    self._telemetry, self._telemetry_writer = self._open_table(
+                        'telemetry.csv', self._telemetry_header)
                 self._queue = self.channel.attach()
             self._start_time = time.perf_counter()
             self._csv_file.flush()
@@ -223,13 +228,15 @@ class EpisodeRecorder:
             secondary.append(detail)
             exc.add_note(detail)
 
+    def _open_table(self, filename, header):
+        path = os.path.join(self._episode_dir, filename)
+        table = self._tables.enter_context(open(path, 'w', newline='', encoding='utf-8'))
+        writer = csv.writer(table)
+        writer.writerow(header)
+        return table, writer
+
     def _close_tables(self):
-        try:
-            if self._csv_file is not None:
-                self._csv_file.close()
-        finally:
-            if self._motion is not None:
-                self._motion.close()
+        self._tables.close()
 
     def freeze(self):
         """Stop accepting samples; finalization can run on another thread."""
@@ -301,6 +308,7 @@ class EpisodeRecorder:
             **self.version,
             'schema_version': 2 if self.channel else 1,
             'motion_file': 'motion.csv' if self.channel else None,
+            'telemetry_file': 'telemetry.csv' if self._telemetry is not None else None,
             'training_candidate': bool(self.config and self._report.get('training_rows')),
             'episode_id': os.path.basename(self._episode_dir),
             'task':       self._task,
@@ -318,12 +326,27 @@ class EpisodeRecorder:
         }
         save_json(self._episode_dir, 'meta.json', meta)
 
+    def _validate_telemetry(self, joint_ts):
+        with open(self._telemetry.name, encoding='utf-8', newline='') as source:
+            reader = csv.reader(source)
+            if next(reader, None) != self._telemetry_header:
+                raise ValueError('遥测表头错误')
+            for ts in joint_ts:
+                row = next(reader, [])
+                if (len(row) != len(self._telemetry_header) or float(row[0]) != ts
+                        or not all(math.isfinite(float(v)) for v in row[1:])):
+                    raise ValueError(f'第 {reader.line_num} 行遥测数据缺失、非有限或与关节时间戳不一致')
+            if next(reader, None) is not None:
+                raise ValueError('遥测样本多于关节样本')
+
     def _validate_joint_coverage(self, frame_counts, timestamp_files):
         joint_ts, _ = load_joint_table(self._episode_dir)
         if len(joint_ts) != self._frame_count:
             raise RuntimeError('关节样本数与写入记录不一致')
         if self.channel:
             commands, _ = load_commands(self._episode_dir, joint_ts)
+        if self._telemetry is not None:
+            self._validate_telemetry(joint_ts)
         streams = {}
         for camera, filename in timestamp_files.items():
             times = load_frame_timestamps(os.path.join(self._episode_dir, filename), strict=True)
@@ -357,6 +380,12 @@ class EpisodeRecorder:
                         or not cycle.controller_time <= cycle.command_time <= cycle.timestamp):
                     raise ValueError('不完整的控制周期')
                 rel = cycle.timestamp - self._start_time
+                if self._telemetry is not None:
+                    if (not cycle.telemetry or len(cycle.telemetry) != len(self.names)
+                            or any(not isinstance(j, JointTelemetry) or not all(map(math.isfinite, j))
+                                   for j in cycle.telemetry)):
+                        raise ValueError('执行臂遥测缺失或无效')
+                    self._telemetry_writer.writerow([rel, *(v for j in cycle.telemetry for v in j)])
                 self._motion_writer.writerow([rel, cycle.command_time - self._start_time,
                                               *cycle.command, cycle.controller_time - self._start_time,
                                               *cycle.controller])
@@ -366,6 +395,8 @@ class EpisodeRecorder:
                 if self._frame_count % 50 == 0:
                     self._csv_file.flush()
                     self._motion.flush()
+                    if self._telemetry is not None:
+                        self._telemetry.flush()
         except Exception as exc:
             self._sample_error = exc
 
