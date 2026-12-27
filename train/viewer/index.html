@@ -19,8 +19,9 @@
         </svg>
         机器人数据集查看器
       </div>
-      <div class="crumb"><i data-icon="database"></i><span id="dataset"></span><b>/</b>轨迹验收</div>
+      <div class="crumb"><i data-icon="database"></i><select id="dataset" aria-label="切换数据集" disabled></select></div>
       <button id="keys" class="quiet" title="快捷键"><i data-icon="keys"></i><span>快捷键</span></button>
+      <button id="convert" disabled><i data-icon="convert"></i><span id="jobButton">数据集转换</span></button>
       <button id="quality" disabled><i data-icon="shield"></i>质量检查<span id="qstatus"></span></button>
     </header>
     <div id="layout">
@@ -106,6 +107,54 @@
         </section>
       </main>
     </div>
+    <dialog id="conversion" aria-labelledby="jobTitle">
+      <div class="bar">
+        <h2 id="jobTitle"><i data-icon="convert"></i>LeRobot 数据集</h2>
+        <button id="closeJob" class="quiet" aria-label="关闭转换面板"><i data-icon="x"></i></button>
+      </div>
+      <form id="jobForm">
+        <fieldset id="settings">
+          <div class="switch">
+            <button type="button" data-action="convert" aria-pressed="true">新建数据集</button>
+            <button type="button" data-action="validate" aria-pressed="false">验证已有数据集</button>
+          </div>
+          <div id="createFields">
+            <div class="sourceTools">
+              <strong id="selection"></strong>
+              <label><input type="checkbox" id="onlySuccess" /> 仅成功</label>
+              <button type="button" class="quiet" id="pickAll">全选</button>
+              <button type="button" class="quiet" id="pickNone">清空</button>
+            </div>
+            <div id="sourceList"></div>
+            <div class="jobFields">
+              <label>输出子目录<input id="group" maxlength="64" placeholder="可选，如 pick" /></label>
+              <label>数据集名称<input id="exportName" maxlength="64" required /></label>
+              <label>训练帧率<select id="fps">
+                <option value="10">10 Hz</option><option value="20" selected>20 Hz</option><option value="30">30 Hz</option>
+              </select></label>
+            </div>
+            <small id="outputPath"></small>
+          </div>
+          <div id="verifyFields" hidden>
+            <label>选择要与 RAW 核对的数据集<select id="verifyTarget"></select></label>
+            <p>通过 LeRobot 官方接口逐帧回读，核对视频、状态、动作窗口与统计量。验证不会修改原始数据。</p>
+          </div>
+          <label id="installNotice" hidden><input type="checkbox" id="install" />
+            同意首次使用 uv 联网安装独立转换环境（train/.venv，包含 PyTorch）。</label>
+          <div id="jobFooter">
+            <small id="jobHint"></small>
+            <button id="startJob" type="submit"></button>
+          </div>
+        </fieldset>
+        <div id="jobError" class="failure" role="alert" hidden></div>
+        <section id="jobReport" hidden>
+          <div class="jobLine"><strong id="stage" role="status"></strong><span id="amount"></span></div>
+          <progress id="meter"></progress>
+          <div id="jobPath"></div>
+          <pre id="jobLog"></pre>
+        </section>
+      </form>
+    </dialog>
     <dialog id="modal">
       <div class="bar">
         <h2 id="heading"></h2>

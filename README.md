@@ -5,7 +5,7 @@
 - [分层架构、独立环境与转换命令](docs/training.md)
 - [数据字段、时间同步和质量门槛](docs/data_format.md)
 - [三条真实轨迹的回读报告](docs/lerobot_validation.md)
-- [机器人数据集查看器与任务标注](docs/dataset_viewer.md)
+- [机器人数据集查看器、任务标注与一键转换](docs/dataset_viewer.md)
 
 **示教方案：** 操控臂（舵机11-17）扭矩关闭，由人手操控；其中11-16号关节一一控制执行臂1-6号，17号作为循环增量旋钮控制7号夹爪开合，每转一圈对应一次夹爪全行程，到达开合限位后继续同向转动不会造成跳变。摄像头安装在执行臂上，录制的是执行臂视角。
 
@@ -206,6 +206,8 @@ uv run python -m collect.ui.app
 ```
 
 **数据转换与验证**
+
+在 VS Code 运行 [train/viewer/app.py](train/viewer/app.py)，点「数据集转换」勾选 RAW 轨迹、设置帧率和名称。验证通过后自动进入并排对照。首次安装及已有数据集的独立验证见[查看器说明](docs/dataset_viewer.md)。
 
 在[独立环境](docs/training.md)中，从仓库根目录执行以下命令。输出目录必须尚不存在。
 

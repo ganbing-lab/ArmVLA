@@ -23,7 +23,7 @@ def features(source):
                                           names=["height", "width", "channels"]) for c in source.shapes}}
 
 
-def write_dataset(root, sources, report):
+def write_dataset(root, sources, report, progress=None):
     from lerobot.configs.video import RGBEncoderConfig
     from lerobot.datasets import LeRobotDataset
 
@@ -38,6 +38,7 @@ def write_dataset(root, sources, report):
         streaming_encoding=stream, encoder_drop_on_full=False, encoder_queue_maxsize=8,
         encoder_threads=3,
     )
+    saved = 0
     try:
         for source in sources:
             with ExitStack() as stack:
@@ -53,12 +54,15 @@ def write_dataset(root, sources, report):
                             "task": source.task,
                         })
                     ds.save_episode(parallel_encoding=False)
+                    saved += len(segment)
+                    if progress:
+                        progress(source.path.name, saved, report["total_frames"])
     finally:
         ds.finalize()
     (root / MAPPING).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def convert(raw, output=None, episodes=None, fps=20, dry_run=False, robot_type="orca_arm"):
+def convert(raw, output=None, episodes=None, fps=20, dry_run=False, robot_type="orca_arm", progress=None):
     raw = Path(raw).resolve(strict=True)
     if not robot_type.strip():
         raise ValueError("empty robot_type")
@@ -77,7 +81,7 @@ def convert(raw, output=None, episodes=None, fps=20, dry_run=False, robot_type="
         output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output.parent, prefix=".orca-") as temp:
             root = Path(temp) / "dataset"
-            write_dataset(root, sources, report)
+            write_dataset(root, sources, report, progress)
             publish(root, output)
     return report
 

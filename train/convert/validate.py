@@ -79,7 +79,7 @@ def check_local_shards(root, records):
     require(reader.try_load(), "local dataset is incomplete")
 
 
-def validate(raw, dataset):
+def validate(raw, dataset, progress=None):
     from lerobot.datasets import LeRobotDataset
     import torch
     from torch.utils.data import DataLoader
@@ -146,6 +146,8 @@ def validate(raw, dataset):
                 require(error < 12, f"{where}: {c} RGB mean absolute error {error}")
                 errors[c] = max(errors[c], error)
             count += 1
+            if progress and (count % 50 == 0 or count == len(ds)):
+                progress(count, len(ds))
     require(count == len(ds) and next(expected, None) is None, "incomplete DataLoader traversal")
     check_stats(ds, vectors, cameras)
     return dict(episodes=ds.num_episodes, frames=count, fps=fps, tasks=tasks,

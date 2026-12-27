@@ -6,6 +6,7 @@ from importlib.util import find_spec
 import json
 from pathlib import Path
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -97,6 +98,27 @@ class TestConversion(unittest.TestCase):
         self.raw = Path(temp.name) / "raw"
         self.output = Path(temp.name) / "converted"
         self.path = fixture(self.raw)
+
+    def test_viewer_worker_converts_selected_sources_and_validates(self):
+        from train.viewer.__main__ import Viewer
+
+        fixture(self.raw, "episode_002")
+        labels = self.raw.parent / "labels.json"
+        with (Viewer(0, self.raw, None, labels, self.output) as server,
+              patch("train.viewer.jobs.PYTHON", Path(sys.executable)),
+              patch("train.viewer.jobs.needs_setup", return_value=False)):
+            sources = {c["source"]: c for c in server.summaries(server.library)}
+            server.jobs.start(dict(action="convert", name="export", fps=10, sources=["episode_002"]), sources)
+            server.jobs.thread.join(120)
+            state = server.jobs.snapshot()
+            self.assertEqual(state["status"], "done", state)
+            self.assertTrue(any("通过 ·" in line for line in state["log"]))
+            clip, = server.clips
+            self.assertEqual(clip.source, "episode_002")
+            self.assertEqual(clip.series["fps"], 10)
+            self.assertEqual(clip.errors, [])
+            self.assertTrue((self.output / "export/orca.json").is_file())
+            self.assertFalse(labels.exists())
 
     def test_configured_views_and_reordered_source(self):
         for views in (("overhead",), ("front", "左侧", "side-2")):

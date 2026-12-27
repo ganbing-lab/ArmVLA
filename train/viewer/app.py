@@ -11,7 +11,7 @@ def main(args):
     if not python.is_file():
         raise SystemExit(f"未找到查看器环境 {python}，请按 docs/dataset_viewer.md 安装。")
 
-    command = [str(python), "-m", "train.viewer", "--raw", "dataset/raw", *args]
+    command = [str(python), "-m", "train.viewer", "--auto", "--raw", "dataset/raw", *args]
     try:
         return subprocess.run(command, cwd=viewer.parents[1]).returncode
     except KeyboardInterrupt:
