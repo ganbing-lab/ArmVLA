@@ -15,6 +15,7 @@ import math
 from queue import Empty
 from ..services.diagnostics import provenance, save_json
 from ..services.session import JointTelemetry
+from .. import telemetry
 from ..services.validation import inspect_streams
 import os
 import threading
@@ -169,11 +170,8 @@ class EpisodeRecorder:
                     'timestamp', 'command_timestamp', *['command_' + n for n in self.names],
                     'controller_timestamp', *[f'controller_{i}' for i in self.mirror.controller_arm.ids]])
                 if self.mirror.read_feedback:
-                    self._telemetry_header = ['timestamp', *(
-                        f'{name}_{field}' for name in self.names for field in JointTelemetry._fields
-                    )]
                     self._telemetry, self._telemetry_writer = self._open_table(
-                        'telemetry.csv', self._telemetry_header)
+                        telemetry.FILENAME, telemetry.header(self.names))
                 self._queue = self.channel.attach()
             self._start_time = time.perf_counter()
             self._csv_file.flush()
@@ -308,9 +306,12 @@ class EpisodeRecorder:
             **self.version,
             'schema_version': 2 if self.channel else 1,
             'motion_file': 'motion.csv' if self.channel else None,
-            'telemetry_file': 'telemetry.csv' if self._telemetry is not None else None,
+            'telemetry_file': telemetry.FILENAME if self._telemetry is not None else None,
             'training_candidate': bool(self.config and self._report.get('training_rows')),
             'episode_id': os.path.basename(self._episode_dir),
+            'display_name': os.path.basename(self._episode_dir),
+            'test_only': self._telemetry is None,
+            'telemetry_source': 'servo' if self._telemetry is not None else None,
             'task':       self._task,
             'language':   self._language,
             'date':       datetime.now().strftime('%Y-%m-%d'),
@@ -326,27 +327,12 @@ class EpisodeRecorder:
         }
         save_json(self._episode_dir, 'meta.json', meta)
 
-    def _validate_telemetry(self, joint_ts):
-        with open(self._telemetry.name, encoding='utf-8', newline='') as source:
-            reader = csv.reader(source)
-            if next(reader, None) != self._telemetry_header:
-                raise ValueError('遥测表头错误')
-            for ts in joint_ts:
-                row = next(reader, [])
-                if (len(row) != len(self._telemetry_header) or float(row[0]) != ts
-                        or not all(math.isfinite(float(v)) for v in row[1:])):
-                    raise ValueError(f'第 {reader.line_num} 行遥测数据缺失、非有限或与关节时间戳不一致')
-            if next(reader, None) is not None:
-                raise ValueError('遥测样本多于关节样本')
-
     def _validate_joint_coverage(self, frame_counts, timestamp_files):
         joint_ts, _ = load_joint_table(self._episode_dir)
         if len(joint_ts) != self._frame_count:
             raise RuntimeError('关节样本数与写入记录不一致')
         if self.channel:
             commands, _ = load_commands(self._episode_dir, joint_ts)
-        if self._telemetry is not None:
-            self._validate_telemetry(joint_ts)
         streams = {}
         for camera, filename in timestamp_files.items():
             times = load_frame_timestamps(os.path.join(self._episode_dir, filename), strict=True)
@@ -356,6 +342,9 @@ class EpisodeRecorder:
         self._report = inspect_streams(joint_ts, streams, getattr(self, '_duration', joint_ts[-1]),
                                        self.fps, self.config.get('recording', {}),
                                        self.config.get('cameras', {}))
+        if self._telemetry is not None:
+            self._report['telemetry_count'] = sum(
+                1 for _ in telemetry.iter_telemetry(self._episode_dir, self.names, joint_ts))
         if self.channel and self.mirror.read_feedback:
             self._report['training_rows'] = sum(
                 1 for _ in training_indices(joint_ts, commands, streams, self.fps))

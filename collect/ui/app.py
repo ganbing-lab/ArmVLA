@@ -3,7 +3,7 @@
 
 布局：
   左栏  -- 系统状态 + 连接控制
-  中栏  -- 实时关节角度显示
+  中栏  -- 实时关节位置、速度、电流、负载
   右栏  -- 相机预览（按配置顺序排列）
   底栏  -- 语言指令输入 + 录制按钮 + episode 列表
 
@@ -35,6 +35,7 @@ except ImportError:
 from collect.services.session import RecordingJob, release_devices
 from collect.config import CONFIG_PATH, load_config, resolve_dataset_dir
 from collect.ui.serial_port import port_selector
+from collect.timestamps import joint_names
 from collect.core.servo import load_from_config
 from collect.core.mirror import MirrorController
 from collect.core.camera import cameras_from_config
@@ -106,8 +107,8 @@ class App(tk.Tk):
         self._language    = tk.StringVar()
         self._task        = tk.StringVar(value='pick_place')
 
-        self._joint_vars  = [tk.StringVar(value='-') for _ in range(7)]
-        self._joint_names = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6', '夹爪']
+        self._joint_names = joint_names(self.cfg)
+        self._joint_vars = []
 
         self._build_ui()
         self.protocol('WM_DELETE_WINDOW', self._on_close)
@@ -222,19 +223,25 @@ class App(tk.Tk):
         self._btn_camera.grid(row=7, column=0, columnspan=2, padx=8, pady=4)
 
     def _build_center_panel(self, parent):
-        source = '执行臂实际' if self.cfg['recording'].get('read_executor_feedback', True) else '指令目标'
-        frm = tk.LabelFrame(parent, text=f' 关节角度（{source}，rad） ', bg='#1e1e1e',
-                            fg='#cccccc', font=('Consolas', 10), bd=1, relief='solid')
+        feedback = self.cfg['recording'].get('read_executor_feedback', True)
+        title = ' 执行臂实测 ' if feedback else ' 指令目标（调试） '
+        frm = tk.LabelFrame(parent, text=title, bg='#1e1e1e', fg='#cccccc',
+                            font=('Consolas', 10), bd=1, relief='solid')
         frm.pack(side='left', fill='y', padx=(0, 6))
-
-        for i, name in enumerate(self._joint_names):
-            tk.Label(frm, text=name, bg='#1e1e1e', fg='#888888',
-                     font=('Consolas', 10), width=5, anchor='e').grid(
-                         row=i, column=0, padx=(12, 4), pady=5)
-            tk.Label(frm, textvariable=self._joint_vars[i],
-                     bg='#2d2d2d', fg='#55ff55',
-                     font=('Consolas', 12, 'bold'), width=10,
-                     relief='flat', padx=6).grid(row=i, column=1, padx=(0, 12), pady=5)
+        columns = ['位置\nrad']
+        if feedback:
+            columns.extend(['角速度\nrad/s', '电流\nmA', '负载\n%'])
+        for col, text in enumerate(columns, 1):
+            tk.Label(frm, text=text, bg='#1e1e1e', fg='#bbbbbb',
+                     font=('Consolas', 9)).grid(row=0, column=col, pady=4)
+        for i, name in enumerate(self._joint_names, 1):
+            tk.Label(frm, text='夹爪' if name == 'gripper' else name, bg='#1e1e1e', fg='#cccccc',
+                     font=('Consolas', 10)).grid(row=i, column=0, padx=5)
+            row = [tk.StringVar(value='-') for _ in columns]
+            self._joint_vars.append(row)
+            for col, var in enumerate(row, 1):
+                tk.Label(frm, textvariable=var, bg='#2d2d2d', fg='#70e3ca', width=9, anchor='e',
+                         font=('Consolas', 10, 'bold')).grid(row=i, column=col, padx=2, pady=4)
 
     def _build_right_panel(self, parent):
         frm = tk.LabelFrame(parent, text=' 相机预览 ', bg='#1e1e1e',
@@ -378,8 +385,9 @@ class App(tk.Tk):
             self._mirroring = False
             self._sync_mode_controls()
             return [str(exc)]
-        for var in self.__dict__.get('_joint_vars', []):
-            var.set('-')
+        for row in self.__dict__.get('_joint_vars', []):
+            for var in row:
+                var.set('-')
         self._mirror = self._executor = self._controller = self._bus = self._mirror_map = None
         self._connected = False
         self._mirroring = False
@@ -789,18 +797,11 @@ class App(tk.Tk):
         self.after(self.UPDATE_MS, self._tick)
 
     def _update_joints(self):
-        if not self._connected or not self._mirroring or self._mirror is None:
-            for var in self._joint_vars:
-                var.set('-')
-            return
-        sample = self._mirror.last_sample
-        angles = sample[1] if sample is not None else None
-        if angles:
-            for i, v in enumerate(angles):
-                self._joint_vars[i].set(f'{v:+.3f}')
-        else:
-            for var in self._joint_vars:
-                var.set('-')
+        sample = self._mirror.last_readout if self._connected and self._mirroring and self._mirror else ()
+        for i, row in enumerate(self._joint_vars):
+            for col, var in enumerate(row):
+                digits = 3 if col < 2 else 1
+                var.set(f'{sample[i][col]:+.{digits}f}' if sample else '-')
 
     def _update_preview(self):
         if not _HAS_PIL or self._cameras is None:

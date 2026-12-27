@@ -14,6 +14,8 @@ from uuid import uuid4
 
 from train.convert.mapping import MAPPING, has_dataset, legacy_mapping
 from train.convert.publish import publish
+from collect.telemetry import SIGNALS
+from train.observations import selected_units
 from . import PROGRESS_PREFIX
 from .data import require
 
@@ -102,7 +104,7 @@ class Jobs:
                         f"轨迹不存在或质检异常 · {name}")
                 if body.get("successOnly"):
                     require(sources[name]["label"]["outcome"] == "success", f"成功标注已变化 · {name}")
-            params.update(fps=fps, sources=ids)
+            params.update(fps=fps, sources=ids, telemetry=list(selected_units(body.get("telemetry", SIGNALS))))
         else:
             key = body["key"]
             if key == "" and action == "open":

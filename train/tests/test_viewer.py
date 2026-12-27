@@ -12,6 +12,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from collect.timestamps import DEFAULT_NAMES
+from collect.telemetry import header, UNITS
+from train.observations import VECTOR_COLUMNS
 
 try:
     import av
@@ -50,7 +52,7 @@ def movie(path, count, channel):
 def parquet(path, rows):
     path.parent.mkdir(parents=True, exist_ok=True)
     t = pa.Table.from_pylist(rows)
-    for col in ("observation.state", "action"):
+    for col in VECTOR_COLUMNS.values():
         if col in t.column_names:
             t = t.set_column(t.column_names.index(col), col, t[col].cast(pa.list_(pa.float32(), 7)))
     pq.write_table(t, path)
@@ -70,6 +72,11 @@ class ViewerTest(unittest.TestCase):
         self.target = [[i / 100 + .5] * 7 for i in range(9)]
         table(self.ep / "joints.csv", [["timestamp", *DEFAULT_NAMES]] + [
             [t, *s] for t, s in zip(self.times, self.state)])
+        self.telemetry = {key: [[k + i + j/10 for j in range(7)] for i in range(9)]
+                          for k, key in enumerate(UNITS)}
+        table(self.ep / "telemetry.csv", [header(DEFAULT_NAMES)] + [
+            [t, *(rows[i][j] for j in range(7) for rows in self.telemetry.values())]
+            for i, t in enumerate(self.times)])
         table(self.ep / "motion.csv", [
             ["timestamp", "command_timestamp", *["command_" + n for n in DEFAULT_NAMES],
              "controller_timestamp", "controller_1"]] + [
@@ -82,13 +89,13 @@ class ViewerTest(unittest.TestCase):
         sha = hashlib.sha256(config.read_bytes()).hexdigest()
         task = "夹起螺丝刀"
         write(self.ep / "meta.json", dict(episode_id=self.ep.name, schema_version=2, cameras=cams,
-              duration_sec=.402, motion_file="motion.csv",
+              duration_sec=.402, motion_file="motion.csv", telemetry_file="telemetry.csv",
               timestamp_files={c: f"{c}_frames.csv" for c in cams},
               language=task, joint_sample_source="encoder", training_candidate=True, num_frames=9,
               fps=20, frame_counts={c: 9 for c in cams}, config_sha256=sha))
         self.ds.mkdir(exist_ok=True)
         features = {name: dict(names=DEFAULT_NAMES, dtype="float32", shape=[7])
-                    for name in ("observation.state", "action")}
+                    for name in VECTOR_COLUMNS.values()}
         ep = dict(episode_index=0, length=7, dataset_from_index=0, dataset_to_index=7,
                   **{"data/chunk_index": 0, "data/file_index": 0})
         for j, c in enumerate(cams):
@@ -102,14 +109,16 @@ class ViewerTest(unittest.TestCase):
                 ep[prefix + "/" + k] = v
             movie(self.ds / prefix / "0.mp4", 7, j)
         start = self.times[0] + .0001*(len(cams)-1)
-        write(self.ds / "source_map.json", dict(fps=20, total_frames=7, episodes=[dict(
+        write(self.ds / "source_map.json", dict(fps=20, total_frames=7, telemetry_units=UNITS, episodes=[dict(
             episode_index=0, frames=7, source=self.ep.name, task=task, config_sha256=sha,
+            test_only=False, display_name=self.ep.name,
             segment=segment, outcome="unknown", grid_start=start, grid_end=start+.3)]))
         parquet(self.ds / "meta/episodes/0/0.parquet", [ep])
         parquet(self.ds / "meta/tasks.parquet", [dict(task=task, task_index=0)])
         parquet(self.ds / "data/0/0.parquet", [
             dict(index=i, episode_index=0, frame_index=i, timestamp=i/20, task_index=0,
-                 action=self.target[i+shift], **{"observation.state": self.state[i]}) for i in range(7)])
+                 action=self.target[i+shift], **{"observation.state": self.state[i]},
+                 **{VECTOR_COLUMNS[k]: v[i] for k, v in self.telemetry.items()}) for i in range(7)])
         write(self.ds / "meta/info.json", dict(codebase_version="v3.0", fps=20, total_episodes=1,
               total_tasks=1, total_frames=7, features=features, data_path="data/{chunk_index}/{file_index}.parquet",
               video_path="videos/{video_key}/{file_index}.mp4"))
@@ -213,7 +222,8 @@ class ViewerTest(unittest.TestCase):
             for bad in [dict(group="../x"), dict(name=".."), dict(name="CON"), dict(name="C:x"),
                         dict(name="a/b"), dict(fps=20.0), dict(fps=0), dict(sources=[]),
                         dict(sources=["episode_missing"]), dict(sources=[self.ep.name]*2),
-                        dict(successOnly=True), dict(action="validate", key="../ds")]:
+                        dict(telemetry="load"), dict(telemetry=["load", "load"]), dict(telemetry=["unknown"]),
+                        dict(telemetry=None), dict(successOnly=True), dict(action="validate", key="../ds")]:
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     jobs.start({**body, **bad}, sources)
             with patch("train.viewer.jobs.needs_setup", return_value=True):
@@ -229,6 +239,7 @@ class ViewerTest(unittest.TestCase):
             started = threading.Event()
 
             def reject(cmd, params):
+                self.assertEqual(params["telemetry"], ["velocity", "current", "load"])
                 Path(params["dataset"]).mkdir()
                 started.set()
                 gate.wait(5)
@@ -353,6 +364,9 @@ class ViewerTest(unittest.TestCase):
                 self.assertEqual(clip.series["cameras"], cams)
                 self.assertEqual(clip.series["action"], self.target[1:8])
                 self.assertEqual(clip.series["state"], self.state[:7])
+                for key, rows in self.telemetry.items():
+                    self.assertEqual(clip.series[key], rows[:7])
+                    np.testing.assert_array_equal(clip.series["lr_" + key], np.float32(rows[:7]))
                 for (_, c), (path, indices) in clip.media.items():
                     for n in (0, 6, 2, 3, 3):
                         pixel = Image.open(BytesIO(server.videos[path].preview(indices[n]))).getpixel((1, 1))
@@ -366,6 +380,16 @@ class ViewerTest(unittest.TestCase):
         self.assertEqual(clip.series["action"], self.target)
         self.assertIn("采集质检未通过", clip.errors)
         self.assertEqual(clip.outcome, "unknown")
+
+    def test_corrupt_telemetry_and_changed_export(self):
+        self.prepare()
+        path = self.ds / "data/0/0.parquet"
+        data = pq.ParquetFile(path).read().to_pylist()
+        data[1]["observation.current"][6] += 1
+        parquet(path, data)
+        self.assertIn("observation.current 与 RAW 不一致", load(self.raw, self.ds)[0].errors)
+        (self.ep / "telemetry.csv").unlink()
+        self.assertIn("telemetry.csv", str(load(self.raw)[0].errors))
 
     def test_bad_motion_and_missing_video(self):
         self.prepare()
@@ -402,7 +426,7 @@ class ViewerTest(unittest.TestCase):
             episodes.append(item)
             values.extend(dict(row, episode_index=i, index=start + row["index"]) for row in rows)
         write(info, dict(json.loads(info.read_text(encoding="utf8")), total_frames=21, total_episodes=3))
-        write(mapping, dict(fps=20, total_frames=21, episodes=records))
+        write(mapping, dict(fps=20, total_frames=21, telemetry_units=UNITS, episodes=records))
         parquet(meta, episodes)
         parquet(data, values)
         movie(self.ds / key / "0.mp4", 21, 0)

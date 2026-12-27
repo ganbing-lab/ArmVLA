@@ -78,6 +78,7 @@ class MirrorController:
         # 执行臂实际位置（编码器回读）
         self._last_actual_rad: Optional[List[float]] = None
         self._last_actual_ts: float = 0.0
+        self._last_telemetry = None
         self._last_gripper_knob_enc: Optional[int] = None
         self._gripper_target_enc: Optional[float] = None
 
@@ -125,6 +126,17 @@ class MirrorController:
         return 'encoder' if self.read_feedback else 'command'
 
     @property
+    def last_readout(self):
+        """UI snapshot of the same cycle, one row per joint. Debug mode has angles only."""
+        with self._lock:
+            if not self.read_feedback:
+                return tuple((angle,) for angle in (self._last_command_rad or ()))
+            if self._last_telemetry is None:
+                return ()
+            return tuple((angle, *values) for angle, values in
+                         zip(self._last_actual_rad, self._last_telemetry, strict=True))
+
+    @property
     def last_sample(self) -> Optional[Tuple[float, List[float]]]:
         """原子读取录制用的 (采样时刻 perf_counter, 关节角度)。"""
         with self._lock:
@@ -146,7 +158,8 @@ class MirrorController:
             return
         if self._thread and self._thread.is_alive():
             raise RuntimeError("上次镜像尚未停止")
-        self._last_actual_rad = self._last_command_rad = None
+        with self._lock:
+            self._last_actual_rad = self._last_command_rad = self._last_telemetry = None
         self.started_at = sample_clock()
         self._gripper_actual_enc = None
         self._last_gripper_knob_enc = None
@@ -241,6 +254,7 @@ class MirrorController:
                 ts = sample_clock()
                 with self._lock:
                     self._last_actual_rad = actual
+                    self._last_telemetry = telemetry
                     self._last_actual_ts = ts
 
         if sent and self.read_feedback and actual is None:

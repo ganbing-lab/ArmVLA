@@ -4,6 +4,7 @@
 采集端现在会为每个 episode 按配置写入时间序列，以下以默认配置为例：
     joints.csv              timestamp, j1..j6, gripper        （执行臂实际角度）
     motion.csv              控制周期的指令和操控臂采样（v2）
+    telemetry.csv           七路角速度、电流和负载，与 joints.csv 逐行对齐
     chest_frames.csv        frame_index, timestamp            （胸口视频逐帧时间戳）
     wrist_frames.csv        frame_index, timestamp            （腕部视频逐帧时间戳）
 
@@ -27,7 +28,9 @@ import json
 from pathlib import Path
 
 from collect.camera_schema import episode_cameras
+from collect.telemetry import load_telemetry
 from collect.timestamps import (
+    joint_names,
     load_commands,
     training_indices,
     DEFAULT_TOLERANCE,
@@ -60,6 +63,7 @@ class TrainingData:
     commands: list[float]
     targets: list[list[float]]
     cameras: dict[str, list[float]]
+    telemetry: dict[str, list[list[float]]]
 
     def rows(self, fps=None):
         if fps is None:
@@ -69,7 +73,8 @@ class TrainingData:
             emitted = True
             yield dict(timestamp=t, state=self.joints[state], action=self.targets[action],
                        action_timestamp=self.commands[action], state_timestamp=self.joint_ts[state],
-                       frames=frames)
+                       frames=frames, test_only=self.meta.get('test_only', False),
+                       **{k: values[state] for k, values in self.telemetry.items()})
         if not emitted:
             raise ValueError(f'{fps} Hz 下没有可用训练样本')
 
@@ -95,7 +100,8 @@ def load_training_data(ep_dir):
     if len(joints) != meta['num_frames'] or any(
             len(times) != meta['frame_counts'][name] for name, times in cameras.items()):
         raise ValueError('采样数量与元数据不一致')
-    return TrainingData(meta, quality, config, joint_ts, joints, commands, targets, cameras)
+    telemetry = load_telemetry(root, meta, joint_names(config), joint_ts, quality)
+    return TrainingData(meta, quality, config, joint_ts, joints, commands, targets, cameras, telemetry)
 
 
 def training_rows(ep_dir, fps=None):

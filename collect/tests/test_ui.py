@@ -532,6 +532,25 @@ class TestConnectionCleanup(unittest.TestCase):
         self.assertFalse((ep / 'meta.json').exists())
 
 
+class TestLiveReadout(unittest.TestCase):
+    def test_same_cycle_telemetry_and_disconnected_state(self):
+        from collect.tests.test_mirror import make_mirror
+        for feedback in (True, False):
+            app = object.__new__(App)
+            app._mirror, _, _ = make_mirror(read_feedback=feedback)
+            app._connected = app._mirroring = True
+            app._joint_vars = [[Mock() for _ in range(4 if feedback else 1)] for _ in range(2)]
+            app._mirror._tick()
+            app._update_joints()
+            values = [v.set.call_args.args[0] for v in app._joint_vars[1]]
+            self.assertEqual(values, ['+0.200', '+2.000', '+6.5', '-5.0'] if feedback else ['+0.000'])
+            app._connected = False
+            app._update_joints()
+            for row in app._joint_vars:
+                for v in row:
+                    v.set.assert_called_with('-')
+
+
 class TestDatasetSelection(unittest.TestCase):
     @patch('collect.ui.dataset_viewer.save_meta')
     @patch('collect.ui.dataset_viewer.load_meta')
@@ -543,7 +562,7 @@ class TestDatasetSelection(unittest.TestCase):
         viewer._listbox.curselection.return_value = (0,)
         viewer._cur_ep_dir = viewer._cur_meta = None
         viewer._meta_readonly_vars = {'date': Mock()}
-        for attribute in ('_task_var', '_lang_var', '_notes_var', '_plot', '_video_preview',
+        for attribute in ('_task_var', '_lang_var', '_notes_var', '_plot', '_signal', '_video_preview',
                           '_save_button', '_status_var'):
             setattr(viewer, attribute, Mock())
         load.side_effect = [{'task': 'previous task'}, ValueError('bad metadata')]

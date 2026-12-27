@@ -190,6 +190,12 @@ class TestReliability(unittest.TestCase):
         self.assertEqual(float(telemetry[0]['base_velocity_rad_s']), 1)
         self.assertEqual(float(telemetry[0]['j2_current_ma']), 13)
         self.assertEqual(float(telemetry[-1]['gripper_load_pct']), -0.7)
+        from collect.ui.dataset_viewer import load_curves
+        curves = load_curves(ep, meta)
+        self.assertEqual(curves['负载 (%)']['gripper'][-1], -0.7)
+        self.assertEqual(curves['角速度 (rad/s)']['base'][0], 1)
+        self.assertEqual(curves['电流 (mA)']['j2'][0], 13)
+        self.assertTrue(all(curve['timestamp'] == times for curve in curves.values()))
         with (ep / 'motion.csv').open() as source:
             rows = list(csv.DictReader(source))
         self.assertEqual(len(rows), 500)

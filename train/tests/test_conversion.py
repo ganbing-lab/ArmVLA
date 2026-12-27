@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from collect.timestamps import DEFAULT_NAMES
+from collect.telemetry import header, UNITS
 from train.convert.publish import publish
 
 HAS_DATASET = find_spec("lerobot") is not None
@@ -49,6 +50,9 @@ def fixture(raw, name="episode_001", language="夹起螺丝刀", missing=(), off
         joints.append([t + .002, *[offset + i / 100] * 7])
         motion.append([t + .002, t + .001, *[offset + .3 + i / 100] * 7, t, -2, -3])
     table(path / "joints.csv", joints)
+    table(path / "telemetry.csv", [header(DEFAULT_NAMES)] + [
+        [row[0], *(v for j in range(7) for v in (i/10 - j, 6.5*(i+j), -i-j/10))]
+        for i, row in enumerate(joints[1:])])
     table(path / "motion.csv", motion)
     counts = {}
     for c in views:
@@ -70,6 +74,7 @@ def fixture(raw, name="episode_001", language="夹起螺丝刀", missing=(), off
                                      training_rows=23 - len(missing)))
     save(path / "meta.json", dict(
         episode_id=name, language=language, joint_sample_source="encoder", motion_file="motion.csv",
+        telemetry_file="telemetry.csv",
         schema_version=2, training_candidate=True, num_frames=25, duration_sec=1.202, fps=20,
         cameras=list(views), frame_counts=counts,
         timestamp_files={c: f"{c}_frames.csv" for c in views},
@@ -100,6 +105,23 @@ class TestConversion(unittest.TestCase):
         self.output = Path(temp.name) / "converted"
         self.path = fixture(self.raw)
 
+    def test_config_agrees_with_observation_packing(self):
+        import yaml
+        from train.observations import OBSERVATIONS
+        folder = Path(__file__).resolve().parents[1] / "configs"
+        cfg = yaml.safe_load((folder / "train_config.yaml").read_text(encoding="utf8"))["data"]
+        robot = yaml.safe_load((folder / (cfg["data_name"] + ".yaml")).read_text(encoding="utf8"))
+        layout = []
+        for entry, size in zip(robot["states"], cfg["joints"], strict=True):
+            (key, spec), = entry.items()
+            (origin, indices), = spec["origin_keys"][0].items()
+            start, end = indices["start"], indices["end"]
+            self.assertEqual(size, {key.removeprefix("observation.state."): end - start})
+            layout.extend((origin, j) for j in range(start, end))
+        self.assertEqual(layout, [(key, j) for key in OBSERVATIONS for j in range(7)])
+        self.assertEqual([next(iter(row)) for row in robot["actions"]],
+                         ["action.arm.position", "action.effector.position"])
+
     def test_viewer_worker_converts_selected_sources_and_validates(self):
         from train.viewer.__main__ import Viewer
 
@@ -109,7 +131,8 @@ class TestConversion(unittest.TestCase):
               patch("train.viewer.jobs.PYTHON", Path(sys.executable)),
               patch("train.viewer.jobs.needs_setup", return_value=False)):
             sources = {c["source"]: c for c in server.summaries(server.library)}
-            server.jobs.start(dict(action="convert", name="export", fps=10, sources=["episode_002"]), sources)
+            server.jobs.start(dict(action="convert", name="export", fps=10, sources=["episode_002"],
+                                   telemetry=["current"]), sources)
             server.jobs.thread.join(120)
             state = server.jobs.snapshot()
             self.assertEqual(state["status"], "done", state)
@@ -118,6 +141,9 @@ class TestConversion(unittest.TestCase):
             clip, = server.clips
             self.assertEqual(clip.source, "episode_002")
             self.assertEqual(clip.series["fps"], 10)
+            self.assertIn("lr_current", clip.series)
+            self.assertNotIn("lr_velocity", clip.series)
+            self.assertNotIn("lr_load", clip.series)
             self.assertEqual(clip.errors, [])
             self.assertTrue((self.output / "export/source_map.json").is_file())
             self.assertFalse(labels.exists())
@@ -126,6 +152,72 @@ class TestConversion(unittest.TestCase):
             state = server.jobs.snapshot()
             self.assertEqual(state["status"], "done", state)
             self.assertTrue(any("通过 · 完整验证" in line for line in state["log"]))
+
+    def test_all_telemetry_selections_match_schema_stats_viewer_and_batch(self):
+        import pyarrow.parquet as pq
+        from train.observations import pack_observation, observation_keys, training_episode_indices, lingbot_configs
+        from train.viewer.data import load
+
+        for mask in range(8):
+            selected = [k for i, k in enumerate(UNITS) if mask & (1 << i)]
+            with self.subTest(selected=selected):
+                out = self.output / str(mask)
+                result = convert(self.raw, out, cpu=True, telemetry=selected[::-1])
+                self.assertEqual(list(result["telemetry_units"]), selected)
+                self.assertEqual(training_episode_indices(out), [0])
+                check = validate(self.raw, out)
+                self.assertEqual(check["observation_dim"], 7 * (1 + len(selected)))
+                ds = LeRobotDataset(REPO, root=out, video_backend="pyav")
+                keys = ("observation.state", *(f"observation.{s}" for s in selected))
+                self.assertEqual(observation_keys(ds.features), keys)
+                config, robot = lingbot_configs(ds.features)
+                self.assertEqual(len(robot["states"]), 2 * len(keys))
+                self.assertEqual(sum(sum(j.values()) for j in config["data"]["joints"]), 7 * len(keys))
+                self.assertEqual(len(robot["actions"]), 2)
+                self.assertEqual(pack_observation(ds[0], stats=ds.meta.stats).shape, (7 * len(keys),))
+                schema = pq.read_schema(next((out / "data").rglob("*.parquet")))
+                clip, = load(self.raw, out)
+                self.assertFalse(clip.errors)
+                for field in UNITS:
+                    key = "observation." + field
+                    self.assertEqual(key in schema.names, field in selected)
+                    self.assertEqual(key in ds.meta.stats, field in selected)
+                    self.assertEqual("lr_" + field in clip.series, field in selected)
+                    self.assertIn(field, clip.series)
+        path = self.output / "0" / "source_map.json"
+        changed = read_json(path)
+        changed["telemetry_units"] = UNITS
+        save(path, changed)
+        with self.assertRaisesRegex(ValueError, "导出特征"):
+            validate(self.raw, path.parent)
+        with self.assertRaisesRegex(ValueError, "导出特征"):
+            load(self.raw, path.parent)
+
+    def test_test_only_labels_and_training_filter(self):
+        from train.observations import training_episode_indices, load_training_dataset
+        from train.viewer.data import load
+
+        meta = self.path / "meta.json"
+        label = self.path.name + "【过时的，仅用于测试流程】"
+        save(meta, dict(read_json(meta), display_name=label, test_only=True, telemetry_source="zero_fill"))
+        with self.assertRaisesRegex(ValueError, "补零"):
+            convert(self.raw, dry_run=True, telemetry=[])
+        table(self.path / "telemetry.csv", [header(DEFAULT_NAMES)] +
+              [[i/20 + .002, *([0]*21)] for i in range(25)])
+        fixture(self.raw, "episode_002")
+        report = convert(self.raw, self.output, cpu=True)
+        self.assertEqual(report["episodes"][0]["display_name"], label)
+        self.assertEqual(validate(self.raw, self.output)["test_only_sources"], [label])
+        self.assertEqual(training_episode_indices(self.output), [1])
+        subset = load_training_dataset(self.output)
+        self.assertEqual(len(subset), 23)
+        self.assertEqual(subset[0]["episode_index"].item(), 1)
+        first, second = load(self.raw, self.output)
+        self.assertTrue(first.summary()["test_only"])
+        self.assertEqual(first.summary()["display_name"], label)
+        self.assertFalse(second.test_only)
+        self.assertFalse(first.errors or second.errors)
+        self.assertEqual(first.series["lr_load"][0], [0]*7)
 
     def test_configured_views_and_reordered_source(self):
         for views in (("overhead",), ("front", "左侧", "side-2")):
@@ -186,6 +278,20 @@ class TestConversion(unittest.TestCase):
         self.assertEqual(first["task"], "夹起螺丝刀")
         np.testing.assert_allclose(first["observation.state"], [0.] * 7)
         np.testing.assert_allclose(first["action"], [.31] * 7)
+        self.assertEqual(report["telemetry_units"], UNITS)
+        from train.observations import pack_observation, observation_keys
+        sample = ds[2]
+        expected = [[.02] * 7, [.2-j for j in range(7)], [6.5*(2+j) for j in range(7)],
+                    [-2-j/10 for j in range(7)]]
+        np.testing.assert_allclose(pack_observation(sample), np.ravel(expected))
+        for key in ("observation.velocity", "observation.current", "observation.load"):
+            self.assertEqual(ds.meta.stats[key]["count"].item(), 45)
+            self.assertEqual(ds.features[key]["names"], DEFAULT_NAMES)
+        self.assertTrue(pack_observation(sample, stats=ds.meta.stats).isfinite().all())
+        self.assertEqual(pack_observation(sample, keys=["observation.current"]).shape, (7,))
+        with self.assertRaises(ValueError):
+            pack_observation({k: v for k, v in sample.items() if k != "observation.load"},
+                             keys=observation_keys(ds.features))
         self.assertGreater(first[image_key("chest")][0].mean(), .8)
         self.assertGreater(first[image_key("wrist")][2].mean(), .8)
         self.assertAlmostEqual(ds[33]["action"][0].item(), 1.42, places=5)
@@ -244,7 +350,7 @@ class TestConversion(unittest.TestCase):
         self.assertFalse(list(self.output.rglob("*.png")))
         windows = {"action": [-.05, 0, .05]}
         ds = LeRobotDataset(REPO, root=self.output, video_backend="pyav", delta_timestamps=windows)
-        reader = check_local_shards(self.output, report["episodes"], windows)
+        reader = check_local_shards(self.output, report["episodes"], windows, report["telemetry_units"])
         for camera in ("chest", "wrist"):
             key = image_key(camera)
             self.assertEqual(int(ds.meta.stats[key]["count"].item()), 22 * 48 * 64)
@@ -425,6 +531,24 @@ class TestConversion(unittest.TestCase):
             self.assertIn(name, str(err.exception))
         self.assertFalse(self.output.exists())
 
+    def test_required_telemetry_and_post_export_mismatch(self):
+        convert(self.raw, self.output, cpu=True)
+        path = self.path / "telemetry.csv"
+        rows = list(csv.reader(path.read_text().splitlines()))
+        rows[1][2] = "999"
+        table(path, rows)
+        with self.assertRaisesRegex(AssertionError, "observation.current"):
+            validate(self.raw, self.output)
+        for invalid in (rows[1:], rows[:-1], rows + rows[-1:]):
+            table(path, invalid)
+            with self.assertRaisesRegex(ValueError, "telemetry.csv"):
+                convert(self.raw, dry_run=True)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "telemetry.csv"):
+            convert(self.raw, dry_run=True, telemetry=[])
+        with self.assertRaisesRegex(ValueError, "telemetry.csv"):
+            validate(self.raw, self.output)
+
     def test_inconsistent_video_count(self):
         frames = self.path / "wrist_frames.csv"
         frames.write_text("\n".join(frames.read_text().splitlines()[:-1]))
@@ -439,7 +563,9 @@ class TestConversion(unittest.TestCase):
         for file, col, value in (("motion", 0, ".07"), ("motion", 1, ".1"),
                                  ("motion", 3, "nan"), ("joints", 1, "5"),
                                  ("joints", 1, "inf"), ("wrist_frames", 1, ".002"),
-                                 ("chest_frames", 0, "2")):
+                                 ("chest_frames", 0, "2"), ("telemetry", 0, "0.1"),
+                                 ("telemetry", 1, "nan"), ("telemetry", 20, "inf"),
+                                 ("telemetry", 21, "1e100")):
             with self.subTest(file=file, col=col, value=value):
                 path = self.path / f"{file}.csv"
                 before = path.read_bytes()
@@ -453,6 +579,8 @@ class TestConversion(unittest.TestCase):
     def test_quality_snapshot_and_eligibility(self):
         for file, key, value in (("quality", "valid", False), ("quality", "duration_sec", 8),
                                  ("quality", "training_rows", 12),
+                                 ("meta", "telemetry_file", "../other.csv"),
+                                 ("meta", "telemetry_file", None), ("quality", "telemetry_count", 24),
                                  ("meta", "joint_sample_source", "command"),
                                  ("meta", "training_candidate", False),
                                  ("meta", "schema_version", 1), ("config", "changed", True)):

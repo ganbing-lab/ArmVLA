@@ -11,8 +11,14 @@ data:
   data_name: robot_config        # 对应 configs/robot_config.yaml
   train_path: /path/to/dataset/lerobot   # 修改为实际路径
   joints:
-    - arm.position: 8            # >= 6，留headroom
+    - arm.position: 6
     - effector.position: 1
+    - arm.velocity: 6
+    - effector.velocity: 1
+    - arm.current: 6
+    - effector.current: 1
+    - arm.load: 6
+    - effector.load: 1
   cameras:
     - camera_chest
     - camera_wrist

@@ -13,9 +13,6 @@ from collect.services.validation import inspect_streams
 from collect.timestamps import joint_names
 from .align import load_training_data
 
-STATE = "observation.state"
-ACTION = "action"
-
 
 def image_key(camera):
     return f"observation.images.{camera}"
@@ -78,6 +75,8 @@ class Source:
     config_hash: str
     streams: dict
     segments: list[list[dict]]
+    display_name: str
+    test_only: bool
 
 
 def inspect_episode(path, fps, *, check_video=True):
@@ -143,7 +142,7 @@ def inspect_episode(path, fps, *, check_video=True):
             segments.append([])
         segments[-1].append(row)
     return Source(path, joint_names(config), shapes, task, outcome, meta["config_sha256"],
-                  report["streams"], segments)
+                  report["streams"], segments, meta.get("display_name", path.name), meta.get("test_only", False))
 
 
 def inspect_batch(raw, episodes, fps, *, check_video=True):
@@ -173,15 +172,17 @@ def inspect_batch(raw, episodes, fps, *, check_video=True):
     return sources
 
 
-def manifest(sources, fps, robot_type):
+def manifest(sources, fps, robot_type, units):
     records = []
     for source in sources:
         for segment, rows in enumerate(source.segments):
             records.append(dict(episode_index=len(records), source=source.path.name,
                                 segment=segment, frames=len(rows), task=source.task,
+                                display_name=source.display_name, test_only=source.test_only,
                                 outcome=source.outcome, config_sha256=source.config_hash,
                                 grid_start=rows[0]["timestamp"], grid_end=rows[-1]["timestamp"]))
     return dict(fps=fps, robot_type=robot_type, joint_names=sources[0].names,
+                telemetry_units=units,
                 shapes={c: list(s) for c, s in sources[0].shapes.items()},
                 streams={s.path.name: s.streams for s in sources},
                 total_frames=sum(r["frames"] for r in records), episodes=records)

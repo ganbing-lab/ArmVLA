@@ -6,7 +6,7 @@
 |---|---|---|
 | 自研硬件控制 | 串口、舵机标定、主从映射、限位、回读，见[硬件说明](hardware.md) | 已有，采集闭环保持独立 |
 | 自研采集 | 约 50 Hz 周期、可配置多路视频（默认每路 30 FPS）、逐帧时间戳、快照、质检与语言 | 已有，RAW v2 为长期保留的原件 |
-| 标准转换 | 预检、时间对齐、分段、LeRobotDataset v3.0、源映射、官方回读 | 本阶段已实现，单执行臂七维、可配置多相机 |
+| 标准转换 | 预检、时间对齐、分段、LeRobotDataset v3.0、源映射、官方回读 | 已实现，单执行臂 28 维观测、7 维动作、可配置多相机 |
 | 通用训练 | 按模型绑定特征、处理器、动作窗口、归一化、训练配置和检查点 | 计划，先 ACT |
 | 评估 | 按源轨迹拆分训练和留出集，离线回放、动作误差和延迟，后续闭环成功率 | 计划，当前验证仅覆盖数据 |
 | 推理 | 同一输入输出约定下的本地进程或 Linux GPU 服务，返回带时间、有效期和本体 ID 的目标序列 | 计划 |
@@ -71,6 +71,28 @@ python -m unittest discover -s train/tests -t train/tests -v
 - 导出时分别实测首条源轨迹各相机的硬件解码和所有相机分辨率的并发编码。优先尝试 NVIDIA NVDEC 和 NVENC，其他平台按本机 PyAV 和驱动可用性选择。任一方向不支持时，该方向使用 CPU。硬件处理出错时丢弃临时结果，用 CPU 从头重试一次，仍失败则报告错误。命令行可加 `--cpu` 强制软件编解码。单独预检和完整验证保留独立的 CPU 解码。
 - 回读命令需要对应 RAW。它会复核表格和映射、逐段确认本地 Parquet 和 MP4 分片齐备，缺片直接报错。RAW 顺序解码时同时核对帧数和画面，检查未入选的尾帧。PyTorch DataLoader 遍历所有行，片段内相邻帧合并为一次 LeRobot 多时间戳请求，各片段分别读取，逐帧校验原始匹配、各路 RGB、指令窗口和统计量。升级 LeRobot 时需复测流式接口和批量读取与逐条读取的一致性。CPU 解码可能需要数分钟。验收以验证命令成功为准。详细字段见[数据规范](data_format.md)，实测数据见[验证报告](lerobot_validation.md)。
 
+网页转换默认导出三组遥测，可独立取消。命令行省略 `--telemetry` 时全部导出，加 `--telemetry current load` 只加电流和负载，单独加 `--telemetry` 则只导出位置观测。所有组合均保留七维位置目标和各路相机，并对完整 RAW 做预检。
+
+### 训练输入
+
+转换要求每条示教都有完整的 `telemetry.csv`。实际选中的特征决定观测维度（7、14、21 或 28）。全选时，导出及验证分别处理 `observation.state`、`observation.velocity`、`observation.current`、`observation.load` 的七维 float32 值及统计量。四项都来自网格时刻附近的同一条实测反馈。电流和负载保留舵机方向。用下列方式处理 LeRobotDataset 的单个样本或 PyTorch DataLoader 的批次。
+
+```python
+from torch.utils.data import DataLoader
+from train.observations import load_training_dataset, observation_keys, pack_observation
+
+ds = load_training_dataset("dataset/lerobot/pick/demo20")
+keys = observation_keys(ds.features)
+batch = next(iter(DataLoader(ds, batch_size=4)))
+observations = pack_observation(batch, keys=keys)  # 全选时 [B, 28]
+positions = pack_observation(batch, keys=("observation.state",))  # [B, 7]，原始 rad
+actions = batch["action"]  # [B, 7] 或带时间窗口的 [B, T, 7]
+```
+
+项目入口 `load_training_dataset` 按来源清单排除 `test_only=true` 的片段，若全为测试数据则拒绝训练。直接使用官方加载器复核流程会读到所有片段。混合导出的统计量也包含测试片段，训练时需在排除测试和留出片段后重新拟合统计量。校验和试跑不能代替正式训练。
+
+拼接顺序为位置、角速度、电流、负载，跳过未导出的组，每组从 j1 到夹爪。传入 `stats` 时按每项、每个关节独立减均值并除以标准差（下限 1e-6）。省略时保留原单位。若导出集仅含训练样本，可直接传 `ds.meta.stats`。按需用 `keys` 指定子集和顺序，训练与推理应保存并复用相同的顺序及统计量。图像和七维动作单独传给模型。动作窗口仍使用 `action_is_pad` 屏蔽填充。
+
 ### 不同相机配置的轨迹
 
 转换器从每条 RAW 的 `meta.json` 和 `config.json` 读取相机，使用每路独立的逐帧表选择图像。无需重复传入相机列表，也不读取现在的采集配置。相机名称和分辨率相同、顺序不同的轨迹可以一起导出。不同视角集合或分辨率无法放入同一个固定特征表，预检会列出不兼容的轨迹。请分组选择，例如前两条为双摄、第三条为三摄时可执行以下命令。
@@ -91,6 +113,6 @@ python -m train.convert.to_lerobot --input dataset/raw --episode episode_C --out
 
 ### 原有 LingBot 资料
 
-保留 [robot_config.yaml](../train/configs/robot_config.yaml) 与 [train_config.yaml](../train/configs/train_config.yaml) 作为[早期 LingBot VLA](https://github.com/Robbyant/lingbot-vla)的适配草案。模型内部仍用 camera_chest 和 camera_wrist，来源改为标准 chest 和 wrist 键。旧配置的 Qwen2.5-VL、可选深度权重、FSDP、归一化路径和超参数只用于后续核对，不代表 LingBot-VLA 2.0 已适配。
+保留 [robot_config.yaml](../train/configs/robot_config.yaml) 与 [train_config.yaml](../train/configs/train_config.yaml) 作为[早期 LingBot VLA](https://github.com/Robbyant/lingbot-vla)的适配草案。草案按四组观测分别映射六个臂关节和一个夹爪，动作只映射位置。选择性导出后可用 `train.observations.lingbot_configs(ds.features)` 获取匹配的训练和机器人配置字典。模型内部仍用 camera_chest 和 camera_wrist，来源改为标准 chest 和 wrist 键。旧配置的 Qwen2.5-VL、可选深度权重、FSDP、归一化路径和超参数只用于后续核对，不代表 LingBot-VLA 2.0 已适配。
 
 复查旧加载器的[动作块索引](https://github.com/Robbyant/lingbot-vla/blob/main/lingbotvla/data/vla_data/base_dataset.py)和[特征变换](https://github.com/Robbyant/lingbot-vla/blob/main/lingbotvla/data/vla_data/utils.py)时，应以当前行作为第一个未来目标，仅在适配器中对前六维减一次当前状态，夹爪保持绝对值。固定上游提交后用非静止序列检查逆变换，再考虑训练与远程推理。

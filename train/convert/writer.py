@@ -12,7 +12,8 @@ import pyarrow.parquet as pq
 from lerobot.datasets.compute_stats import DEFAULT_QUANTILES, auto_downsample_height_width, compute_episode_stats
 from lerobot.datasets.feature_utils import get_hf_features_from_features
 
-from .raw import ACTION, STATE, image_key, selected_frames
+from train.observations import vector_columns
+from .raw import image_key, selected_frames
 
 
 def rgb_stats(hist):
@@ -97,7 +98,7 @@ def encode_camera(source, camera, path, fps, decoder, encoder, advance):
     return statistics, timing
 
 
-def write_table(meta, source, shard, stats):
+def write_table(meta, source, shard, stats, vectors):
     """One Parquet row group per logical episode, with source-relative video offsets."""
     schema = get_hf_features_from_features(meta.features).arrow_schema
     path = meta.root / meta.data_path.format(**shard)
@@ -109,8 +110,8 @@ def write_table(meta, source, shard, stats):
             n = len(rows)
             ep = meta.total_episodes
             indices = np.arange(n, dtype=np.int64)
-            columns = {STATE: np.asarray([r["state"] for r in rows], dtype=np.float32),
-                       ACTION: np.asarray([r["action"] for r in rows], dtype=np.float32)}
+            columns = {key: np.asarray([r[field] for r in rows], dtype=np.float32)
+                       for field, key in vectors.items()}
             columns.update(index=indices + meta.total_frames, episode_index=np.full(n, ep, dtype=np.int64),
                            frame_index=indices, timestamp=(indices / meta.fps).astype(np.float32),
                            task_index=np.full(n, meta.get_task_index(source.task), dtype=np.int64))
@@ -136,6 +137,7 @@ def write_sources(meta, sources, report, decoder, encoder, progress):
     timing = Counter()
     total = report["total_frames"]
     try:
+        vectors = vector_columns(report["telemetry_units"], meta.features)
         meta.save_episode_tasks(list(dict.fromkeys(s.task for s in sources)))
         with ThreadPoolExecutor(max_workers=min(4, len(meta.video_keys))) as pool:
             for number, source in enumerate(sources):
@@ -157,7 +159,7 @@ def write_sources(meta, sources, report, decoder, encoder, progress):
                 start = perf_counter()
                 if number == 0:
                     meta.update_video_info(video_encoder=encoder)
-                write_table(meta, source, shard, stats)
+                write_table(meta, source, shard, stats, vectors)
                 timing["write"] += perf_counter() - start
                 if progress:
                     progress(source.path.name, meta.total_frames, total)

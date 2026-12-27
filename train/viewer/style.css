@@ -497,6 +497,7 @@ figcaption:before {
   --numbers: 164px;
 }
 #plots .bar {
+  flex-wrap: wrap;
   border-bottom: 1px solid var(--line);
   min-height: 42px;
   padding: 5px 15px;
@@ -564,6 +565,16 @@ figcaption:before {
 }
 .plot div span + span {
   color: var(--target);
+}
+#signal {
+  font-size: 13px;
+  padding: 4px 8px;
+}
+#plots.telemetry #secondary:before {
+  border-color: #81adff;
+}
+#plots.telemetry .plot div span + span {
+  color: #81adff;
 }
 #ticks {
   display: flex;
@@ -956,6 +967,35 @@ th:first-child {
 #sourceList label:has(:disabled) {
   opacity: 0.6;
   cursor: default;
+}
+#signals {
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 13px;
+}
+#signals .signalChoices, #signals > div:first-child {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+#signals .signalChoices {
+  margin: 9px 0;
+}
+.signalChoices label {
+  cursor: pointer;
+}
+#dimension {
+  margin-left: auto;
+  color: var(--accent);
+}
+#testNotice, nav .testOnly, #sourceList .testOnly {
+  display: block;
+  color: var(--target);
+  font-size: 12px;
+  line-height: 1.5;
 }
 .jobFields {
   display: grid;

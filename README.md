@@ -22,7 +22,7 @@ Arm/
 │   │   ├── servo.py            # Feetech舵机串口通信（读/写/SYNC）
 │   │   ├── mirror.py           # 操控臂→执行臂镜像 + 执行臂实际位置回读
 │   │   ├── camera.py           # 可配置多相机采集、逐帧时间戳
-│   │   └── recorder.py         # episode录制（实际角度 + 视频 + 时间戳）
+│   │   └── recorder.py         # episode 录制（关节状态、指令、视频与时间戳）
 │   ├── ui/
 │   │   ├── app.py              # 采集控制界面（启动/停止/标注语言指令）
 │   │   └── dataset_viewer.py   # 数据集查看/编辑/导出
@@ -41,6 +41,7 @@ Arm/
 │   │   ├── to_lerobot.py       # 本地导出与发布
 │   │   ├── writer.py           # 按源轨迹流式编码、分段写表与快检
 │   │   └── validate.py         # 官方回读和逐行核验
+│   ├── observations.py        # 按特征选择、归一化和拼接训练输入
 │   ├── configs/                # 可选 LingBot 适配草案
 │   ├── requirements*.txt       # 独立的转换依赖和平台版本
 │   └── tests/                  # 时间同步、异常输入和官方往返测试
@@ -132,6 +133,8 @@ timestamp, j1, j2, j3, j4, j5, j6, gripper
 
 默认开启执行臂回读。飞特 ST3215 12V 的六个关节和夹爪在读取位置时同步采集**角速度（rad/s）、电流（mA）和负载（%）**，写入同目录的 [`telemetry.csv`](docs/data_format.md#telemetrycsv)。两张表逐行使用相同的时间戳。负载是舵机的相对负载读数，不能直接当作夹持力。关闭回读时仅记录指令和操控臂输入，不生成遥测表。
 
+采集窗口并排显示四项读数。RAW 查看器和训练查看器的关节曲线均可切换位置、角速度、电流和负载。转换时要求完整的遥测表，缺少遥测的录制不能用于训练。网页「数据集转换」可分别勾选角速度、电流和负载，默认全选。LeRobot 保留七维位置和七维动作，[训练输入](docs/training.md#训练输入)按导出内容拼成 7、14、21 或 28 维。标明「过时的，仅用于测试流程」的条目已经写入零值遥测，默认不选，项目训练加载器会排除这些条目。
+
 每个 episode 还有两份逐帧时间戳 sidecar：
 
 ```
@@ -154,6 +157,9 @@ wrist_frames.csv    frame_index,timestamp     # 与 wrist.mp4 帧顺序一一对
   "operator": "operator",
   "duration_sec": 8.5,
   "num_frames": 425,
+  "telemetry_file": "telemetry.csv",
+  "telemetry_source": "servo",
+  "test_only": false,
   "fps": 30,
   "cameras": ["chest", "wrist"],
   "frame_counts": {"chest": 255, "wrist": 254},

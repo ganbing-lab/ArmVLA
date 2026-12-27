@@ -12,15 +12,17 @@ import av
 from .codecs import mode_label, select_codecs
 from .mapping import MAPPING
 from .publish import publish
-from .raw import ACTION, STATE, image_key, inspect_batch, manifest
+from collect.telemetry import SIGNALS
+from train.observations import selected_units, vector_columns
+from .raw import image_key, inspect_batch, manifest
 
 REPO = "local/armvla"
 DEFAULT_ROBOT_TYPE = "single_arm_7d"
 
 
-def features(source):
+def features(source, units):
     vectors = {k: dict(dtype="float32", shape=(len(source.names),), names=source.names)
-               for k in (STATE, ACTION)}
+               for k in vector_columns(units).values()}
     return {**vectors, **{image_key(c): dict(dtype="video", shape=source.shapes[c],
                                           names=["height", "width", "channels"]) for c in source.shapes}}
 
@@ -30,14 +32,16 @@ def write_dataset(root, sources, report, decoder, encoder, progress):
     from .writer import write_sources
 
     meta = LeRobotDatasetMetadata.create(repo_id=REPO, root=root, fps=report["fps"],
-                                         robot_type=report["robot_type"], features=features(sources[0]))
+                                         robot_type=report["robot_type"],
+                                         features=features(sources[0], report["telemetry_units"]))
     timings = write_sources(meta, sources, report, decoder, encoder, progress)
     (root / MAPPING).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return timings
 
 
 def convert(raw, output=None, episodes=None, fps=20, dry_run=False, robot_type=DEFAULT_ROBOT_TYPE, progress=None,
-            *, cpu=False, on_mode=None, on_timing=None):
+            *, cpu=False, on_mode=None, on_timing=None, telemetry=SIGNALS):
+    units = selected_units(telemetry)
     raw = Path(raw).resolve(strict=True)
     if not robot_type.strip():
         raise ValueError("empty robot_type")
@@ -51,7 +55,7 @@ def convert(raw, output=None, episodes=None, fps=20, dry_run=False, robot_type=D
         if output.is_relative_to(raw):
             raise ValueError("output must be outside the RAW tree")
     sources = inspect_batch(raw, episodes, fps, check_video=dry_run)
-    report = manifest(sources, fps, robot_type)
+    report = manifest(sources, fps, robot_type, units)
     if not dry_run:
         output.parent.mkdir(parents=True, exist_ok=True)
         decoder, encoder = select_codecs(sources, fps, cpu)
@@ -84,6 +88,8 @@ def main():
     parser.add_argument("--fps", type=int, default=20)
     parser.add_argument("--robot-type", default=DEFAULT_ROBOT_TYPE)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--telemetry", nargs="*", choices=SIGNALS, default=SIGNALS,
+                        help="Optional observations to export (default: all, empty: positions only)")
     parser.add_argument("--cpu", action="store_true", help="Force software decoding and encoding")
     args = parser.parse_args()
     os.environ["HF_HUB_OFFLINE"] = "1"
