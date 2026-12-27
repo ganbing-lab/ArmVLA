@@ -6,11 +6,12 @@ import sys
 
 from train.convert.to_lerobot import convert
 from train.convert.validate import validate
+from . import PROGRESS_PREFIX
 from .data import load, require
 
 
 def report(stage, message="", done=0, total=0, mode=""):
-    print("ORCA " + json.dumps(dict(stage=stage, message=message, done=done, total=total, mode=mode)), flush=True)
+    print(PROGRESS_PREFIX + json.dumps(dict(stage=stage, message=message, done=done, total=total, mode=mode)), flush=True)
 
 
 def main():

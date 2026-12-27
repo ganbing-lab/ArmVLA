@@ -689,7 +689,7 @@ function prepareForm() {
     row.title = c.errors.join(" · ");
     $("sourceList").append(row);
   }
-  $("exportName").value = "orca_" + new Date().toLocaleDateString("sv-SE").replaceAll("-", "") +
+  $("exportName").value = "armvla_" + new Date().toLocaleDateString("sv-SE").replaceAll("-", "") +
     "_" + new Date().toTimeString().slice(0, 8).replaceAll(":", "");
   $("install").checked = false;
   pick(true);

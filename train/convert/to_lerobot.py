@@ -10,11 +10,12 @@ import tempfile
 import av
 
 from .codecs import mode_label, select_codecs
+from .mapping import MAPPING
 from .publish import publish
 from .raw import ACTION, STATE, image_key, inspect_batch, manifest
 
-REPO = "local/orca"
-MAPPING = "orca.json"
+REPO = "local/armvla"
+DEFAULT_ROBOT_TYPE = "single_arm_7d"
 
 
 def features(source):
@@ -35,7 +36,7 @@ def write_dataset(root, sources, report, decoder, encoder, progress):
     return timings
 
 
-def convert(raw, output=None, episodes=None, fps=20, dry_run=False, robot_type="orca_arm", progress=None,
+def convert(raw, output=None, episodes=None, fps=20, dry_run=False, robot_type=DEFAULT_ROBOT_TYPE, progress=None,
             *, cpu=False, on_mode=None, on_timing=None):
     raw = Path(raw).resolve(strict=True)
     if not robot_type.strip():
@@ -57,7 +58,7 @@ def convert(raw, output=None, episodes=None, fps=20, dry_run=False, robot_type="
         while True:
             if on_mode:
                 on_mode(mode_label(decoder, encoder))
-            with tempfile.TemporaryDirectory(dir=output.parent, prefix=".orca-") as temp:
+            with tempfile.TemporaryDirectory(dir=output.parent, prefix=".lerobot-") as temp:
                 root = Path(temp) / "dataset"
                 try:
                     timings = write_dataset(root, sources, report, decoder, encoder, progress)
@@ -81,7 +82,7 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--episode", dest="episodes", action="append", help="repeat for multiple ids")
     parser.add_argument("--fps", type=int, default=20)
-    parser.add_argument("--robot-type", default="orca_arm")
+    parser.add_argument("--robot-type", default=DEFAULT_ROBOT_TYPE)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--cpu", action="store_true", help="Force software decoding and encoding")
     args = parser.parse_args()

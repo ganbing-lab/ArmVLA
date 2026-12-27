@@ -102,7 +102,7 @@ class ViewerTest(unittest.TestCase):
                 ep[prefix + "/" + k] = v
             movie(self.ds / prefix / "0.mp4", 7, j)
         start = self.times[0] + .0001*(len(cams)-1)
-        write(self.ds / "orca.json", dict(fps=20, total_frames=7, episodes=[dict(
+        write(self.ds / "source_map.json", dict(fps=20, total_frames=7, episodes=[dict(
             episode_index=0, frames=7, source=self.ep.name, task=task, config_sha256=sha,
             segment=segment, outcome="unknown", grid_start=start, grid_end=start+.3)]))
         parquet(self.ds / "meta/episodes/0/0.parquet", [ep])
@@ -161,9 +161,36 @@ class ViewerTest(unittest.TestCase):
             self.assertEqual(len(server.clips[0].series["lr_action"]), 7)
             server.activate(None)
             self.assertEqual(len(server.clips[0].series["time"]), 9)
-        write(root / "orca.json", {})
+        write(root / "source_map.json", {})
         with Viewer(0, self.raw, None, self.labels, root, auto=True) as server:
             self.assertIsNone(server.active.path)
+
+    def test_mapping_discovery_and_ambiguous_earlier_exports(self):
+        from train.viewer.jobs import datasets, target
+
+        self.prepare()
+        root = self.raw.parent / "exports"
+        group = root / "pick"
+        group.mkdir(parents=True)
+        path = self.ds.rename(group / "demo")
+        mapping = path / "source_map.json"
+        earlier = mapping.rename(path / "earlier.json")
+        write(path / "notes.json", {"fps": 20, "episodes": []})
+        self.assertEqual(datasets(root.resolve()), {"pick/demo": path.resolve()})
+        with Viewer(0, self.raw, None, self.labels, root, auto=True) as server:
+            self.assertEqual(server.active.path, path.resolve())
+        self.assertFalse(mapping.exists())
+        with self.assertRaisesRegex(ValueError, "已有数据集"):
+            target(group.resolve(), "demo", "another")
+        duplicate = path / "second.json"
+        duplicate.write_bytes(earlier.read_bytes())
+        with self.assertRaisesRegex(ValueError, "多份来源映射"):
+            load(self.raw, path)
+        mapping.write_bytes(earlier.read_bytes())
+        self.assertEqual(load(self.raw, path)[0].errors, [])
+        for file in (mapping, earlier, duplicate):
+            file.unlink()
+        self.assertEqual(datasets(root.resolve()), {})
 
     def test_existing_default_dataset_gets_separate_export_root(self):
         from contextlib import chdir
@@ -358,7 +385,7 @@ class ViewerTest(unittest.TestCase):
     def test_missing_raw_neighbors_in_shared_shard(self):
         self.prepare(["front"])
         info = self.ds / "meta/info.json"
-        mapping = self.ds / "orca.json"
+        mapping = self.ds / "source_map.json"
         meta = self.ds / "meta/episodes/0/0.parquet"
         data = self.ds / "data/0/0.parquet"
         record, = json.loads(mapping.read_text(encoding="utf8"))["episodes"]

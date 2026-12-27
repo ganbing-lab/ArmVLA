@@ -1,6 +1,6 @@
 # RAW v2 → LeRobotDataset v3.0 实测报告
 
-2026-12-26 在 Windows x64 的独立任务工作树执行，基线 `3ef75dd`。原件只读，输出 `dataset/orca20` 留在任务工作树，不纳入 Git。未上传数据、连接机械臂、加载模型或训练。
+2026-12-26 在 Windows x64 的独立任务工作树执行，基线 `3ef75dd`。原件只读，输出留在任务工作树，不纳入 Git。未上传数据、连接机械臂、加载模型或训练。
 
 ## 20 Hz 实际结果
 
@@ -25,8 +25,8 @@
 ```powershell
 $raw = "dataset/raw"  # 在独立工作树中请换成原始数据的绝对路径
 python -m train.convert.to_lerobot --input $raw --dry-run
-python -m train.convert.to_lerobot --input $raw --output dataset/orca20 --fps 20
-python -m train.convert.validate --input $raw --dataset dataset/orca20
+python -m train.convert.to_lerobot --input $raw --output dataset/armvla20 --fps 20
+python -m train.convert.validate --input $raw --dataset dataset/armvla20
 python -m unittest discover -s train/tests -t train/tests -v
 ```
 
@@ -47,3 +47,14 @@ Windows，基线 `d38cfe9`，LeRobot 0.7.1。只读使用上表的 3 条双摄 R
 - 使用无头 Edge 操作本地查看器，检查两档分段预估、移动端面板宽度、任务期间展开数据集列表、结束后切回 RAW。按每段每路读取首帧 JPEG。30 Hz 的 98 段中有 70 段不足一秒。保持半步对齐容差，未跨缺口合并。
 - 单独调用 `convert(raw, dest, fps=20)` 再调用 `validate(raw, dest)`，旧版用时 55 和 89 秒，新版用时 36 和 155 秒。20 Hz 的网页导出和新旧命令行导出来源映射逐字节相同。20 Hz 完整回读针对新版命令行输出，30 Hz 针对网页输出。回读期间另有任务运行，未证明完整回读提速。两档的状态、动作窗口和统计量核验通过，各相机最大单帧 RGB 平均绝对误差均小于 1.4。
 - 在转换环境运行 `python -B -m unittest discover -s train/tests -t train/tests -v`，56 项通过。在独立查看器环境运行 `python -B -m unittest discover -s train/tests -t train/tests -p "test_viewer*.py" -v`，17 项通过。`node --check train/viewer/app.js` 和 `git diff --check` 通过。未在 Linux 或其他显卡实测。
+
+## 2026-12-27 数据集命名与兼容回归
+
+在 Windows 上通过无头 Edge 新建合成数据集，默认名符合 `armvla_YYYYMMDD_HHMMSS`，23 帧导出后自动打开，`source_map.json` 记录的本体类型为 `single_arm_7d`。查看器自动发现旧版双摄导出，调用 `validate(raw, dataset)` 完整回读 2 个片段共 1,581 帧，状态、动作窗口和统计量通过。未重命名原有数据集。
+
+| 环境 | 验证命令 | 结果 |
+|---|---|---|
+| 采集 | `python -B -m unittest discover -s collect/tests -t collect/tests` | 128 项通过 |
+| 查看器 | `python -B -m unittest discover -s train/tests -t train/tests -p "test_viewer*.py" -v` | 20 项通过 |
+| 转换 | `python -B -m unittest discover -s train/tests -t train/tests -v` | 60 项通过 |
+| 静态检查 | `node --check train/viewer/app.js`、`git diff --cached --check` | 通过 |

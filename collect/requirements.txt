@@ -1,5 +1,5 @@
 # 依赖由根目录 pyproject.toml 管理，用 uv 安装：
-#   cd E:\ORCA\Arm
+#   在仓库根目录执行
 #   uv sync
 #
 # 以下列表仅供参考：

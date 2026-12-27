@@ -7,8 +7,9 @@ from pathlib import Path
 
 import numpy as np
 
-from .raw import ACTION, STATE, finish_frames, image_key, inspect_batch, manifest, read_json, selected_frames
-from .to_lerobot import MAPPING, REPO, features
+from .mapping import read_mapping
+from .raw import ACTION, STATE, finish_frames, image_key, inspect_batch, manifest, selected_frames
+from .to_lerobot import REPO, features
 
 
 def require(condition, message):
@@ -87,7 +88,7 @@ def validate(raw, dataset, progress=None):
     from torch.utils.data import DataLoader
 
     root = Path(dataset).resolve(strict=True)
-    report = read_json(root / MAPPING)
+    report = read_mapping(root)
     fps = report["fps"]
     ids = list(dict.fromkeys(record["source"] for record in report["episodes"]))
     # references() validates every RAW frame, including the tail, in the comparison pass.

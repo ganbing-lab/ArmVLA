@@ -14,6 +14,7 @@ import webbrowser
 
 import av
 
+from train.convert.mapping import has_dataset
 from .jobs import Jobs, needs_setup
 from .data import load, read, require
 from .media import inspect_videos
@@ -83,7 +84,7 @@ class Viewer(ThreadingHTTPServer):
         if exports is None:
             exports = Path("dataset/lerobot")
             # Older CLI exports may occupy the entire default output directory.
-            if (exports / "orca.json").is_file():
+            if has_dataset(exports):
                 legacy = exports.resolve()
                 exports = exports.with_name("lerobot-exports")
         exports = exports.resolve()

@@ -12,7 +12,9 @@ from threading import Lock, Thread
 from time import monotonic
 from uuid import uuid4
 
+from train.convert.mapping import MAPPING, has_dataset, legacy_mapping
 from train.convert.publish import publish
+from . import PROGRESS_PREFIX
 from .data import require
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,9 +35,9 @@ def valid_name(name):
 def target(root, group, name):
     require(valid_name(name) and (group == "" or valid_name(group)),
             "目录和名称限 1–64 个字母、数字、汉字、下划线或短横线，不能使用设备名")
-    require(not (root / "orca.json").exists(), "导出根目录已是数据集，请通过 --exports 指定新目录")
+    require(not has_dataset(root), "导出根目录已是数据集，请通过 --exports 指定新目录")
     folder = root / group
-    require(folder.resolve() == folder and not (folder / "orca.json").exists(),
+    require(folder.resolve() == folder and not has_dataset(folder),
             "不能写入链接目录或已有数据集，请另选子目录")
     path = folder / name
     require(not os.path.lexists(path), f"目录已存在，请换一个名称 · {path}")
@@ -46,11 +48,15 @@ def datasets(root):
     if not root.is_dir():
         return {}
     found = {}
-    for pattern in ("orca.json", "*/orca.json", "*/*/orca.json"):
+    for pattern in ("*.json", "*/*.json", "*/*/*.json"):
         for file in root.glob(pattern):
             path = file.parent
             key = path.relative_to(root).as_posix()
-            if (key == "." or all(valid_name(part) for part in key.split("/"))) and file.resolve() == file:
+            if key != "." and not all(valid_name(part) for part in key.split("/")):
+                continue
+            if file.resolve() != file or not file.is_file():
+                continue
+            if file.name == MAPPING or ((path / "meta/info.json").is_file() and legacy_mapping(file)):
                 found[key] = path
     return found
 
@@ -152,8 +158,8 @@ class Jobs:
                     proc.stdin.write(json.dumps(params))
                 proc.stdin.close()
                 for line in proc.stdout:
-                    if line.startswith("ORCA "):
-                        self.update(**json.loads(line[5:]))
+                    if line.startswith(PROGRESS_PREFIX):
+                        self.update(**json.loads(line.removeprefix(PROGRESS_PREFIX)))
                 code = proc.wait()
             except Exception:
                 proc.kill()

@@ -11,6 +11,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from train.convert.mapping import read_mapping
 from collect.camera_schema import episode_cameras
 from collect.services.validation import inspect_streams
 from collect.timestamps import (joint_names, load_commands, load_frame_timestamps,
@@ -63,7 +64,7 @@ class Clip:
 class Export:
     def __init__(self, root):
         self.root = root
-        self.mapping = read(local(root, "orca.json"))
+        self.mapping = read_mapping(root)
         self.info = read(local(root, "meta/info.json"))
         self.records = self.mapping["episodes"]
         self.fps = self.info["fps"]

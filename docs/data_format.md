@@ -111,7 +111,7 @@ hit, total, ratio = coverage(cam_ts, joint_ts, tolerance=1.5 / 30)
 
 ## 2. LeRobotDataset v3.0
 
-[官方格式](https://huggingface.co/docs/lerobot/lerobot-dataset-v3)按分片存储。由 LeRobot 写入 `meta/info.json`、`meta/stats.json`、`meta/tasks.parquet`、`meta/episodes/`，离线转换器按其特征表和路径模板写入 `data/` 和 `videos/`。多段轨迹可共享 Parquet 和 MP4，读取边界以元数据为准。转换工具另写 `orca.json`，验证工具依赖它追溯 RAW。
+[官方格式](https://huggingface.co/docs/lerobot/lerobot-dataset-v3)按分片存储。由 LeRobot 写入 `meta/info.json`、`meta/stats.json`、`meta/tasks.parquet`、`meta/episodes/`，离线转换器按其特征表和路径模板写入 `data/` 和 `videos/`。多段轨迹可共享 Parquet 和 MP4，读取边界以元数据为准。转换工具另写 `source_map.json`，验证工具依赖它追溯 RAW。
 
 | 官方读取键 | 类型与语义 |
 |---|---|
@@ -135,6 +135,6 @@ hit, total, ratio = coverage(cam_ts, joint_ts, tolerance=1.5 / 30)
 
 ### 追溯和标注
 
-`orca.json` 保存本体标识、关节名、图像尺寸、采样频率、每条源记录的流质量统计和输出段列表。每项记录源目录、段序号、目标 episode、帧数、快照摘要、任务、结果和首末 RAW 网格时间。可按 grid_start + frame_index / fps 还原源网格时刻，结合原始时间戳重建被选中的指令、回读和帧号。请保持 RAW 不变。
+`source_map.json` 保存本体标识、关节名、图像尺寸、采样频率、每条源记录的流质量统计和输出段列表。每项记录源目录、段序号、目标 episode、帧数、快照摘要、任务、结果和首末 RAW 网格时间。可按 grid_start + frame_index / fps 还原源网格时刻，结合原始时间戳重建被选中的指令、回读和帧号。请保持 RAW 不变。新导出使用本地标识 `local/armvla`，默认本体类型为 `single_arm_7d`。如无 `source_map.json`，查看器和验证器会读取根目录中唯一符合来源映射结构的 JSON。存在多份时，需将正确的一份命名为 `source_map.json`。
 
 `quality.valid` 表示采集通过，`training_candidate` 表示具备候选样本。任务是否完成单独记录。没有显式标注或值为 null 时为 `unknown`。兼容可选的布尔 `meta.success`，分别映射为 `success` 和 `failure`。三种结果都可导出，训练前另行决定筛选策略。未来可按源 ID 和 RAW 秒数另存子任务区间、人工复核和安装版本，无须重写原录制。

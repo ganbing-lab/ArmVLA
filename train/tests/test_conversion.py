@@ -119,7 +119,7 @@ class TestConversion(unittest.TestCase):
             self.assertEqual(clip.source, "episode_002")
             self.assertEqual(clip.series["fps"], 10)
             self.assertEqual(clip.errors, [])
-            self.assertTrue((self.output / "export/orca.json").is_file())
+            self.assertTrue((self.output / "export/source_map.json").is_file())
             self.assertFalse(labels.exists())
             server.jobs.start(dict(action="validate", key="export"), sources)
             server.jobs.thread.join(120)
@@ -193,11 +193,22 @@ class TestConversion(unittest.TestCase):
         self.assertEqual(ds[33]["timestamp"].item(), 0.)
         self.assertGreater(ds[33][image_key("wrist")][1].mean(), .29)
 
+    def test_default_names_and_earlier_export_readback(self):
+        report = convert(self.raw, self.output, cpu=True)
+        self.assertEqual(REPO, "local/armvla")
+        self.assertEqual(report["robot_type"], "single_arm_7d")
+        mapping = self.output / "source_map.json"
+        self.assertEqual(read_json(mapping), report)
+        earlier = mapping.rename(self.output / "earlier.json")
+        self.assertEqual(validate(self.raw, self.output)["frames"], report["total_frames"])
+        self.assertTrue(earlier.is_file())
+        self.assertFalse(mapping.exists())
+
     def test_configurable_rate(self):
         fixture(self.raw, "episode_002")
-        report = convert(self.raw, self.output, fps=10, robot_type="orca_a")
+        report = convert(self.raw, self.output, fps=10, robot_type="custom_arm")
         self.assertEqual(validate(self.raw, self.output)["frames"], 22)
-        self.assertEqual(report["robot_type"], "orca_a")
+        self.assertEqual(report["robot_type"], "custom_arm")
         self.assertEqual(report["fps"], 10)
 
     def test_short_segments_at_30hz(self):
@@ -211,7 +222,7 @@ class TestConversion(unittest.TestCase):
         fixture(self.raw, "episode_split", missing=(1,))
         report = convert(self.raw, self.output, ["episode_split"], cpu=True)
         report["episodes"][0]["task"] = "wrong"
-        save(self.output / "orca.json", report)
+        save(self.output / "source_map.json", report)
         with patch.object(data, "load_joint_table", wraps=data.load_joint_table) as read:
             first, rest = data.load(self.raw, self.output)
             read.assert_called_once()
