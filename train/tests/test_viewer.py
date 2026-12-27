@@ -114,6 +114,26 @@ class ViewerTest(unittest.TestCase):
               total_tasks=1, total_frames=7, features=features, data_path="data/{chunk_index}/{file_index}.parquet",
               video_path="videos/{video_key}/{file_index}.mp4"))
 
+    def test_job_speed_eta_and_stage_reset(self):
+        self.prepare()
+        with Viewer(0, self.raw, None, self.labels) as server:
+            jobs = server.jobs
+            jobs.state = dict(status="running", stage="准备", done=0, total=0, log=[])
+            jobs.started = 0
+            with patch("train.viewer.jobs.monotonic", return_value=5):
+                jobs.update("转换", mode="解码 CPU · 编码 GPU NVENC")
+                self.assertNotIn("eta", jobs.snapshot())
+            jobs.update("转换", done=25, total=100)
+            with patch("train.viewer.jobs.monotonic", return_value=10):
+                current = jobs.snapshot()
+                self.assertEqual(current["speed"], 5)
+                self.assertEqual(current["eta"], 15)
+                self.assertIn("NVENC", current["mode"])
+                jobs.update("转换", done=100, total=100)
+                jobs.update("验证", mode="CPU")
+                self.assertNotIn("speed", jobs.snapshot())
+                self.assertIn("20.0 帧/秒", jobs.snapshot()["log"][-1])
+
     def test_cancelled_responses_do_not_retry(self):
         for error in (ConnectionAbortedError(10053, "aborted"), BrokenPipeError(), ConnectionResetError()):
             for part in ("headers", "body"):

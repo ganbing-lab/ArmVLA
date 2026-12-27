@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .raw import ACTION, STATE, image_key, inspect_batch, manifest, read_json, selected_frames
+from .raw import ACTION, STATE, finish_frames, image_key, inspect_batch, manifest, read_json, selected_frames
 from .to_lerobot import MAPPING, REPO, features
 
 
@@ -26,6 +26,7 @@ def references(sources):
                 for i in range(len(rows)):
                     yield episode, source.task, rows, i, {c: next(images[c]) for c in source.shapes}
                 episode += 1
+            finish_frames(images)
         finally:
             for stream in images.values():
                 stream.close()
@@ -52,10 +53,10 @@ def check_stats(ds, vectors, cameras):
             require(stats["min"].min() >= 0 and stats["max"].max() <= 1, f"{key}: RGB range")
 
 
-def check_local_shards(root, records):
+def check_local_shards(root, records, windows):
     """Check the same local reader used by LeRobot before its Hub fallback can run."""
     from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
-    from lerobot.datasets.dataset_reader import DatasetReader
+    from .streaming import BatchVideoReader
 
     for name in ("meta/info.json", "meta/tasks.parquet", "meta/stats.json"):
         require((root / name).is_file(), f"missing {name}")
@@ -71,12 +72,13 @@ def check_local_shards(root, records):
                 and ep["dataset_from_index"] == offset and ep["dataset_to_index"] == end,
                 f"episode {i}: metadata bounds")
         offset = end
-    reader = DatasetReader(meta=meta, root=root, episodes=None, tolerance_s=1e-4,
-                           video_backend="pyav", delta_timestamps=None, image_transforms=None)
+    reader = BatchVideoReader(meta=meta, root=root, episodes=None, tolerance_s=1e-4,
+                              video_backend="pyav", delta_timestamps=windows, image_transforms=None)
     for name in reader.get_episodes_file_paths():
         path = (root / name).resolve()
         require(path.is_relative_to(root) and path.is_file(), f"missing or external shard: {name}")
     require(reader.try_load(), "local dataset is incomplete")
+    return reader
 
 
 def validate(raw, dataset, progress=None):
@@ -88,11 +90,13 @@ def validate(raw, dataset, progress=None):
     report = read_json(root / MAPPING)
     fps = report["fps"]
     ids = list(dict.fromkeys(record["source"] for record in report["episodes"]))
-    sources = inspect_batch(Path(raw), ids, fps)
+    # references() validates every RAW frame, including the tail, in the comparison pass.
+    sources = inspect_batch(Path(raw), ids, fps, check_video=False)
     require(report == manifest(sources, fps, report["robot_type"]), "RAW mapping mismatch")
-    check_local_shards(root, report["episodes"])
-    ds = LeRobotDataset(repo_id=REPO, root=root, video_backend="pyav", token=False,
-                        delta_timestamps={ACTION: [-1 / fps, 0, 1 / fps]})
+    windows = {ACTION: [-1 / fps, 0, 1 / fps]}
+    reader = check_local_shards(root, report["episodes"], windows)
+    ds = LeRobotDataset(repo_id=REPO, root=root, video_backend="pyav", token=False, delta_timestamps=windows)
+    ds.reader = reader
     require(ds.meta.info.codebase_version == "v3.0" and ds.fps == fps, "version/fps mismatch")
     require(ds.meta.robot_type == report["robot_type"], "robot_type mismatch")
     require(len(ds) == ds.meta.total_frames == report["total_frames"], "frame count mismatch")
@@ -108,7 +112,10 @@ def validate(raw, dataset, progress=None):
                 and list(actual["names"]) == spec["names"], f"feature mismatch: {key}")
 
     # Read every frame via the public batched API, including batches spanning boundaries.
-    loader = DataLoader(ds, batch_size=4, shuffle=False, num_workers=0)
+    # Limit batch memory for high resolution / multi-camera data.
+    pixels = sum(h * w for h, w, _ in cameras.values())
+    batch_size = max(1, min(12, 12_000_000 // pixels))
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0)
     expected = references(sources)
     vectors = {STATE: [], ACTION: []}
     errors = dict.fromkeys(cameras, 0.0)

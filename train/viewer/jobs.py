@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Lock, Thread
+from time import monotonic
 from uuid import uuid4
 
 from train.convert.publish import publish
@@ -72,7 +73,13 @@ class Jobs:
 
     def snapshot(self):
         with self.lock:
-            return self.state.copy()
+            state = self.state.copy()
+            if state["status"] == "running" and state["total"] and state["done"]:
+                elapsed = monotonic() - self.started
+                if elapsed > 0:
+                    speed = state["done"] / elapsed
+                    state.update(speed=speed, eta=(state["total"] - state["done"]) / speed)
+            return state
 
     def start(self, body, sources):
         action = body["action"]
@@ -101,14 +108,24 @@ class Jobs:
         require(not setup or body.get("setup") is True, "请先确认安装独立转换环境")
         with self.lock:
             require(self.state["status"] != "running", "已有任务在运行")
-            self.state = dict(id=uuid4().hex, status="running", stage="准备", log=[],
+            self.started = monotonic()
+            self.state = dict(id=uuid4().hex, status="running", stage="准备", log=[], mode="",
                               action=action, path=str(path or self.raw), done=0, total=0)
             self.thread = Thread(target=self.run, args=(params, path, setup), daemon=False)
             self.thread.start()
             return self.state.copy()
 
-    def update(self, stage, message="", done=0, total=0):
+    def update(self, stage, message="", done=0, total=0, mode=""):
         with self.lock:
+            old = self.state
+            if old["stage"] != stage or mode:
+                now = monotonic()
+                elapsed = now - self.started
+                if old["total"] and old["done"] == old["total"] and elapsed > 0:
+                    summary = f"{old['stage']} · {elapsed:.1f} 秒 · 平均 {old['done']/elapsed:.1f} 帧/秒"
+                    old["log"] = (old["log"] + [summary])[-60:]
+                self.started = now
+                self.state["mode"] = mode
             self.state.update(stage=stage, done=done, total=total)
             if message:
                 self.state["log"] = (self.state["log"] + [message[-1000:]])[-60:]
