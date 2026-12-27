@@ -15,6 +15,7 @@ from train.convert.publish import publish
 
 HAS_DATASET = find_spec("lerobot") is not None
 if HAS_DATASET:
+    import av
     import cv2
     import numpy as np
     from lerobot.datasets import LeRobotDataset
@@ -306,11 +307,17 @@ class TestConversion(unittest.TestCase):
         raw_clip = next(c for c in load(self.raw) if c.source == other.name)
         self.assertEqual(raw_clip.estimates[20], dict(frames=report["total_frames"], segments=4))
         clips = load(self.raw, self.output)
-        fresh = inspect_videos(clips, fresh=True)
-        full = inspect_videos(clips)
+        videos = inspect_videos(clips)
         self.assertTrue(all(not clip.errors for clip in clips))
-        for path, video in fresh.items():
-            self.assertEqual(video.pts, full[path].pts)
+        for path, video in videos.items():
+            self.assertIsNone(video.pts)
+            with av.open(str(path)) as original:
+                expected = [frame.pts for frame in original.decode(video=0)]
+            try:
+                video.preview(len(expected) - 1)
+                self.assertEqual(video.pts, expected)
+            finally:
+                video.close()
         self.assertEqual(validate(self.raw, self.output)["episodes"], 4)
 
     def test_export_rejects_unselected_tail_and_bad_video_before_publish(self):

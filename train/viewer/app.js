@@ -76,6 +76,22 @@ let generation = 0,
   saving = false;
 const current = () => catalog.clips[episode];
 const api = (path) => "/api/" + catalog.instance + "/" + path;
+// Native lazy loading prefetches many screens of short segments. Keep requests
+// scoped to the visible sidebar and discard old instance URLs on a switch.
+const thumbnails = new IntersectionObserver((entries) => {
+  for (const { target, isIntersecting } of entries) {
+    if (!isIntersecting || !target.isConnected || !target.dataset.src) continue;
+    thumbnails.unobserve(target);
+    target.src = target.dataset.src;
+  }
+});
+function stopThumbnails() {
+  thumbnails.disconnect();
+  for (const img of $("clips").querySelectorAll("img")) {
+    delete img.dataset.src;
+    if (!img.complete) img.removeAttribute("src");
+  }
+}
 function list() {
   const clips = catalog.clips;
   const query = $("search").value.trim().toLowerCase(),
@@ -87,6 +103,7 @@ function list() {
   $("summary").textContent =
     unique.size + " 条源轨迹 · " + clips.reduce((n, c) => n + c.count, 0).toLocaleString() + " 帧";
   $("total").textContent = clips.length;
+  stopThumbnails();
   $("clips").replaceChildren();
   clips.forEach((c, i) => {
     if ((filter && filter !== c.label.outcome) || !(c.source + c.task).toLowerCase().includes(query)) return;
@@ -95,8 +112,10 @@ function list() {
     btn.title = c.source + part(catalog, i);
     const img = el("img");
     img.alt = "";
-    img.loading = "lazy";
-    if (c.count) img.src = api("frame/") + i + "/raw/0/0";
+    if (c.count) {
+      img.dataset.src = api("frame/") + i + "/raw/0/0";
+      thumbnails.observe(img);
+    }
     const info = el("div");
     info.append(
       el("small", "#" + c.source.split("_").at(-1) + part(catalog, i)),
@@ -161,7 +180,7 @@ async function select(i) {
   const c = current();
   $("source").textContent = c.source + part(catalog, i);
   $("task").textContent = c.task || "无法读取轨迹";
-  $("qstatus").textContent = c.errors.length ? "异常" : "通过";
+  $("qstatus").textContent = c.errors.length ? "异常" : "基础检查通过";
   $("qstatus").className = c.errors.length ? "failure" : "";
   $("problem").hidden = !c.errors.length;
   $("problem").textContent = c.errors.join(" · ");
@@ -453,7 +472,7 @@ function modal(title, ...nodes) {
 function quality() {
   const c = current();
   const nodes = [
-    el("h3", c.errors.length ? "检查异常" : "检查通过", c.errors.length ? "failure" : "success"),
+    el("h3", c.errors.length ? "检查异常" : "基础检查通过", c.errors.length ? "failure" : "success"),
   ];
   nodes.push(el("p", c.source + part(catalog, episode)));
   for (const issue of c.errors) nodes.push(el("p", issue, "failure"));
@@ -470,14 +489,14 @@ function quality() {
         ]),
       ),
     );
-    nodes.push(el("p", "启动时检查配置摘要、训练候选资格、关节范围、采样间隔、覆盖率与视频完整解码。"));
+    nodes.push(el("p", "已检查配置摘要、训练候选资格、关节范围、采样间隔、覆盖率和视频文件头。画面按需解码。"));
     if (data.fps)
       nodes.push(
         el(
           "p",
           "已核对 " +
             c.count +
-            " 个网格点的任务、段边界、状态和未来一步动作。视频检查尺寸、时间与帧数，画面内容请在并排对照中复核。",
+            " 个网格点的任务、段边界、状态和未来一步动作。需要逐帧核对时，请使用「数据集转换」中的「完整验证」。",
         ),
       );
   }
@@ -766,6 +785,7 @@ async function monitor(job) {
     $("conversion").close();
     notify(job.log.findLast((line) => line.startsWith("通过 ·")) || "已切换数据集", true);
   } else if (job.status === "failed") {
+    if (job.action === "open") list();
     await refreshOptions();
     if (!$("conversion").open) notify("任务失败 · 请打开数据集转换查看日志");
   }
@@ -775,6 +795,10 @@ async function monitor(job) {
 async function submitJob(params) {
   pause();
   jobError("");
+  if (params.action === "open") {
+    clearRequests();
+    stopThumbnails();
+  }
   setBusy(true, "准备中…");
   try {
     const job = await get(api("job"), { method: "POST", headers: { "Content-Type": "application/json" },
@@ -783,6 +807,7 @@ async function submitJob(params) {
   } catch (err) {
     setBusy(false);
     $("dataset").value = options.current;
+    if (params.action === "open") list();
     if ($("conversion").open) jobError(err.message);
     else notify(err.message);
   }
