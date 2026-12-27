@@ -2,13 +2,18 @@
 
 ## 启动
 
-在查看器所在工作树根目录打开 PowerShell。这里使用独立 Python 环境，采集程序不需要安装查看器、LeRobot 或 PyTorch。将下方两个输入路径设为本机已有的 RAW 和 Phase 1 导出目录。
+**在 VS Code 里查看采集数据**，打开 [train/viewer/app.py](../train/viewer/app.py)，点击右上角的 ▶「运行 Python 文件」。脚本自动调用当前工作树的 `train/viewer/.venv`，读取项目根目录下的 `dataset/raw`，并在浏览器中打开查看器。标注保存在项目根目录下的 `output/annotations.json`。在运行脚本的终端按 Ctrl+C 停止服务。
+
+**首次安装**时，在项目根目录打开 PowerShell，执行以下两条命令。已有查看器环境可以跳过安装。
 
 ```powershell
-# 新工作树首次安装时运行以下两行。已有查看器环境可直接启动。
 uv venv --python 3.13.9 train/viewer/.venv
 uv pip install --python train/viewer/.venv/Scripts/python.exe -r train/viewer/requirements.txt
+```
 
+**对照 RAW 和 LeRobot 数据**时，在项目根目录运行以下命令，将两个路径设为本机已有的 RAW 和 Phase 1 导出目录。
+
+```powershell
 $raw = "dataset/raw"
 $dataset = "dataset/lerobot"
 train/viewer/.venv/Scripts/python.exe -m train.viewer --raw $raw --dataset $dataset
