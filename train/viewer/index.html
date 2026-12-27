@@ -116,7 +116,7 @@
         <fieldset id="settings">
           <div class="switch">
             <button type="button" data-action="convert" aria-pressed="true">新建数据集</button>
-            <button type="button" data-action="validate" aria-pressed="false">验证已有数据集</button>
+            <button type="button" data-action="validate" aria-pressed="false">完整验证</button>
           </div>
           <div id="createFields">
             <div class="sourceTools">
@@ -133,6 +133,7 @@
                 <option value="10">10 Hz</option><option value="20" selected>20 Hz</option><option value="30">30 Hz</option>
               </select></label>
             </div>
+            <small id="estimate" role="status"></small>
             <small id="outputPath"></small>
           </div>
           <div id="verifyFields" hidden>

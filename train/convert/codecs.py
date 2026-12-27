@@ -30,10 +30,11 @@ def select_codecs(sources, fps, cpu=False):
             if device not in devices:
                 continue
             try:
-                for source in sources:
-                    for camera, shape in source.shapes.items():
-                        with closing(decode(source.path / f"{camera}.mp4", shape, device)) as frames:
-                            next(frames).to_ndarray(format="rgb24")
+                # All sources share camera shapes. Later codec failures still trigger a clean retry.
+                source = sources[0]
+                for camera, shape in source.shapes.items():
+                    with closing(decode(source.path / f"{camera}.mp4", shape, device)) as frames:
+                        next(frames).to_ndarray(format="rgb24")
             except (av.FFmpegError, RuntimeError, OSError, ValueError, StopIteration, NotImplementedError):
                 continue
             decoder = device

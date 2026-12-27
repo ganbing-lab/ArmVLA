@@ -196,7 +196,7 @@ class Jobs:
             elif params["action"] == "validate":
                 self.command(worker, dict(params, dataset=str(path)))
             self.update("载入", "正在检查回放索引与视频")
-            self.activate(path)
+            self.activate(path, fresh=params["action"] == "convert")
         except Exception as exc:
             self.update("失败", f"{type(exc).__name__} · {exc}")
             status = "failed"

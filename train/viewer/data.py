@@ -49,6 +49,7 @@ class Clip:
     errors: list = field(default_factory=list)
     media: dict = field(default_factory=dict)
     video_counts: dict = field(default_factory=dict)
+    estimates: dict = field(default_factory=dict)
 
     def check(self, valid, message):
         if not valid:
@@ -56,7 +57,7 @@ class Clip:
 
     def summary(self):
         return dict(source=self.source, task=self.task, segment=self.segment,
-                    count=len(self.series.get("time", [])), errors=self.errors)
+                    count=len(self.series.get("time", [])), errors=self.errors, estimates=self.estimates)
 
 
 class Export:
@@ -143,6 +144,17 @@ class Export:
             clip.video_counts[c] = self.video_counts[shard]
 
 
+def estimate_grid(joints, commands, times, fps):
+    previous = None
+    frames = segments = 0
+    for t, *_ in training_indices(joints, commands, times, fps):
+        frames += 1
+        if previous is None or not math.isclose(t-previous, 1/fps, abs_tol=1e-8):
+            segments += 1
+        previous = t
+    return dict(frames=frames, segments=segments)
+
+
 def prepare_source(raw, export, base):
     """Read and align a RAW episode once, then populate its clips independently."""
     name = base.source
@@ -193,8 +205,14 @@ def prepare_source(raw, export, base):
     base.errors.extend(report["errors"])
     fps = export.fps if export else None
     grid = list(training_indices(joints, commands, times, fps)) if export else []
-    accepted = len(grid) if fps == meta["fps"] else sum(
-        1 for _ in training_indices(joints, commands, times, meta["fps"]))
+    if not export:
+        base.estimates = {hz: estimate_grid(joints, commands, times, hz) for hz in (10, 20, 30)}
+    if fps == meta["fps"]:
+        accepted = len(grid)
+    elif meta["fps"] in base.estimates:
+        accepted = base.estimates[meta["fps"]]["frames"]
+    else:
+        accepted = estimate_grid(joints, commands, times, meta["fps"])["frames"]
     base.check(accepted > 0 and quality.get("training_rows") == accepted, "采集质检样本数不符")
     for c in cameras:
         require(len(times[c]) == meta["frame_counts"][c] > 0, f"{c} 帧数不符")
@@ -266,7 +284,7 @@ def load(raw, dataset=None):
         for i in indices:
             record = records[i]
             clip = clips[i] = Clip(name, task=base.task, outcome=base.outcome,
-                                    segment=record.get("segment", 0), errors=base.errors.copy())
+                                    segment=record.get("segment", 0), errors=base.errors.copy(), estimates=base.estimates)
             if populate:
                 try:
                     populate(clip, i, record)

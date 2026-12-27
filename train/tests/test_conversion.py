@@ -112,13 +112,19 @@ class TestConversion(unittest.TestCase):
             server.jobs.thread.join(120)
             state = server.jobs.snapshot()
             self.assertEqual(state["status"], "done", state)
-            self.assertTrue(any("通过 ·" in line for line in state["log"]))
+            self.assertTrue(any("通过 · 快检" in line for line in state["log"]))
+            self.assertTrue(any("视频抽检" in line for line in state["log"]))
             clip, = server.clips
             self.assertEqual(clip.source, "episode_002")
             self.assertEqual(clip.series["fps"], 10)
             self.assertEqual(clip.errors, [])
             self.assertTrue((self.output / "export/orca.json").is_file())
             self.assertFalse(labels.exists())
+            server.jobs.start(dict(action="validate", key="export"), sources)
+            server.jobs.thread.join(120)
+            state = server.jobs.snapshot()
+            self.assertEqual(state["status"], "done", state)
+            self.assertTrue(any("通过 · 完整验证" in line for line in state["log"]))
 
     def test_configured_views_and_reordered_source(self):
         for views in (("overhead",), ("front", "左侧", "side-2")):
@@ -283,6 +289,61 @@ class TestConversion(unittest.TestCase):
         self.assertNotIn("GPU", modes[-1])
         self.assertFalse((self.output / "partial").exists())
         self.assertEqual(validate(self.raw, self.output)["frames"], 23)
+
+    def test_streaming_one_pass_and_physical_shards(self):
+        from train.convert import raw
+        from train.viewer.data import load
+        from train.viewer.media import inspect_videos
+        other = fixture(self.raw, "episode_split", missing=(1, 5, 10))
+        times = {}
+        with patch.object(raw, "decode", wraps=raw.decode) as opened:
+            report = convert(self.raw, self.output, [other.name], cpu=True, on_timing=times.update)
+        self.assertEqual(opened.call_count, 2)
+        self.assertEqual(set(times), {"decode", "encode", "stats", "write", "check"})
+        self.assertEqual(len(report["episodes"]), 4)
+        self.assertEqual(len(list(self.output.rglob("*.mp4"))), 2)
+        self.assertEqual(len(list((self.output / "data").rglob("*.parquet"))), 1)
+        raw_clip = next(c for c in load(self.raw) if c.source == other.name)
+        self.assertEqual(raw_clip.estimates[20], dict(frames=report["total_frames"], segments=4))
+        clips = load(self.raw, self.output)
+        fresh = inspect_videos(clips, fresh=True)
+        full = inspect_videos(clips)
+        self.assertTrue(all(not clip.errors for clip in clips))
+        for path, video in fresh.items():
+            self.assertEqual(video.pts, full[path].pts)
+        self.assertEqual(validate(self.raw, self.output)["episodes"], 4)
+
+    def test_export_rejects_unselected_tail_and_bad_video_before_publish(self):
+        from train.convert import raw
+        original = raw.decode
+
+        def extra(path, shape, device=None):
+            for frame in original(path, shape, device):
+                yield frame
+            yield frame
+
+        with patch.object(raw, "decode", side_effect=extra):
+            with self.assertRaisesRegex(ValueError, "decoded 26"):
+                convert(self.raw, self.output, cpu=True)
+        self.assertFalse(self.output.exists())
+        with patch("train.convert.writer.check_video", side_effect=ValueError("RGB mismatch")):
+            with self.assertRaisesRegex(ValueError, "RGB mismatch"):
+                convert(self.raw, self.output, cpu=True)
+        self.assertFalse(self.output.exists())
+
+    def test_spatial_rgb_moments_and_video_samples(self):
+        from train.convert.writer import check_video, rgb_stats
+        data = np.array([[0, 40, 255], [1, 40, 120], [91, 40, 51]], dtype=np.uint8)
+        stats = rgb_stats(np.stack([np.bincount(c, minlength=256) for c in data.T]))
+        for key in ("mean", "std", "min", "max"):
+            np.testing.assert_allclose(stats[key].ravel(), getattr(data, key)(axis=0)/255)
+        np.testing.assert_allclose(stats["q50"].ravel(), np.median(data, axis=0)/255)
+        convert(self.raw, self.output, cpu=True)
+        path = next(self.output.rglob("*.mp4"))
+        with self.assertRaisesRegex(ValueError, "packet count"):
+            check_video(path, 20, 22, {})
+        with self.assertRaisesRegex(ValueError, "RGB mismatch"):
+            check_video(path, 20, 23, {11: np.zeros((12, 16, 3), dtype=np.uint8)})
 
     def test_validation_decodes_unselected_tail_once(self):
         from train.convert import raw

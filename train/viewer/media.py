@@ -7,7 +7,7 @@ from PIL import Image
 
 
 class Video:
-    def __init__(self, path):
+    def __init__(self, path, *, packet_index=False):
         self.path = path
         self.lock = Lock()
         self.container = None
@@ -18,12 +18,14 @@ class Video:
             stream.codec_context.options = {"err_detect": "explode"}
             self.shape = [stream.width, stream.height]
             self.unit = float(stream.time_base)
-            for frame in video.decode(stream):
-                if (frame.is_corrupt or frame.pts is None
-                        or (self.pts and frame.pts <= self.pts[-1])
-                        or [frame.width, frame.height] != self.shape):
+            # Only a just-checked export guarantees one ordered H.264 packet per frame.
+            items = (p for p in video.demux(stream) if p.size) if packet_index else video.decode(stream)
+            for item in items:
+                if (item.is_corrupt or item.pts is None
+                        or (self.pts and item.pts <= self.pts[-1])
+                        or (not packet_index and [item.width, item.height] != self.shape)):
                     raise ValueError("视频帧损坏或时间戳异常")
-                self.pts.append(frame.pts)
+                self.pts.append(item.pts)
         if not self.pts:
             raise ValueError("视频为空")
 
@@ -60,7 +62,7 @@ class Video:
                 self.index = -1
 
 
-def inspect_videos(clips, shared=None):
+def inspect_videos(clips, shared=None, *, fresh=False):
     videos = dict(shared or {})
     for clip in clips:
         if not clip.series:
@@ -68,7 +70,7 @@ def inspect_videos(clips, shared=None):
         for (kind, camera), (path, indices) in clip.media.items():
             if path not in videos:
                 try:
-                    videos[path] = Video(path)
+                    videos[path] = Video(path, packet_index=fresh and kind == "lr")
                 except (ValueError, OSError, IndexError, av.FFmpegError) as exc:
                     videos[path] = str(exc)
             video = videos[path]

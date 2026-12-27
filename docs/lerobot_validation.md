@@ -34,3 +34,16 @@ python -m unittest discover -s train/tests -t train/tests -v
 - 在原采集解释器中执行 `python -B -m unittest discover -s collect/tests -t collect/tests`，105 项通过。采集解释器运行训练侧测试时 15 项通过，跳过的 11 项依赖 LeRobot，均在隔离转换环境运行通过。
 - `uv pip check` 和 Windows 锁定版本安装预演通过。Linux x86_64 的 Python 3.13 依赖按目标平台预演解析通过，另在 WSL Ubuntu 22.04 运行了独占发布测试。未验证 Linux 全套依赖安装、服务器驱动、GPU 吞吐量、模型效果及实机安全性。
 - 独立审查后的回归覆盖 Python 调用方已导入 LeRobot 的情况。分别隐藏合成数据的 MP4、数据 Parquet、段元数据 Parquet，阻断并监测 Hub 查询和下载入口，三种情况均在本地报错。Windows 和 WSL 都拒绝替换已存在的空目录，并能发布到新路径。
+
+## 2026-12-27 按源轨迹流式写入回归
+
+Windows，基线 `d38cfe9`，LeRobot 0.7.1。只读使用上表的 3 条双摄 RAW，合计约 118 秒。输出在任务工作树的 `output/` 中。未连接机械臂。使用 NVDEC 与 NVENC。以下为单次测量，电脑负载、缓存和驱动会影响时间。
+
+| 训练频率 | 训练帧数 | 逻辑片段 | 视频文件 | 网页点击转换至快检完成并载入 | 另行完整回读 |
+|---|---:|---:|---:|---:|---:|
+| 20 Hz | 2357 | 3 | 6 | 54.0 秒 | 155 秒 |
+| 30 Hz | 3442 | 98 | 6 | 61.5 秒 | 197 秒 |
+
+- 使用无头 Edge 操作本地查看器，检查两档分段预估、移动端面板宽度、任务期间展开数据集列表、结束后切回 RAW。按每段每路读取首帧 JPEG。30 Hz 的 98 段中有 70 段不足一秒。保持半步对齐容差，未跨缺口合并。
+- 单独调用 `convert(raw, dest, fps=20)` 再调用 `validate(raw, dest)`，旧版用时 55 和 89 秒，新版用时 36 和 155 秒。20 Hz 的网页导出和新旧命令行导出来源映射逐字节相同。20 Hz 完整回读针对新版命令行输出，30 Hz 针对网页输出。回读期间另有任务运行，未证明完整回读提速。两档的状态、动作窗口和统计量核验通过，各相机最大单帧 RGB 平均绝对误差均小于 1.4。
+- 在转换环境运行 `python -B -m unittest discover -s train/tests -t train/tests -v`，56 项通过。在独立查看器环境运行 `python -B -m unittest discover -s train/tests -t train/tests -p "test_viewer*.py" -v`，17 项通过。`node --check train/viewer/app.js` 和 `git diff --check` 通过。未在 Linux 或其他显卡实测。
