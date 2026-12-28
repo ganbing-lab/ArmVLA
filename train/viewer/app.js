@@ -51,6 +51,7 @@ function notify(text, good = false) {
   hideToast = setTimeout(() => ($("toast").hidden = true), 3500);
 }
 const outcomes = { unknown: "未标注", success: "成功", failure: "失败" };
+const camerasPerPage = 4;
 const cameraTitle = (c) => (c === "chest" ? "胸口" : c === "wrist" ? "腕部" : c);
 const part = (data, i) =>
   data.clips.filter((x) => x.source === data.clips[i].source).length > 1
@@ -205,7 +206,18 @@ async function select(i) {
     $("clock").textContent = "读取中…";
     $("sync").textContent = data.cameras.length + " 路 · " + (data.fps ? data.fps + " Hz" : "原始周期");
     $("modes").hidden = !catalog.paired;
+    const groups = [];
+    if (data.cameras.length > camerasPerPage) {
+      for (let start = 0; start < data.cameras.length; start += camerasPerPage) {
+        const indices = data.cameras.slice(start, start + camerasPerPage).map((_, i) => start + i);
+        if (indices.length > 1) {
+          const label = "视角 " + (start + 1) + "–" + (start + indices.length);
+          groups.push(new Option(label, indices.join(",")));
+        }
+      }
+    }
     $("camera").replaceChildren(
+      ...groups,
       new Option("全部视角", ""),
       ...data.cameras.map((c, j) => new Option(cameraTitle(c), j)),
     );
@@ -226,8 +238,10 @@ function buildFeeds() {
     b.classList.toggle("active", b.dataset.mode === mode);
     b.setAttribute("aria-pressed", b.dataset.mode === mode);
   });
+  const selection = $("camera").value;
+  const selected = selection ? new Set(selection.split(",").map(Number)) : null;
   data.cameras.forEach((c, j) => {
-    if ($("camera").value !== "" && j !== Number($("camera").value)) return;
+    if (selected && !selected.has(j)) return;
     for (const kind of mode === "both" ? ["raw", "lr"] : [mode]) {
       const figure = el("figure"),
         canvas = el("canvas"),
@@ -244,8 +258,8 @@ function buildFeeds() {
     option.disabled = mode === "lr" && missing;
     if (option.disabled && $("signal").value === option.value) $("signal").value = "state";
   }
-  const columns = mode === "both" ? 2 : Math.min(3, feeds.length);
-  $("feeds").classList.toggle("compare", mode === "both" && feeds.length > 2);
+  const columns = mode === "both" && feeds.length === 4 ? 2 : Math.min(camerasPerPage, feeds.length);
+  $("feeds").classList.toggle("multiRow", feeds.length > columns);
   $("feeds").style.setProperty("--cols", columns);
   if (feeds.length === 2 && mode !== "both") {
     $("feeds").style.gridTemplateColumns = feeds
@@ -798,7 +812,7 @@ async function refreshOptions() {
 async function loadCatalog() {
   clearRequests();
   catalog = await get("/api/catalog");
-  mode = catalog.paired ? "both" : "raw";
+  mode = catalog.paired ? "lr" : "raw";
   $("filter").value = $("search").value = "";
   await select(0);
   await refreshOptions();

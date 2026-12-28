@@ -396,6 +396,7 @@ dialog {
   margin-left: auto;
 }
 #camera {
+  min-width: 0;
   max-width: 155px;
 }
 #feeds {
@@ -433,6 +434,10 @@ figcaption,
   display: flex;
   align-items: center;
   gap: 7px;
+}
+figcaption {
+  max-width: calc(100% - 20px);
+  overflow-wrap: anywhere;
 }
 figcaption:before {
   content: "";
@@ -878,8 +883,8 @@ th:first-child {
   }
 }
 @media (min-width: 601px) {
-  #feeds.compare figure {
-    height: clamp(145px, 21vh, 305px);
+  #feeds.multiRow figure {
+    height: clamp(100px, calc(15vh - 4px), 240px);
   }
 }
 @media (max-width: 740px) {

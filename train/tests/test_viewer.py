@@ -44,7 +44,7 @@ def movie(path, count, channel):
         stream.width = stream.height = 32
         for i in range(count):
             pixels = np.zeros((32, 32, 3), dtype="uint8")
-            pixels[:, :, channel] = 80 + (i % 10) * 15
+            pixels[:, :, channel % 3] = 80 + (i % 10) * 15 + 16 * (channel // 3)
             out.mux(stream.encode(av.VideoFrame.from_ndarray(pixels, format="rgb24")))
         out.mux(stream.encode())
 
@@ -355,8 +355,8 @@ class ViewerTest(unittest.TestCase):
             video._index(container, stream)
 
     def test_dynamic_views_and_seeking(self):
-        for count in (1, 2, 3):
-            cams = ["front", "wrist", "侧面"][:count]
+        for count in (1, 2, 3, 4, 5, 8):
+            cams = ["front", "wrist", "侧面", "rear", "upper", "lower", "left", "right"][:count]
             self.prepare(cams)
             with self.subTest(count=count), Viewer(0, self.raw, self.ds, self.labels) as server:
                 clip, = server.clips
@@ -370,7 +370,8 @@ class ViewerTest(unittest.TestCase):
                 for (_, c), (path, indices) in clip.media.items():
                     for n in (0, 6, 2, 3, 3):
                         pixel = Image.open(BytesIO(server.videos[path].preview(indices[n]))).getpixel((1, 1))
-                        self.assertAlmostEqual(pixel[cams.index(c)], 80+n*15, delta=6)
+                        group, channel = divmod(cams.index(c), 3)
+                        self.assertAlmostEqual(pixel[channel], 80 + n * 15 + 16 * group, delta=6)
             self.assertFalse(self.labels.exists())
 
     def test_raw_cycle_and_failed_qualification(self):

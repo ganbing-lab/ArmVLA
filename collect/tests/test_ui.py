@@ -43,6 +43,10 @@ class TestCameraDeviceSelection(unittest.TestCase):
         self.app._btn_record = Mock()
         self.app._preview_labels = {'chest': Mock(), 'wrist': Mock()}
         self.app._preview_images = {'chest': None, 'wrist': None}
+        for label in self.app._preview_labels.values():
+            label.winfo_ismapped.return_value = True
+            label.winfo_width.return_value = 400
+            label.winfo_height.return_value = 300
         self.app._set_status = Mock()
 
     @patch('collect.ui.app.cameras_from_config')
@@ -226,6 +230,52 @@ class TestCameraDeviceSelection(unittest.TestCase):
         self.app._preview_labels['wrist'].config.assert_called_once_with(
             image='wrist-photo', text='',
         )
+
+    @patch('collect.ui.app.cv2.resize')
+    @patch('collect.ui.app.cv2.cvtColor')
+    @patch('collect.ui.app.ImageTk.PhotoImage')
+    @patch('collect.ui.app.Image.fromarray')
+    def test_previews_fit_narrow_and_short_cells(self, _image, _photo, _color, resize):
+        self.app._cameras = Mock()
+        self.app._cameras.devices = {name: Mock() for name in ('chest', 'wrist')}
+        self.app._preview_labels['chest'].winfo_width.return_value = 224
+        self.app._preview_labels['wrist'].winfo_height.return_value = 150
+        for cam, shape in zip(self.app._cameras.devices.values(), [(720, 1280, 3), (480, 640, 3)]):
+            cam.grab.return_value = Mock(image=Mock(shape=shape), timestamp=time.perf_counter())
+        self.app._update_preview()
+        self.assertEqual([c.args[1] for c in resize.call_args_list], [(224, 126), (200, 150)])
+        self.app._preview_labels['wrist'].winfo_ismapped.return_value = False
+        self.app._update_preview()
+        self.app._cameras.devices['wrist'].grab.assert_called_once()
+        self.assertEqual(self.app._cameras.devices['chest'].grab.call_count, 2)
+
+
+class TestCameraPages(unittest.TestCase):
+    def test_device_controls_and_previews_change_pages_together(self):
+        import tkinter as tk
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            if 'display' in str(error).lower():
+                self.skipTest(str(error))
+            raise
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        app = object.__new__(App)
+        app._camera_tabs = []
+        names = [f'camera_{i}' for i in range(9)]
+        for _ in range(2):
+            pages = list(app._camera_pages(tk.Frame(root), names))
+            self.assertEqual([group for _, group in pages], [names[:4], names[4:8], names[8:]])
+        settings, previews = app._camera_tabs
+        root.update()
+        settings.select(2)
+        root.update()
+        self.assertEqual(previews.index('current'), 2)
+        previews.select(1)
+        root.update()
+        self.assertEqual(settings.index('current'), 1)
 
 
 class TestConnectionCleanup(unittest.TestCase):
