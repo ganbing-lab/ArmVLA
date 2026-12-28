@@ -121,13 +121,14 @@ function list() {
       el("small", "#" + c.source.split("_").at(-1) + part(catalog, i)),
       el("strong", c.task || c.source),
     );
-    if (c.test_only) info.append(el("small", c.display_name, "testOnly"));
+    btn.append(img, info);
+    if (c.test_only) btn.append(el("small", c.display_name, "testOnly"));
     const footer = el("span");
     footer.append(
       el("span", c.errors.length ? "质检异常" : c.count + " 帧", c.errors.length ? "failure" : ""),
       el("span", outcomes[c.label.outcome], "outcome " + c.label.outcome),
     );
-    btn.append(img, info, footer);
+    btn.append(footer);
     $("clips").append(btn);
   });
   if (!$("clips").children.length) $("clips").append(el("small", "没有符合条件的轨迹"));
