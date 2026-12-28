@@ -134,6 +134,11 @@ class JointPlot(tk.Canvas):
             return
         v_min = min(all_vals)
         v_max = max(all_vals)
+        if v_min == v_max:
+            # Keep constant signals (including zero-filled test data) off the plot border.
+            padding = max(0.5, abs(v_min) * 0.01)
+            v_min -= padding
+            v_max += padding
         v_range = max(v_max - v_min, 0.01)
 
         # 背景网格
@@ -362,7 +367,8 @@ class DatasetViewer(tk.Tk):
 
         sb = tk.Scrollbar(frame, orient='vertical', bg='#2d2d2d')
         self._listbox = tk.Listbox(
-            frame, yscrollcommand=sb.set,
+            # Keep the episode selected when a combobox or text field claims Tk PRIMARY.
+            frame, yscrollcommand=sb.set, exportselection=False,
             bg='#2d2d2d', fg='#cccccc',
             selectbackground='#3a7bd5', selectforeground='white',
             font=('Consolas', 9), relief='flat',

@@ -1,4 +1,4 @@
-"""GUI callback regressions without creating windows or opening hardware."""
+"""GUI regressions without showing windows or opening hardware."""
 
 import unittest
 import time
@@ -552,6 +552,37 @@ class TestLiveReadout(unittest.TestCase):
 
 
 class TestDatasetSelection(unittest.TestCase):
+    @patch('collect.ui.dataset_viewer.list_episodes', return_value=['demo'])
+    @patch('collect.ui.dataset_viewer.load_meta', return_value={'task': 'demo'})
+    def test_signal_selection_keeps_episode_and_edits(self, _load, _list):
+        import tkinter as tk
+
+        try:
+            viewer = DatasetViewer()
+        except tk.TclError as error:
+            if 'display' in str(error).lower():
+                self.skipTest(str(error))
+            raise
+        self.addCleanup(viewer.destroy)
+        viewer.withdraw()
+        viewer._listbox.selection_set(0)
+        with patch('collect.ui.dataset_viewer.threading.Thread'), patch.object(viewer._video_preview, 'load_episode'):
+            viewer._on_select()
+        viewer._notes_var.set('unsaved')
+        viewer._curves = {name: {'timestamp': [0, 1], 'j1': [i, i]}
+                          for i, name in enumerate(('position', 'velocity', 'current', 'load'))}
+        signal = viewer._signal
+        signal.configure(values=list(viewer._curves), state='readonly')
+        for i in (1, 2, 3, 0):
+            signal.current(i)
+            # A real dropdown selection also selects the entry text, claiming Tk PRIMARY.
+            signal.selection_range(0, 'end')
+            signal.event_generate('<<ComboboxSelected>>')
+            viewer.update()
+            self.assertEqual(viewer._listbox.curselection(), (0,))
+            self.assertEqual(viewer._notes_var.get(), 'unsaved')
+            self.assertEqual(viewer._plot._data['j1'], [i, i])
+
     @patch('collect.ui.dataset_viewer.save_meta')
     @patch('collect.ui.dataset_viewer.load_meta')
     def test_bad_selection_clears_previous_meta_and_blocks_save(self, load, save):
