@@ -67,7 +67,7 @@ timestamp,j1,j2,j3,j4,j5,j6,gripper
 
 `meta.json.telemetry_file` 指向此表。关闭回读时为 `null`，仅供调试。开启回读时 `quality.json.telemetry_count` 记录已核验的遥测行数。训练查看器和转换器要求完整遥测，文件缺失、表头或时间戳不匹配、非有限值和行数异常均会报错。
 
-`meta.json.display_name` 用于条目显示，`episode_id` 仍是与目录、标注和来源映射关联的稳定 ID。新录制使用 `telemetry_source=servo`。标为「过时的，仅用于测试流程」的条目使用 `test_only=true` 和 `telemetry_source=zero_fill`，三组补零值已写入原始 CSV，仅用于验证流程。读取时不会自动生成缺失的遥测。训练候选数表示时间对齐可行，正式训练还须排除测试片段。
+`meta.json.display_name` 用于条目显示，`episode_id` 仍是与目录、标注和来源映射关联的稳定 ID。新录制使用 `telemetry_source=servo`，每次成功录制生成独立的 `recording_id`，并保留在来源映射和新标注中。旧版录制可无此字段。标为「过时的，仅用于测试流程」的条目使用 `test_only=true` 和 `telemetry_source=zero_fill`，三组补零值已写入原始 CSV，仅用于验证流程。读取时不会自动生成缺失的遥测。训练候选数表示时间对齐可行，正式训练还须排除测试片段。
 
 ### 逐帧时间戳 sidecar
 

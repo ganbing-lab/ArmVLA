@@ -50,6 +50,7 @@ class Clip:
     segment: int = 0
     display_name: str = ""
     test_only: bool = False
+    recording_id: str | None = None
     series: dict = field(default_factory=dict)
     errors: list = field(default_factory=list)
     media: dict = field(default_factory=dict)
@@ -173,6 +174,9 @@ def prepare_source(raw, export, base):
     meta = read(local(path, "meta.json"))
     require(isinstance(meta["language"], str), "无效任务文本")
     base.task = meta["language"]
+    base.recording_id = meta.get("recording_id")
+    require(base.recording_id is None or (isinstance(base.recording_id, str) and base.recording_id.strip()),
+            "录制标识无效")
     base.display_name = meta.get("display_name", name)
     base.test_only = meta.get("test_only", False)
     success = meta.get("success")
@@ -243,6 +247,7 @@ def prepare_source(raw, export, base):
 
     def populate(clip, i, record):
         if export:
+            require(record.get("recording_id") == clip.recording_id, "录制标识与导出来源不一致")
             require(record.get("test_only") is clip.test_only
                     and record.get("display_name") == clip.display_name, "条目名称或测试用途标识不一致")
             clip.check(record.get("outcome") == clip.outcome, "导出时任务结果不符")
@@ -301,7 +306,7 @@ def load(raw, dataset=None):
         for i in indices:
             record = records[i]
             clip = clips[i] = Clip(name, task=base.task, outcome=base.outcome,
-                                   display_name=base.display_name, test_only=base.test_only,
+                                   display_name=base.display_name, test_only=base.test_only, recording_id=base.recording_id,
                                     segment=record.get("segment", 0), errors=base.errors.copy(), estimates=base.estimates)
             if populate:
                 try:
