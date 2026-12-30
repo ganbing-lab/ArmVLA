@@ -452,6 +452,59 @@ class ViewerTest(unittest.TestCase):
         self.prepare(segment=-1)
         self.assertTrue(load(self.raw, self.ds)[0].errors)
 
+    def test_labels_are_bound_to_the_recording_and_task(self):
+        self.prepare()
+        meta = self.ep / "meta.json"
+        original = json.loads(meta.read_text(encoding="utf8"))
+        def clip(recording_id=None, task=original["language"]):
+            data = dict(original, language=task)
+            if recording_id:
+                data["recording_id"] = recording_id
+            write(meta, data)
+            item, = load(self.raw)
+            self.assertFalse(item.errors)
+            return item
+
+        labels = Labels(self.labels, self.raw)
+        labels.save(clip(), "success", None)
+        self.assertEqual(labels.get(clip())["outcome"], "success")
+        self.assertEqual(labels.get(clip(task="other"))["outcome"], "unknown")
+        self.assertEqual(labels.get(clip("new"))["outcome"], "unknown")
+        labels.save(clip("new"), "success", None)
+        reopened = Labels(self.labels, self.raw)
+        self.assertEqual(reopened.get(clip("new"))["outcome"], "success")
+        self.assertEqual(reopened.get(clip("next"))["outcome"], "unknown")
+        self.assertTrue(load(self.raw, self.ds)[0].errors)
+
+    def test_decoder_eviction_and_reopening(self):
+        from train.viewer.media import DecoderCache, Video
+
+        self.prepare()
+        cache = DecoderCache(capacity=1)
+        a, b = (Video(self.ep / f"{name}.mp4", cache=cache) for name in ("chest", "wrist"))
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        a.preview(0)
+        expected = a.preview(5)
+        self.assertIsNotNone(a.container)
+        b.preview(0)
+        b.preview(3)
+        self.assertIsNone(a.container)
+        self.assertEqual(a.preview(5), expected)
+        self.assertIsNone(b.container)
+
+    def test_retry_if_worker_did_not_start(self):
+        self.prepare()
+        with Viewer(0, self.raw, None, self.labels) as server:
+            jobs = server.jobs
+            with patch("train.viewer.jobs.Thread.start", side_effect=RuntimeError("synthetic failure")):
+                with self.assertRaisesRegex(ValueError, "synthetic failure"):
+                    jobs.start({"action": "open", "key": ""}, {})
+            self.assertEqual(jobs.snapshot()["status"], "failed")
+            jobs.start({"action": "open", "key": ""}, {})
+            jobs.thread.join(5)
+            self.assertEqual(jobs.snapshot()["status"], "done")
+
     def test_local_labels_and_concurrent_edits(self):
         self.prepare()
         def snapshot():

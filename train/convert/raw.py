@@ -77,6 +77,7 @@ class Source:
     segments: list[list[dict]]
     display_name: str
     test_only: bool
+    recording_id: str | None = None
 
 
 def inspect_episode(path, fps, *, check_video=True):
@@ -86,6 +87,9 @@ def inspect_episode(path, fps, *, check_video=True):
         raise ValueError("unexpected episode_id or motion_file")
     if quality["errors"] or type(quality["training_rows"]) is not int or quality["training_rows"] <= 0:
         raise ValueError("invalid quality report")
+    recording_id = meta.get("recording_id")
+    if recording_id is not None and (not isinstance(recording_id, str) or not recording_id.strip()):
+        raise ValueError("invalid recording_id")
     task = meta["language"]
     if not isinstance(task, str) or not task.strip():
         raise ValueError("empty language")
@@ -142,7 +146,8 @@ def inspect_episode(path, fps, *, check_video=True):
             segments.append([])
         segments[-1].append(row)
     return Source(path, joint_names(config), shapes, task, outcome, meta["config_sha256"],
-                  report["streams"], segments, meta.get("display_name", path.name), meta.get("test_only", False))
+                  report["streams"], segments, meta.get("display_name", path.name), meta.get("test_only", False),
+                  recording_id)
 
 
 def inspect_batch(raw, episodes, fps, *, check_video=True):
@@ -181,6 +186,8 @@ def manifest(sources, fps, robot_type, units):
                                 display_name=source.display_name, test_only=source.test_only,
                                 outcome=source.outcome, config_sha256=source.config_hash,
                                 grid_start=rows[0]["timestamp"], grid_end=rows[-1]["timestamp"]))
+            if source.recording_id is not None:
+                records[-1]["recording_id"] = source.recording_id
     return dict(fps=fps, robot_type=robot_type, joint_names=sources[0].names,
                 telemetry_units=units,
                 shapes={c: list(s) for c, s in sources[0].shapes.items()},

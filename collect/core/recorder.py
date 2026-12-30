@@ -21,6 +21,7 @@ import os
 import threading
 import time
 from datetime import datetime
+from uuid import uuid4
 from typing import Optional
 
 from ..timestamps import (joint_names, load_commands, load_frame_timestamps,
@@ -311,6 +312,7 @@ class EpisodeRecorder:
             'telemetry_file': telemetry.FILENAME if self._telemetry is not None else None,
             'training_candidate': bool(self.config and self._report.get('training_rows')),
             'episode_id': os.path.basename(self._episode_dir),
+            'recording_id': uuid4().hex,
             'display_name': os.path.basename(self._episode_dir),
             'test_only': self._telemetry is None,
             'telemetry_source': 'servo' if self._telemetry is not None else None,
