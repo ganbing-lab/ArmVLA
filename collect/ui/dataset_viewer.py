@@ -16,6 +16,9 @@
 import json
 import os
 import shutil
+import tempfile
+import zipfile
+from pathlib import Path
 import sys
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -71,9 +74,42 @@ def load_meta(ep_dir: str) -> dict:
 
 
 def save_meta(ep_dir: str, meta: dict):
-    path = os.path.join(ep_dir, 'meta.json')
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(meta, f, indent=2, ensure_ascii=False)
+    path = Path(ep_dir, 'meta.json')
+    content = json.dumps(meta, indent=2, ensure_ascii=False, allow_nan=False)
+    with tempfile.NamedTemporaryFile(dir=ep_dir, delete=False) as tmp:
+        pending = Path(tmp.name)
+    try:
+        pending.write_text(content, encoding='utf-8')
+        os.replace(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def export_zip(dataset_dir, names, dest):
+    """Write beside the destination. A failed export must leave any old ZIP intact."""
+    root = Path(dataset_dir).resolve()
+    dest = Path(dest).absolute()
+    if dest.resolve().is_relative_to(root):
+        raise ValueError('导出文件必须保存在 RAW 数据目录之外')
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+        pending = Path(tmp.name)
+    try:
+        with zipfile.ZipFile(pending, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for name in names:
+                directory = root / name
+                if not (directory / 'meta.json').is_file():
+                    raise FileNotFoundError(directory / 'meta.json')
+                for folder, _, files in os.walk(directory, onerror=_raise_walk_error):
+                    for filename in files:
+                        path = Path(folder, filename)
+                        zf.write(path, path.relative_to(root))
+        os.replace(pending, dest)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _raise_walk_error(error):
+    raise error
 
 
 def load_curves(ep_dir, meta):
@@ -460,6 +496,7 @@ class DatasetViewer(tk.Tk):
     # ------------------------------------------------------------------
 
     def _refresh_list(self):
+        self._clear_selection_details()
         self._episodes = list_episodes(self._dataset_dir)
         self._listbox.delete(0, 'end')
         for name in self._episodes:
@@ -545,6 +582,8 @@ class DatasetViewer(tk.Tk):
             'notes': self._notes_var.get().strip(),
         }
         try:
+            if self._cur_meta != load_meta(self._cur_ep_dir):
+                raise ValueError('录制信息已在外部变更，请重新选择后再编辑')
             save_meta(self._cur_ep_dir, {**self._cur_meta, **updates})
             self._cur_meta.update(updates)
             self._status_var.set('[OK] 已保存')
@@ -561,10 +600,10 @@ class DatasetViewer(tk.Tk):
             return
         ep_dir = os.path.join(self._dataset_dir, name)
         try:
+            self._video_preview.load_episode(None)
             shutil.rmtree(ep_dir)
-            self._status_var.set(f'已删除 {name}')
-            self._clear_selection_details()
             self._refresh_list()
+            self._status_var.set(f'已删除 {name}')
         except Exception as e:
             messagebox.showerror('删除失败', str(e))
 
@@ -595,20 +634,12 @@ class DatasetViewer(tk.Tk):
             return
 
         def _run():
-            import tempfile, zipfile
             self._status_var.set(f'导出中... ({len(names)} 条)')
             try:
-                with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED) as zf:
-                    for name in names:
-                        ep_dir = os.path.join(self._dataset_dir, name)
-                        for root, _, files in os.walk(ep_dir):
-                            for fn in files:
-                                full = os.path.join(root, fn)
-                                arc  = os.path.relpath(full, self._dataset_dir)
-                                zf.write(full, arc)
+                export_zip(self._dataset_dir, names, dest)
                 self.after(0, lambda: self._status_var.set(f'[OK] 已导出 {len(names)} 条 -> {dest}'))
             except Exception as e:
-                self.after(0, lambda: messagebox.showerror('导出失败', str(e)))
+                self.after(0, lambda message=str(e): messagebox.showerror('导出失败', message))
 
         threading.Thread(target=_run, daemon=True).start()
 

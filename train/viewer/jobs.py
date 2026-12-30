@@ -120,7 +120,12 @@ class Jobs:
             self.state = dict(id=uuid4().hex, status="running", stage="准备", log=[], mode="",
                               action=action, path=str(path or self.raw), done=0, total=0)
             self.thread = Thread(target=self.run, args=(params, path, setup), daemon=False)
-            self.thread.start()
+            try:
+                self.thread.start()
+            except RuntimeError as exc:
+                self.thread = None
+                self.state.update(status="failed", stage="失败", log=[str(exc)])
+                raise ValueError(f"无法启动任务线程 · {exc}") from exc
             return self.state.copy()
 
     def update(self, stage, message="", done=0, total=0, mode=""):

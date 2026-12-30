@@ -5,6 +5,7 @@ Feetech舵机串口通信封装
 """
 
 import logging
+import math
 import struct
 import threading
 import time
@@ -14,6 +15,7 @@ import serial
 
 from ..config import CONFIG_PATH, load_config
 from ..services.session import JointTelemetry
+from ..services.arm_config import validate_arms
 from .simulation import FeedbackViewer
 
 
@@ -267,7 +269,11 @@ class ServoCalibration:
             cal.setdefault('min_enc', 0)
             cal.setdefault('max_enc', 4095)
             cal.setdefault('reverse', False)
-            if cal['range_enc'] <= 0 or cal['range_rad'] <= 0:
+            if (any(type(cal[k]) is not int for k in ('min_enc', 'max_enc', 'zero_pos'))
+                    or type(cal['reverse']) is not bool or int(servo_id) in self._cal):
+                raise ValueError(f'舵机 {servo_id} 的标定类型无效或 ID 重复')
+            if any(type(cal[k]) not in (int, float) or not math.isfinite(cal[k]) or cal[k] <= 0
+                   for k in ('range_enc', 'range_rad')):
                 raise ValueError(f'舵机 {servo_id} 的标定跨度必须大于 0')
             if not (0 <= cal['min_enc'] <= cal['max_enc'] <= 4095):
                 raise ValueError(f'舵机 {servo_id} 的编码器限位必须满足 0 <= min_enc <= max_enc <= 4095')
@@ -306,12 +312,14 @@ class ServoCalibration:
     def rad_to_enc(self, servo_id: int, rad: float) -> int:
         """角度转换为编码器位置，并按配置方向和上下限钳位。"""
         cal = self._cal[servo_id]
+        if not math.isfinite(rad):
+            raise ValueError(f'舵机 {servo_id} 目标角度必须是有限数')
         min_rad = self._raw_enc_to_rad(cal, cal['min_enc'])
         max_rad = self._raw_enc_to_rad(cal, cal['max_enc'])
         lower_rad, upper_rad = sorted((min_rad, max_rad))
         rad = max(lower_rad, min(upper_rad, rad))
         signed_rad = -rad if cal['reverse'] else rad
-        enc = int(signed_rad / cal['range_rad'] * cal['range_enc'] + cal['zero_pos'])
+        enc = round(signed_rad / cal['range_rad'] * cal['range_enc'] + cal['zero_pos'])
         return max(cal['min_enc'], min(cal['max_enc'], enc))
 
     def enc_dict_to_rad(self, enc_dict: Dict[int, Optional[int]]) -> Dict[int, Optional[float]]:
@@ -378,11 +386,18 @@ class ArmServos:
         return positions
 
     def _remember_positions(self, positions, errors):
+        # The physical 12-bit range is wider than some configured write limits.
+        # Keep valid raw readings (including the full rotary knob travel) unclipped.
+        issues = []
+        for sid, value in positions.items():
+            if value is None:
+                issues.append(f'ID {sid} 状态 0x{errors[sid]:02X}' if sid in errors
+                              else f'ID {sid} 无有效响应')
+            elif not 0 <= value <= 4095:
+                issues.append(f'ID {sid} 编码器读数越界: {value}')
+                positions[sid] = None
         self.last_positions_enc = positions.copy()
-        self.last_read_issue = '，'.join(
-            f'ID {sid} 状态 0x{errors[sid]:02X}' if sid in errors else f'ID {sid} 无有效响应'
-            for sid, value in positions.items() if value is None
-        )
+        self.last_read_issue = '，'.join(issues)
 
     def read_feedback(self, *, timeout: float = 0.05) -> Optional[tuple[list[float], tuple[JointTelemetry, ...]]]:
         """按本臂 ID 顺序返回同一周期的实测角度和遥测，缺任一舵机则丢弃整组。"""
@@ -409,6 +424,8 @@ class ArmServos:
 
     def write_positions_rad(self, rad_dict: Dict[int, float], speed: int = 500):
         """发送目标角度，rad_dict: {servo_id: rad}"""
+        if any(type(sid) is not int or sid not in self.ids for sid in rad_dict):
+            raise ValueError('目标舵机不属于当前机械臂')
         enc_dict = self.cal.rad_dict_to_enc(rad_dict)
         self.bus.sync_write_positions(enc_dict, speed=speed)
         return self.cal.enc_dict_to_rad(enc_dict)
@@ -445,12 +462,7 @@ def load_from_config(config_path: Optional[str] = None, *, port: Optional[str] =
     exec_ids = cfg['executor_servos']['ids']
     ctrl_ids = cfg['controller_servos']['ids']
 
-    mirror_map = {int(k): int(v) for k, v in cfg['controller_servos']['mirror_map'].items()}
-
-    # 钳位配置：{ctrl_id: (min_rad, max_rad)}
-    clamp = {}
-    for sid, limits in cfg.get('mirror_clamp', {}).items():
-        clamp[int(sid)] = (float(limits['min']), float(limits['max']))
+    mirror_map, clamp = validate_arms(cfg, cal)
 
     bus = FeetechBus(selected_port, serial_cfg['baudrate'], serial_cfg['timeout'],
                      config=cfg, config_path=config_path or CONFIG_PATH)

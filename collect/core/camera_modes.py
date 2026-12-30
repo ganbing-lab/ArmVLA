@@ -150,13 +150,13 @@ def combinations(cameras, blocked=None):
     push((0,) * len(choices), 0)
     while queue:
         _, indices, first, sizes = heapq.heappop(queue)
-        def prefix_length():
+        def prefix_length(sizes):
             return next((k for k in range(1, len(sizes)) if sizes[:k] in blocked), len(sizes))
 
-        limit = prefix_length()
+        limit = prefix_length(sizes)
         if limit == len(sizes):
             yield sizes
-            limit = prefix_length()  # The trial may just have blocked this prefix.
+            limit = prefix_length(sizes)  # The trial may just have blocked this prefix.
         for i in range(first, limit):
             if indices[i] + 1 < len(choices[i]):
                 child = indices[:i] + (indices[i] + 1,) + indices[i+1:]
