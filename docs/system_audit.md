@@ -22,11 +22,17 @@
 - `train.viewer.data.prepare_source` 与 `train.convert.raw.inspect_episode` 仍分别编排质检。后续可提取无 PyAV 的表格检查层，同时保留查看器展示异常记录和转换器拒绝异常记录的区别。当前查看器按需解码，但仍常驻所有轨迹的数值序列。
 - 镜像控制按现有设计先发送目标再读反馈，三次缺失触发故障。采集的 `max_step_rad` 仅用于录后质检。串口写成功不证明舵机已执行，实机扭矩、首次目标与当前位置的偏差、负载及停止响应均未实测。本轮未引入新的运动规划、限速策略或自动控制入口。
 
+## 独立审查后的补充修复
+
+- 配置缺少镜像频率时在打开串口前拒绝，避免先使能再因缺少字段回滚。拒绝布尔钳位值以及可能被截断、改写的标定键。
+- RAW 查看器在确认删除后再次核对已加载路径和元数据，拒绝删除被替换的录制。跨进程读写仍需串行操作，文件比对无法锁定其他进程。
+- 保存冲突测试使用真实字符串并断言写入函数没有被调用。删除回归在确认对话框期间替换测试元数据，通过模拟函数验证未触发删除。
+
 ## 验证记录
 
 在专用工作树、各自的独立解释器下运行，缓存和临时目录位于工作树的 `output`。以下数字按环境分别统计，重复执行的测试不叠加。
 
-- 采集环境 `python -B -m unittest discover -s collect/tests -t collect/tests -v`，148 项通过。
+- 采集环境 `python -B -m unittest discover -s collect/tests -t collect/tests -v`，150 项通过。
 - 训练环境 `python -B -m unittest discover -s train/tests -t train/tests -v`，68 项通过，无跳过。仅用采集依赖时同命令 18 项通过，50 项按依赖条件跳过。
 - 查看器环境 `python -B -m unittest discover -s train/tests -t train/tests -p "test_viewer*.py" -v`，24 项通过。
 - 三个环境分别执行 `uv pip check --python <解释器> --offline`，以及 `node --check train/viewer/app.js`、`ruff check --no-cache --select E9,F63,F7,F82,F841,B023,B904 collect train`、`git diff --check` 均通过。工作流 YAML 在本地解析，未触发远端 CI。

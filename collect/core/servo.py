@@ -15,7 +15,7 @@ import serial
 
 from ..config import CONFIG_PATH, load_config
 from ..services.session import JointTelemetry
-from ..services.arm_config import validate_arms
+from ..services.arm_config import servo_id as parse_servo_id, validate_arms
 from .simulation import FeedbackViewer
 
 
@@ -264,13 +264,14 @@ class ServoCalibration:
     def __init__(self, calibration_dict: dict):
         # 兼容 zero_pos/range_enc/range_rad，并支持 min_enc/max_enc/reverse。
         self._cal: Dict[int, dict] = {}
-        for servo_id, values in calibration_dict.items():
+        for key, values in calibration_dict.items():
+            servo_id = parse_servo_id(key)
             cal = dict(values)
             cal.setdefault('min_enc', 0)
             cal.setdefault('max_enc', 4095)
             cal.setdefault('reverse', False)
             if (any(type(cal[k]) is not int for k in ('min_enc', 'max_enc', 'zero_pos'))
-                    or type(cal['reverse']) is not bool or int(servo_id) in self._cal):
+                    or type(cal['reverse']) is not bool or servo_id in self._cal):
                 raise ValueError(f'舵机 {servo_id} 的标定类型无效或 ID 重复')
             if any(type(cal[k]) not in (int, float) or not math.isfinite(cal[k]) or cal[k] <= 0
                    for k in ('range_enc', 'range_rad')):
@@ -279,7 +280,7 @@ class ServoCalibration:
                 raise ValueError(f'舵机 {servo_id} 的编码器限位必须满足 0 <= min_enc <= max_enc <= 4095')
             if not (cal['min_enc'] <= cal['zero_pos'] <= cal['max_enc']):
                 raise ValueError(f'舵机 {servo_id} 的 zero_pos 必须落在编码器限位内')
-            self._cal[int(servo_id)] = cal
+            self._cal[servo_id] = cal
 
     @staticmethod
     def _raw_enc_to_rad(cal: dict, enc: int) -> float:

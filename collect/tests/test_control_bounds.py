@@ -23,6 +23,7 @@ class ControlBounds(unittest.TestCase):
             (('controller_servos', 'mirror_map', 13), 4),
             (('servo_calibration', 2, 'range_rad'), float('nan')),
             (('mirror_clamp', 11, 'min'), 1),
+            (('mirror_clamp', 11), {'min': True, 'max': True}),
             (('gripper_control', 'controller_servo_id'), 7),
             (('gripper_control', 'max_close_lead_enc'), -1),
             (('recording', 'mirror_hz'), 0),
@@ -34,6 +35,19 @@ class ControlBounds(unittest.TestCase):
                 parent = parent[key]
             parent[path[-1]] = bad
             with self.subTest(path=path, bad=bad), self.assertRaises(ValueError):
+                load_from_config(config=cfg)
+        serial.assert_not_called()
+
+    def test_missing_frequency_and_ambiguous_calibration_keys(self):
+        serial = self.enterContext(patch('collect.core.servo.serial.Serial'))
+        del self.cfg['recording']['mirror_hz']
+        with self.assertRaisesRegex(ValueError, 'mirror_hz'):
+            load_from_config(config=self.cfg)
+        for key in (1.7, True, '01'):
+            cfg = load_config()
+            cal = cfg['servo_calibration']
+            cal[key] = cal.pop(1)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'ID'):
                 load_from_config(config=cfg)
         serial.assert_not_called()
 

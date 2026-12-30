@@ -600,6 +600,9 @@ class DatasetViewer(tk.Tk):
             return
         ep_dir = os.path.join(self._dataset_dir, name)
         try:
+            if (self._cur_ep_dir != ep_dir or self._cur_meta is None
+                    or self._cur_meta != load_meta(ep_dir)):
+                raise ValueError('录制已变化或未载入，请刷新并核对后再删除')
             self._video_preview.load_episode(None)
             shutil.rmtree(ep_dir)
             self._refresh_list()

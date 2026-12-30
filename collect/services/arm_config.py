@@ -11,9 +11,11 @@ def _ids(values, name):
     return set(values)
 
 
-def _id(value):
-    if type(value) is int or (isinstance(value, str) and value.isdecimal()):
-        return int(value)
+def servo_id(value):
+    if type(value) is int or (isinstance(value, str) and value.isascii() and value.isdecimal()
+                              and str(int(value)) == value):
+        if 0 <= int(value) < 254:
+            return int(value)
     raise ValueError(f'舵机 ID 无效: {value!r}')
 
 
@@ -33,17 +35,17 @@ def validate_arms(config, calibration):
             raise ValueError(f'缺少舵机 {sid} 标定') from exc
 
     recording = config.get('recording', {})
-    if not _positive(recording.get('mirror_hz', 50)):
+    if not _positive(recording.get('mirror_hz')):
         raise ValueError('mirror_hz 必须是正有限数')
     if type(recording.get('read_executor_feedback', True)) is not bool:
         raise ValueError('read_executor_feedback 必须是布尔值')
 
     raw = config['controller_servos']['mirror_map']
-    mapping = {_id(k): _id(v) for k, v in raw.items()}
+    mapping = {servo_id(k): servo_id(v) for k, v in raw.items()}
     knob = config.get('gripper_control')
     if knob is not None:
-        source = _id(knob['controller_servo_id'])
-        target = _id(knob['executor_servo_id'])
+        source = servo_id(knob['controller_servo_id'])
+        target = servo_id(knob['executor_servo_id'])
         if source not in controller or target not in executor:
             raise ValueError('夹爪与旋钮 ID 必须分别属于执行臂和操控臂')
         controller.remove(source)
@@ -60,8 +62,10 @@ def validate_arms(config, calibration):
 
     clamp = {}
     for key, limits in config.get('mirror_clamp', {}).items():
-        sid = _id(key)
-        lo, hi = float(limits['min']), float(limits['max'])
+        sid = servo_id(key)
+        lo, hi = limits['min'], limits['max']
+        if type(lo) not in (float, int) or type(hi) not in (float, int):
+            raise ValueError(f'舵机 {sid} 钳位需要数值')
         if sid not in controller or sid in clamp or not math.isfinite(lo) or not math.isfinite(hi) or lo > hi:
             raise ValueError(f'舵机 {sid} 钳位配置无效')
         clamp[sid] = (lo, hi)
