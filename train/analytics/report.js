@@ -58,14 +58,19 @@ function details(row) {
   box.replaceChildren(el("h2", row.source + "　" + row.task));
   for (const issue of [...row.errors, ...row.warnings]) box.append(el("div", issue, "warn"));
   if (row.status === "invalid") return;
+  if (row.telemetry_source === "simulated") {
+    box.append(el("p", "虚拟硬件录制 · 位置反馈、遥测和视频均为模拟数据。", "notice"));
+  } else if (row.telemetry_source === "zero_fill") {
+    box.append(el("p", "历史录制 · 速度、电流和负载使用零值补齐。", "notice"));
+  }
   const near = row.nearest;
   box.append(el("p", "结果取自" + (row.annotated ? "人工标注" : "原始记录") +
     " · 同周期写完指令至读完反馈 P95 为 " + fmt(row.feedback_lag_p95_ms) + " ms" +
     (near ? " · 最近轨迹 " + near.source + "，RMS " + fmt(near.rms_rad, 4) + " rad" : "")));
-  box.append(el("h3", "关节运动"), el("p", "角度单位 rad。曲线各自缩放，偏差为同周期实测位置与目标的平均绝对差。"));
+  box.append(el("h3", "关节运动"), el("p", "角度单位 rad。曲线各自缩放，偏差为同周期反馈位置与目标的平均绝对差。"));
   const showPeaks = row.telemetry_source === "servo";
   const jointTable = el("div", null, "scroll");
-  const headers = ["关节", "位置走势", "实测范围", "目标范围", "累计行程", "偏差", "最大单步"];
+  const headers = ["关节", "位置走势", "反馈范围", "目标范围", "累计行程", "偏差", "最大单步"];
   if (showPeaks) headers.push("峰速 rad/s", "峰值 mA", "峰值负载 %");
   jointTable.append(table(headers, row.joints.map(j => {
     const cells = [j.name, spark(j.trace_rad), fmt(j.min_rad, 3) + " 至 " + fmt(j.max_rad, 3),
@@ -114,7 +119,7 @@ function render() {
   $("ranges").hidden = !data?.sources;
   if (scope !== "invalid") {
     $("ranges").replaceChildren(el("h2", "关节活动范围"),
-      el("p", "按采集配置分组。范围来自实测位置，行程为各录制内的累计变化量。"));
+      el("p", "按采集配置分组。范围来自反馈位置，行程为各录制内的累计变化量。"));
     for (const cfg of data.coverage) {
       const group = el("details"), scroll = el("div", null, "scroll");
       scroll.append(table(["关节", "发生运动的录制", "最低 rad", "最高 rad", "跨度 rad", "行程 rad"],
