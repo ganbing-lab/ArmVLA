@@ -91,7 +91,7 @@ class TestCameraRotation(unittest.TestCase):
         cameras = dual_camera_from_config(self.cfg)
         image = np.arange(24, dtype=np.uint8).reshape(2, 4, 3)
         for cam, expected in ((cameras.chest, image[::-1, ::-1]), (cameras.wrist, image)):
-            def read_once():
+            def read_once(cam=cam):
                 cam._running = False
                 return True, image.copy()
 

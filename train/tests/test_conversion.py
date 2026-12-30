@@ -204,8 +204,11 @@ class TestConversion(unittest.TestCase):
             convert(self.raw, dry_run=True, telemetry=[])
         table(self.path / "telemetry.csv", [header(DEFAULT_NAMES)] +
               [[i/20 + .002, *([0]*21)] for i in range(25)])
-        fixture(self.raw, "episode_002")
+        new_meta = fixture(self.raw, "episode_002") / "meta.json"
+        save(new_meta, dict(read_json(new_meta), recording_id="new"))
         report = convert(self.raw, self.output, cpu=True)
+        self.assertEqual(report["episodes"][1]["recording_id"], "new")
+        self.assertNotIn("recording_id", report["episodes"][0])
         self.assertEqual(report["episodes"][0]["display_name"], label)
         self.assertEqual(validate(self.raw, self.output)["test_only_sources"], [label])
         self.assertEqual(training_episode_indices(self.output), [1])

@@ -40,13 +40,19 @@ class Labels:
             require(all(r["outcome"] in OUTCOMES for r in self.records.values()), "标注值无效")
 
     def get(self, clip):
-        return self.records.get(clip.source, {"outcome": clip.outcome, "updated": None})
+        record = self.records.get(clip.source)
+        if (record and record.get("recording_id") == clip.recording_id
+                and record.get("task") == clip.task):
+            return record
+        return {"outcome": clip.outcome, "updated": None}
 
     def save(self, clip, outcome, previous):
         require(outcome in OUTCOMES and clip.series, "无法标注此轨迹")
         with self.lock:
             require(previous == self.get(clip)["updated"], "标注已更改，请刷新后再试")
             record = dict(outcome=outcome, updated=datetime.now(timezone.utc).isoformat(), task=clip.task)
+            if clip.recording_id is not None:
+                record["recording_id"] = clip.recording_id
             updated = {**self.records, clip.source: record}
             require((read(self.path) if self.path.exists() else None) == self.previous,
                     "标注文件已在外部修改，请重启查看器")

@@ -599,7 +599,7 @@ function values() {
         ? "单位 rad。最大差值按 float32 比较。并排时实线和虚线为 RAW，蓝色和粉色点线为 LeRobot。"
         : "单位 rad。指令为本控制周期实际发出的目标。",
     ),
-    el("h3", current().test_only ? "流程测试数据 · 遥测为补零值" : "同周期实测 · 负载为舵机相对值"),
+    el("h3", current().test_only ? "流程测试数据 · 遥测不可用于正式训练" : "同周期实测 · 负载为舵机相对值"),
     telemetryTable(n),
     table(
       ["相机", "RAW 帧索引", "采集时间 s", "相对网格 ms"],

@@ -48,6 +48,7 @@ class MirrorController:
         read_feedback: bool = True,
         on_error: Optional[Callable[[Exception], None]] = None,
         gripper_control: Optional[dict] = None,
+        *, clock: Optional[Callable[[], float]] = None,
     ):
         self.executor_arm   = executor_arm
         self.controller_arm = controller_arm
@@ -64,6 +65,7 @@ class MirrorController:
         self._gripper_actual_enc = None
         self._feedback_issue = ''
 
+        self._clock = clock if clock is not None else lambda: sample_clock()
         self.samples = SampleChannel()
         self.fault = None
         self._running   = False
@@ -160,7 +162,7 @@ class MirrorController:
             raise RuntimeError("上次镜像尚未停止")
         with self._lock:
             self._last_actual_rad = self._last_command_rad = self._last_telemetry = None
-        self.started_at = sample_clock()
+        self.started_at = self._clock()
         self._gripper_actual_enc = None
         self._last_gripper_knob_enc = None
         self._gripper_target_enc = None
@@ -226,7 +228,7 @@ class MirrorController:
             deadline = time.perf_counter() + self.interval
         # Keep raw encoder counts so circular knob wrap can be treated as a delta.
         ctrl_enc = self.controller_arm.read_positions_enc()
-        controller_time = sample_clock()
+        controller_time = self._clock()
         if self._running and controller_time - (self.last_sample or (self.started_at,))[0] > max(0.25, 3 * self.interval):
             raise TimeoutError("关节反馈过期")
         sent = False
@@ -251,7 +253,7 @@ class MirrorController:
                 if self._close_lead is not None:
                     sid = int(self.gripper_control['executor_servo_id'])
                     self._gripper_actual_enc = self.executor_arm.last_positions_enc[sid]
-                ts = sample_clock()
+                ts = self._clock()
                 with self._lock:
                     self._last_actual_rad = actual
                     self._last_telemetry = telemetry
@@ -341,5 +343,5 @@ class MirrorController:
         target = applied if applied is not None else exec_target
         with self._lock:
             self._last_command_rad = [target[i] for i in self.executor_arm.ids]
-            self._last_command_ts = sample_clock()
+            self._last_command_ts = self._clock()
         return True

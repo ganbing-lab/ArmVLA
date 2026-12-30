@@ -21,6 +21,7 @@ import os
 import threading
 import time
 from datetime import datetime
+from uuid import uuid4
 from typing import Optional
 
 from ..timestamps import (joint_names, load_commands, load_frame_timestamps,
@@ -48,8 +49,10 @@ class EpisodeRecorder:
         fps: int = 30,
         operator: str = 'operator',
         config=None,
+        *, clock=None,
     ):
         self.config = config or {}
+        self._clock = clock if clock is not None else lambda: time.perf_counter()
         policy = self.config.get('recording', {})
         for key in ('max_step_rad', 'max_gap_sec', 'min_fps_ratio', 'min_overlap_ratio'):
             value = policy.get(key, 1)
@@ -97,7 +100,7 @@ class EpisodeRecorder:
         """当前录制时长（秒），未录制时返回 0"""
         if not self._recording:
             return 0.0
-        return time.perf_counter() - self._start_time
+        return self._clock() - self._start_time
 
     @property
     def frame_count(self) -> int:
@@ -173,7 +176,7 @@ class EpisodeRecorder:
                     self._telemetry, self._telemetry_writer = self._open_table(
                         telemetry.FILENAME, telemetry.header(self.names))
                 self._queue = self.channel.attach()
-            self._start_time = time.perf_counter()
+            self._start_time = self._clock()
             self._csv_file.flush()
             # 开始视频录制（同时写 *_frames.csv 时间戳）
             opening_video = True
@@ -309,6 +312,7 @@ class EpisodeRecorder:
             'telemetry_file': telemetry.FILENAME if self._telemetry is not None else None,
             'training_candidate': bool(self.config and self._report.get('training_rows')),
             'episode_id': os.path.basename(self._episode_dir),
+            'recording_id': uuid4().hex,
             'display_name': os.path.basename(self._episode_dir),
             'test_only': self._telemetry is None,
             'telemetry_source': 'servo' if self._telemetry is not None else None,
@@ -325,6 +329,10 @@ class EpisodeRecorder:
             'timestamp_files': timestamp_files,
             'notes':      '',
         }
+        # Mark simulated recordings before the only successful publication point.
+        if self.config.get('virtual_hardware'):
+            meta.update(test_only=True, telemetry_source='simulated',
+                        display_name=meta['episode_id'] + '【虚拟硬件，仅用于测试流程】')
         save_json(self._episode_dir, 'meta.json', meta)
 
     def _validate_joint_coverage(self, frame_counts, timestamp_files):

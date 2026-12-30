@@ -43,8 +43,8 @@ def iter_telemetry(folder, names, timestamps):
 def load_telemetry(folder, meta, names, timestamps, quality=None):
     """Return signal -> cycles x joints for a complete encoder recording."""
     if (type(meta.get("test_only", False)) is not bool
-            or meta.get("telemetry_source", "servo") not in ("servo", "zero_fill")
-            or (meta.get("telemetry_source") == "zero_fill" and not meta.get("test_only"))):
+            or meta.get("telemetry_source", "servo") not in ("servo", "zero_fill", "simulated")
+            or (meta.get("telemetry_source") in ("zero_fill", "simulated") and not meta.get("test_only"))):
         raise ValueError("遥测来源与测试用途标识不符")
     declared = meta.get("telemetry_file")
     count = (quality or {}).get("telemetry_count")
