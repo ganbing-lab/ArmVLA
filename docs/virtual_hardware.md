@@ -31,14 +31,14 @@ $train = 'E:/ORCA/Arm/train/.venv/Scripts/python.exe'
 需要目视查看时在查看器环境运行以下命令。标注文件也与正式数据隔离。
 
 ```powershell
-python -m train.viewer --raw output/virtual-demo/raw --dataset output/virtual-demo/lerobot --labels output/virtual-demo/labels.json
+python -m train.viewer --raw output/virtual-demo/raw --dataset output/virtual-demo/lerobot --labels output/virtual-demo/labels.json --exports output/virtual-demo/exports
 ```
 
 ## 覆盖边界
 
 - 读取仓库的标准双臂 ID、标定与镜像配置，覆盖端口和摄像头设置。虚拟总线仅接受内存报文，检查 STS 包长、校验和、扭矩、关节集合，分块返回数据。输入包含旋钮回绕，反馈以有限步长跟随目标。合成电流和负载用于检查单位、方向和列顺序，不能代表真实接触。
 - 正常路径按虚拟时钟驱动镜像单周期与相机写帧入口，运行真实写盘线程和 MP4 编码器。舵机故障场景另走镜像线程。未覆盖 USB 驱动、相机枚举、Tk 按钮、真实采集抖动或物理动力学。
-- 两路图像采用不同尺寸和色块，带帧序号。独立时序检查以 50 Hz 控制、30 Hz 图像的已知时刻为基准，允许视频表六位小数的舍入。预览检查首、中、尾与反向定位。正式训练入口必须拒绝整个模拟数据集。
+- 两路图像采用不同尺寸和色块，带帧序号。独立时序检查以 50 Hz 控制、30 Hz 图像的已知时刻为基准，允许视频表六位小数的舍入。预览按色块和移动标记检查视角、首中尾帧与反向定位。正式训练入口必须拒绝整个模拟数据集。
 - 正常模拟样本的 `test_only=true` 和 `telemetry_source=simulated` 在发布元数据之前写入。该标识与历史补零遥测分开。仅支持旧遥测枚举的工具会拒绝模拟数据，请用本分支的读取代码检查。
 
 ## 验证记录

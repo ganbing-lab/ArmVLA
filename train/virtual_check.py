@@ -5,6 +5,7 @@ from io import BytesIO
 import math
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 from collect.services.diagnostics import save_json
@@ -57,6 +58,13 @@ def run(output):
                     r, _, b = image.getpixel((1, 1))
                     if (r - b if camera == "chest" else b - r) < 100:
                         raise AssertionError(f"wrong view: {camera}")
+                    # The marker's center encodes the original camera frame number.
+                    source_index = clip.series["frames"][camera][i]
+                    x = 10 + source_index * 4 % (image.width - 20)
+                    row = np.asarray(image, dtype=np.int16)[image.height // 2]
+                    green = np.flatnonzero(row[:, 1] > row[:, (0, 2)].max(axis=1) + 50)
+                    if not len(green) or abs(float(green.mean()) - x) > 2:
+                        raise AssertionError(f"wrong frame: {camera} at {source_index}")
     finally:
         for video in videos.values():
             if not isinstance(video, str):
