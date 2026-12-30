@@ -8,7 +8,7 @@
 | 自研采集 | 约 50 Hz 周期、可配置多路视频（默认每路 30 FPS）、逐帧时间戳、快照、质检与语言 | 已有，RAW v2 为长期保留的原件 |
 | 标准转换 | 预检、时间对齐、分段、LeRobotDataset v3.0、源映射、官方回读 | 已实现，单执行臂 28 维观测、7 维动作、可配置多相机 |
 | 通用训练 | 按模型绑定特征、处理器、动作窗口、归一化、训练配置和检查点 | 计划，先 ACT |
-| 评估 | 按源轨迹拆分训练和留出集，离线回放、动作误差和延迟，后续闭环成功率 | 计划，当前验证仅覆盖数据 |
+| 评估 | 按源轨迹拆分训练和留出集，离线回放、动作误差和延迟，后续闭环成功率 | [离线框架已实现](policy_evaluation.md)，实机闭环待验证 |
 | 推理 | 同一输入输出约定下的本地进程或 Linux GPU 服务，返回带时间、有效期和本体 ID 的目标序列 | 计划 |
 | 实机部署与安全控制 | 本地独立校验标定、限位、速度、反馈时效及急停，拒绝超时或不匹配的动作块 | 计划，当前工具没有机械臂控制入口 |
 
@@ -74,6 +74,8 @@ python -m unittest discover -s train/tests -t train/tests -v
 网页转换默认导出三组遥测，可独立取消。命令行省略 `--telemetry` 时全部导出，加 `--telemetry current load` 只加电流和负载，单独加 `--telemetry` 则只导出位置观测。所有组合均保留七维位置目标和各路相机，并对完整 RAW 做预检。
 
 ### 训练输入
+
+准备比较模型时，请先按[统一离线策略评估](policy_evaluation.md)固定来源划分。用 `train.evaluation.training.open_training_split` 读取指定的训练片段和对应向量统计。下面的通用加载示例会包含所有非测试来源。
 
 转换要求每条示教都有完整的 `telemetry.csv`。实际选中的特征决定观测维度（7、14、21 或 28）。全选时，导出及验证分别处理 `observation.state`、`observation.velocity`、`observation.current`、`observation.load` 的七维 float32 值及统计量。四项都来自网格时刻附近的同一条实测反馈。电流和负载保留舵机方向。用下列方式处理 LeRobotDataset 的单个样本或 PyTorch DataLoader 的批次。
 
