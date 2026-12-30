@@ -14,6 +14,7 @@ SymArm 灵臂共生是一款面向人机协作的背负式机械臂，旨在成�
 
 - [分层架构、独立环境与转换命令](docs/training.md)
 - [数据字段、时间同步和质量门槛](docs/data_format.md)
+- [示教数据分析、关节范围与重采样比较](docs/dataset_analytics.md)
 - [三条真实轨迹的回读报告](docs/lerobot_validation.md)
 - [机器人数据集查看器、任务标注与一键转换](docs/dataset_viewer.md)
 
