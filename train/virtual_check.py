@@ -51,6 +51,8 @@ def run(output):
     try:
         if clip.errors or not clip.test_only or result["observation_dim"] != 28:
             raise AssertionError(f"invalid paired viewer data: {clip.errors}")
+        if not clip.recording_id or clip.recording_id != meta.get("recording_id"):
+            raise AssertionError("missing or inconsistent recording ID")
         verify_timing(clip.series, meta["num_frames"])
         for (_, camera), (path, indices) in clip.media.items():
             for i in (0, len(indices) // 2, -1, 1):

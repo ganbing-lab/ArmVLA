@@ -5,6 +5,7 @@ import threading
 
 from collect.core.servo import ArmServos, FeetechBus, ServoCalibration
 from collect.core.mirror import MirrorController
+from collect.services.arm_config import validate_arms
 
 
 class VirtualSerial:
@@ -108,16 +109,16 @@ class VirtualBus(FeetechBus):
 
 
 def build_rig(config, *, fault=False):
-    bus = VirtualBus(fault)
     cal = ServoCalibration(config["servo_calibration"])
     ctrl = config["controller_servos"]
     if (ctrl["ids"] != list(range(11, 18)) or config["executor_servos"]["ids"] != list(range(1, 8))):
         raise ValueError("virtual rig requires the standard SymArm servo IDs")
+    mapping, clamp = validate_arms(config, cal)
+    bus = VirtualBus(fault)
     executor = ArmServos(bus, config["executor_servos"]["ids"], cal)
     controller = ArmServos(bus, ctrl["ids"], cal)
-    clamp = {sid: (v["min"], v["max"]) for sid, v in config["mirror_clamp"].items()}
-    mirror = MirrorController(executor, controller, ctrl["mirror_map"], clamp=clamp,
-                              gripper_control=config["gripper_control"], clock=lambda: bus.ser.now)
+    mirror = MirrorController(executor, controller, mapping, clamp=clamp,
+                              gripper_control=config.get("gripper_control"), clock=lambda: bus.ser.now)
     controller.disable_torque()
     executor.enable_torque()
     return bus, mirror

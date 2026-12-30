@@ -3,14 +3,16 @@ import csv
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from collect.telemetry import load_telemetry
 from collect.timestamps import DEFAULT_NAMES, load_joint_table
 from collect.virtual.__main__ import run
-from collect.virtual.capture import capture
-from collect.virtual.rig import VirtualSerial
+from collect.services.session import release_devices
+from collect.virtual.capture import capture, settings
+from collect.virtual.rig import VirtualSerial, build_rig
 
 
 class VirtualTests(unittest.TestCase):
@@ -53,6 +55,35 @@ class VirtualTests(unittest.TestCase):
         self.assertLess(max(abs(a[-1] - b[-1]) for a, b in zip(joints, joints[1:])), .04)
         with self.assertRaises(FileExistsError):
             run(self.root, 2, None)
+
+    def test_normalize_config_like_the_physical_loader(self):
+        for mode in ("text_ids", "no_clamp", "direct_gripper"):
+            with self.subTest(mode=mode):
+                cfg = settings()
+                ctrl = cfg["controller_servos"]
+                if mode == "text_ids":
+                    ctrl["mirror_map"] = {str(k): str(v) for k, v in ctrl["mirror_map"].items()}
+                    cfg["mirror_clamp"] = {str(k): v for k, v in cfg["mirror_clamp"].items()}
+                elif mode == "no_clamp":
+                    del cfg["mirror_clamp"]
+                else:
+                    del cfg["gripper_control"]
+                    ctrl["mirror_map"][17] = 7
+                bus, mirror = build_rig(cfg)
+                try:
+                    self.assertEqual(set(mirror.clamp), {int(k) for k in cfg.get("mirror_clamp", {})})
+                    self.assertTrue(mirror._tick(deadline=time.perf_counter() + 1))
+                    self.assertEqual(bus.ser.writes, 1)
+                finally:
+                    release_devices(mirror, mirror.executor_arm, mirror.controller_arm, bus)
+
+    def test_reject_duplicate_knob_before_opening_virtual_bus(self):
+        cfg = settings()
+        cfg["controller_servos"]["mirror_map"][17] = 7
+        with patch("collect.virtual.rig.VirtualBus") as bus:
+            with self.assertRaisesRegex(ValueError, "mirror_map"):
+                build_rig(cfg)
+            bus.assert_not_called()
 
     def test_invalid_runs_never_create_an_episode(self):
         with self.assertRaises(ValueError):
