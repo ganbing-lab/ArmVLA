@@ -1,6 +1,8 @@
 # SymArm 服务器上传
 
-双击仓库根目录的 [Upload.cmd](../Upload.cmd)，也可以从工作台左下角打开「服务器上传」。这是单独的桌面窗口。首次使用需要安装 uv，并允许它安装可选的 Paramiko 依赖。命令行入口为 `uv run --locked --extra upload python -m collect.ui.upload`。离线使用前，可在项目根目录预先运行 `uv sync --locked --extra upload`。
+在工作台左下角点「服务器上传」即可打开独立窗口。[SymArm 启动器](launcher.md)会为工作台安装上传依赖，无需另装 uv。
+
+直接从源码启动上传窗口时，需要预装 uv。双击仓库根目录的 [Upload.cmd](../Upload.cmd)，或执行 `uv run --locked --extra upload python -m collect.ui.upload`。首次使用会安装 Paramiko 等依赖，也可在项目根目录预先运行 `uv sync --locked --extra upload`。
 
 ## 配置服务器
 

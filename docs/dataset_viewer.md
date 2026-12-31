@@ -2,11 +2,11 @@
 
 ## 启动
 
-**从工作台进入**　双击 [SymArm.cmd](../SymArm.cmd)，选择「数据集」。确认 RAW 路径，点「打开数据集 WebUI」。网页中直接回放、标注，顶部可进入「数据集分析」和「数据集转换」。虚拟测试后可以点「最近虚拟录制」切换到测试数据。
+**从工作台进入**　双击绿色版 `SymArm.exe`，已有完整源码时也可双击项目根目录的 [SymArm.cmd](../SymArm.cmd)。[启动器](launcher.md)会自动准备查看器环境。打开工作台后选择「数据集」。确认 RAW 路径，点「打开数据集 WebUI」。网页中直接回放、标注，顶部可进入「数据集分析」和「数据集转换」。虚拟测试后可以点「最近虚拟录制」切换到测试数据。
 
 **在 VS Code 里查看采集数据**，打开 [train/viewer/app.py](../train/viewer/app.py)，点击右上角的 ▶「运行 Python 文件」。脚本自动调用当前工作树的 `train/viewer/.venv`，读取项目根目录下的 `dataset/raw`，并在浏览器中打开查看器。标注保存在项目根目录下的 `output/annotations.json`。在运行脚本的终端按 Ctrl+C 停止服务。
 
-**首次安装**时，在项目根目录打开 PowerShell，执行以下两条命令。已有查看器环境可以跳过安装。
+**从源码手动安装查看器**时，在项目根目录打开 PowerShell，执行以下两条命令。启动器已装好查看器时可跳过这一步。
 
 ```powershell
 uv venv --python 3.13.9 train/viewer/.venv

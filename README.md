@@ -2,7 +2,19 @@
 
 SymArm 灵臂共生是一款面向人机协作的背负式机械臂，旨在成为使用者的“第二双手”，在装配过程中协助递送工具、扶稳零件。
 
-项目围绕三个系统展开。
+**[下载 SymArm.exe（Windows x64 绿色版）](https://github.com/ganbing-lab/ArmVLA/releases/download/v1.0.0/SymArm.exe)**　·　[v1.0.0 发布说明](https://github.com/ganbing-lab/ArmVLA/releases/tag/v1.0.0)　·　[SHA-256 校验文件](https://github.com/ganbing-lab/ArmVLA/releases/download/v1.0.0/SymArm.exe.sha256)　·　[安装与更新指南](docs/launcher.md)
+
+## 快速开始
+
+1. 将 `SymArm.exe` 放进一个单独的可写文件夹，例如 `E:\SymArm`。C 盘也可以。需要校验文件时，参照[下载与校验](docs/launcher.md#下载与校验)。
+2. 双击 EXE。首次启动需要联网，启动器会下载工作台、安装 Python 和依赖，完成后自动打开工作台。无需预装 Git、Python 或 uv。
+3. 没有机械臂也能试用。选择「虚拟硬件测试」，勾选「仅测试采集与故障场景，跳过转换验证」，点「开始测试」。完成后到「数据集」点「最近虚拟录制」，再点「打开数据集 WebUI」回放。
+
+**已有项目源码**时，在[本地项目](docs/launcher.md#本地项目)根目录双击 `SymArm.cmd`，它会生成或更新 `SymArm.exe` 并打开本地工作台。源码由你自行更新。
+
+**独立版**会从 GitHub 的 `master` 自动更新工作台和依赖。启动器本身需手动替换。换位置时，请[搬移整个安装目录](docs/launcher.md#搬移与清理)以保留环境和录制。
+
+## 项目简介
 
 - **软件系统**记录多视角视频、关节状态和控制指令，为机械臂从人工示教中学习操作提供数据。
 - **机械臂系统**通过主从控制让六关节执行臂和夹爪复现操作者的动作。
@@ -28,8 +40,12 @@ SymArm 灵臂共生是一款面向人机协作的背负式机械臂，旨在成�
 
 ## 目录结构
 
+下文中的 `collect/`、`train/`、`dataset/` 和 `output/` 都相对于工作台根目录。源码版使用仓库根目录，独立版使用 EXE 旁的 `.symarm\app\`。具体位置见[文件路径对照表](docs/launcher.md#文件放在哪里)。
+
 ```
 Arm/
+├── SymArm.cmd                  # Windows 源码版入口，生成或更新 SymArm.exe
+├── launcher/                   # 启动器源码、图标、构建脚本与更新逻辑
 ├── collect/                    # 【Windows】数据采集端
 │   ├── core/
 │   │   ├── servo.py            # Feetech舵机串口通信（读/写/SYNC）
@@ -37,6 +53,7 @@ Arm/
 │   │   ├── camera.py           # 可配置多相机采集、逐帧时间戳
 │   │   └── recorder.py         # episode 录制（关节状态、指令、视频与时间戳）
 │   ├── ui/
+│   │   ├── workbench.py        # 工作台入口
 │   │   ├── app.py              # 采集控制界面（启动/停止/标注语言指令）
 │   │   └── dataset_viewer.py   # 数据集查看/编辑/导出
 │   ├── tests/                  # 无硬件单元测试
@@ -48,6 +65,7 @@ Arm/
 │   └── requirements.txt        # Windows端依赖
 │
 ├── train/                      # 独立的机器人学习环境
+│   ├── viewer/                 # 数据集 WebUI 与独立查看器环境
 │   ├── convert/
 │   │   ├── align.py            # 执行臂回读和未来一步指令对齐
 │   │   ├── raw.py              # RAW v2 预检、视频解码与分段
@@ -79,6 +97,7 @@ Arm/
 │   └── lerobot/                # 转换后的LeRobot v3.0数据集
 │
 ├── docs/
+│   ├── launcher.md             # 下载、更新、数据位置与故障排查
 │   ├── hardware.md             # 硬件接线与舵机编号说明
 │   ├── data_format.md          # 数据格式详细说明
 │   └── training.md             # 分层架构、环境与模型路线
@@ -185,24 +204,20 @@ wrist_frames.csv    frame_index,timestamp     # 与 wrist.mp4 帧顺序一一对
 
 已实现控制、标定、遥操作、多相机采集、质量检查、单臂数据转换与回读、轨迹验收、任务标注和[统一离线策略评估](docs/policy_evaluation.md)。后续实现通用训练、闭环评估、本地和远程推理以及部署安全控制。旧版 LingBot 配置仅保留作模型适配参考。
 
-## 快速开始
-
-**Windows x64 绿色启动**　在项目根目录双击 [SymArm.cmd](SymArm.cmd)，自动生成带图标的 `SymArm.exe` 并打开本地工作台。单独使用时，把 EXE 放入任意盘的可写空文件夹即可从 GitHub 下载工作台并自动更新。安装位置跟随 EXE，支持 C 盘。详见[启动器说明](docs/launcher.md)。
-
-**从源码运行**　以下命令均从仓库根目录运行。
-
-**安装依赖（uv）**
-
-```bash
-# 安装 uv（如果没有）
-pip install uv
-
-uv sync          # 自动创建 .venv 并安装依赖
-```
+## 工作台与开发环境
 
 ### SymArm 灵臂共生工作台
 
-从源码运行时，Windows 用户可双击仓库根目录的 [SymArm.cmd](SymArm.cmd)。也可以运行 `uv run python -m collect.ui.workbench`。左侧选择功能，右侧设置参数并启动。仅打开工作台不会扫描串口、连接设备或启动本地服务。
+使用[启动器](docs/launcher.md)可直接打开工作台。左侧选择功能，右侧设置参数并启动。仅打开工作台不会扫描串口、连接设备或启动本地服务。
+
+**手动从源码运行**时，先在仓库根目录准备采集环境。通过 EXE 或 `SymArm.cmd` 启动的用户可跳过以下命令。
+
+```powershell
+# 已安装 uv 时可跳过第一行
+pip install uv
+uv sync --locked --extra upload
+uv run --no-sync python -m collect.ui.workbench
+```
 
 | 菜单 | 可用操作 |
 |---|---|
@@ -211,7 +226,7 @@ uv sync          # 自动创建 .venv 并安装依赖
 | 虚拟硬件测试 | 选择 2–30 秒的模拟录制，按需连同转换与回读一起验证 |
 | 数据集 | 在同一 WebUI 中回放、标注、分析和转换，桌面工具保留 RAW 编辑和 ZIP 导出 |
 
-**独立上传窗口**　双击 [Upload.cmd](Upload.cmd)，或点工作台左下角的「服务器上传」。在「上传训练脚本」和「上传数据集」中分别选择来源、填写远端父目录和目录名。先预览清单，再确认上传。两个页签共用 SSH 连接配置，互不代传文件。首次使用、指纹核对和断点续传见[服务器上传说明](docs/upload.md)。
+**独立上传窗口**　在工作台左下角点「服务器上传」。已安装 uv 的源码用户也可双击 [Upload.cmd](Upload.cmd)。在「上传训练脚本」和「上传数据集」中分别选择来源、填写远端父目录和目录名。先预览清单，再确认上传。两个页签共用 SSH 连接配置，互不代传文件。首次使用、指纹核对和断点续传见[服务器上传说明](docs/upload.md)。
 
 通过 `uv run` 手动启动时，首次使用数据集 WebUI 请先安装[查看器环境](docs/dataset_viewer.md#启动)。完整虚拟测试和网页转换使用[独立转换环境](docs/training.md#安装独立环境)，网页可在确认后安装。未安装时虚拟测试默认仅验证采集。
 
@@ -264,4 +279,4 @@ python -m train.convert.to_lerobot --input dataset/raw --output dataset/lerobot
 python -m train.convert.validate --input dataset/raw --dataset dataset/lerobot
 ```
 
-根项目的 `uv sync` 只安装采集依赖。完整往返测试需要独立环境。
+根项目的 `uv sync --locked --extra upload` 安装采集和上传依赖。完整往返测试需要独立转换环境。
