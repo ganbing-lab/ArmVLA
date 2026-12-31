@@ -19,19 +19,13 @@ class Commands(unittest.TestCase):
         self.assertIn(str(wb.TRAIN), wb.command("virtual", dict(seconds="2", capture=False), "out"))
 
     def test_routes_and_paths_are_separate_arguments(self):
-        values = dict(raw="数据 & 示例", labels="标注.json",
-                      dataset="导出", plan="计划.json", predictions="预测.jsonl", horizon="8", fraction="0.25")
+        values = dict(raw="数据 & 示例", labels="标注.json")
         for action in ("editor", "viewer"):
             args = wb.command(action, values, "out")
             self.assertEqual(args[args.index("--raw")+1], str(wb.ROOT / values["raw"]))
         self.assertIn("--managed", wb.command("viewer", values, None))
-        self.assertIn("--fraction", wb.command("plan", values, "out"))
-        self.assertIn("--test-only", wb.command("test", values, "out"))
-        self.assertNotIn("--fraction", wb.command("test", values, "out"))
-        self.assertIn("--predictions", wb.command("score", values, "out"))
-        self.assertIn("train.evaluation.training", wb.command("stats", values, "out"))
         with self.assertRaises(ValueError):
-            wb.command("score", dict(values, plan=""), "out")
+            wb.command("viewer", dict(values, raw=""), None)
 
     def test_reader_reports_exit_after_last_line(self):
         events = Queue()
@@ -54,7 +48,7 @@ class Desktop(unittest.TestCase):
         self.addCleanup(self.app.destroy)
 
     def test_menu_and_shared_fields(self):
-        self.assertEqual(list(self.app.tabs), ["机械臂控制", "示教采集", "虚拟硬件测试", "数据集", "模型训练", "模型评估"])
+        self.assertEqual(list(self.app.tabs), ["机械臂控制", "示教采集", "虚拟硬件测试", "数据集"])
         self.app.fields["raw"].set("输入")
         for name, button in self.app.tabs.items():
             button.invoke()
@@ -92,8 +86,8 @@ class Desktop(unittest.TestCase):
             app.default_raw = str(wb.ROOT / "dataset/raw")
             app.select_raw(app.default_raw)
             job = wb.Job(Mock(), "virtual", out, {"capture": True})
-            app.jobs["离线"] = job
-            app.events.put(("离线", 0))
+            app.jobs["虚拟测试"] = job
+            app.events.put(("虚拟测试", 0))
             app.poll()
             self.assertEqual(app.fields["raw"].get(), str(raw))
             values = {k: v.get() for k, v in app.fields.items()}

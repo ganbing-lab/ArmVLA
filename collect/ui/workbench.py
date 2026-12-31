@@ -20,17 +20,14 @@ VIEWER = ROOT / "train/viewer/.venv" / PYTHON
 TRAIN = ROOT / "train/.venv" / PYTHON
 DEVICES = {"执行臂滑块": "servo_slider_test", "操控臂监视器": "controller_arm_monitor", "示教采集": "app"}
 TASKS = {**{name: name for name in DEVICES}, "virtual": "虚拟测试", "editor": "RAW 管理",
-         "viewer": "数据集 WebUI", "plan": "正式划分",
-         "test": "测试计划", "stats": "训练统计", "score": "离线评估"}
+         "viewer": "数据集 WebUI"}
 PAGES = {
     "机械臂控制": "手动调节执行臂，或查看操控臂的关节反馈。连接前请核对串口。",
     "示教采集": "预览相机、实时模仿并录制 RAW 示教。请在采集窗口中停止录制并断开设备。",
     "虚拟硬件测试": "模拟正常采集、舵机异常与相机丢帧。全程不连接真实设备。",
     "数据集": "打开 WebUI 回放、标注、分析和转换数据。编辑原始录制或导出 ZIP 时使用桌面工具。",
-    "模型训练": "训练准备 · 先按来源划分数据，再计算训练集统计量。当前版本尚未接入权重训练。",
-    "模型评估": "离线比较保持、趋势基线与可选的模型预测。评估不会驱动机械臂。",
 }
-DOCS = ["hardware", "hardware", "virtual_hardware", "dataset_viewer", "training", "policy_evaluation"]
+DOCS = ["hardware", "hardware", "virtual_hardware", "dataset_viewer"]
 INK, TEAL, PAPER = "#142b40", "#087b72", "#f4f7fa"
 
 
@@ -68,20 +65,7 @@ def command(action, values, output):
             args.extend(["--exports", str(raw.parent / "exports")])
         return [str(VIEWER), "-m", "train.viewer", "--raw", str(raw), "--auto",
                 "--port", "0", "--no-open", "--managed", *args]
-    python = str(VIEWER if VIEWER.is_file() else TRAIN)
-    base = [python, "-m"]
-    if action in ("plan", "test"):
-        args = ["train.evaluation", "plan", "--dataset", path("dataset"), "--horizon", values["horizon"]]
-        args.extend(["--test-only"] if action == "test" else ["--fraction", values["fraction"]])
-    elif action in ("stats", "score"):
-        args = ["train.evaluation.training"] if action == "stats" else [
-            "train.evaluation", "score", "--baseline", "hold", "--baseline", "trend"]
-        args.extend(["--dataset", path("dataset"), "--plan", path("plan")])
-        if action == "score" and values["predictions"].strip():
-            args.extend(["--predictions", path("predictions")])
-    else:
-        raise ValueError(action)
-    return [*base, *args, "--output", str(output)]
+    raise ValueError(action)
 
 
 @dataclass
@@ -118,8 +102,7 @@ class Workbench(tk.Tk):
         except Exception as exc:
             raw, warning = "", f"请检查 collect/config.yaml · {exc}"
         self.default_raw = raw
-        defaults = dict(raw=raw, labels="", dataset="", plan="", predictions="",
-                        seconds="3", fraction="0.2", horizon="16")
+        defaults = dict(raw=raw, labels="", seconds="3")
         self.fields = {k: tk.StringVar(value=v) for k, v in defaults.items()}
         self.fields.update(capture=tk.BooleanVar(value=not TRAIN.is_file()))
         nav = tk.Frame(self, bg=INK, width=205)
@@ -181,20 +164,6 @@ class Workbench(tk.Tk):
         elif name == "数据集":
             self.raw_fields()
             self.actions(("打开数据集 WebUI", "viewer"), ("编辑与导出 RAW", "editor"))
-        else:
-            self.field("LeRobot 目录", "dataset", "dir")
-            self.field("预测步数", "horizon")
-            if name == "模型训练":
-                self.field("留出比例", "fraction")
-                self.actions(("创建正式划分", "plan"))
-            else:
-                self.actions(("仅用测试录制创建计划", "test"))
-            self.field("计划 plan.json", "plan", "file")
-            if name == "模型训练":
-                self.actions(("计算训练集统计量", "stats"))
-            else:
-                self.field("预测（可选）", "predictions", "file")
-                self.actions(("开始离线评估", "score"))
 
     def raw_fields(self):
         self.field("RAW 目录", "raw", "dir")
@@ -296,7 +265,7 @@ class Workbench(tk.Tk):
         if self.result:
             self.open_path(self.result)
         else:
-            self.write("尚无已完成的离线任务。")
+            self.write("尚无已完成的虚拟测试。")
 
     def refresh(self):
         running = " · ".join(TASKS[job.action] for job in self.jobs.values())
@@ -314,7 +283,7 @@ class Workbench(tk.Tk):
         elif action == "editor":
             slot = "编辑"
         else:
-            slot = "离线"
+            slot = "虚拟测试"
         # Editing or deleting recordings requires exclusive access to RAW data.
         active = {job.action for job in self.jobs.values()}
         readers = {"viewer", "示教采集"}
@@ -392,14 +361,10 @@ class Workbench(tk.Tk):
                 self.url = None
             if event:
                 self.write(f"{TASKS[action]} 失败 · 退出码 {event}")
-            elif slot == "离线":
+            elif slot == "虚拟测试":
                 self.result = output
                 self.write(f"完成 · {self.result}")
-                if action == "virtual":
-                    self.virtual_finished(job)
-                if action in ("test", "plan") and all(
-                        job.values[k] == self.fields[k].get() for k in ("dataset", "plan")):
-                    self.fields["plan"].set(str(output / "plan.json"))
+                self.virtual_finished(job)
             else:
                 self.write(f"已关闭 · {TASKS[action]}")
             self.refresh()
@@ -410,7 +375,7 @@ class Workbench(tk.Tk):
 
     def close(self):
         if self.jobs.keys() - {"查看器"}:
-            messagebox.showinfo("任务运行中", "请先关闭设备或编辑窗口，并等待离线任务完成。", parent=self)
+            messagebox.showinfo("任务运行中", "请先关闭设备或编辑窗口，并等待虚拟测试完成。", parent=self)
         elif self.jobs:
             self.closing = True
             self.stop_viewer()
