@@ -3,11 +3,12 @@ import argparse
 import json
 import os
 import re
+import sys
 import tempfile
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from urllib.parse import urlsplit
 from uuid import uuid4
 import webbrowser
@@ -251,6 +252,7 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--labels", type=Path, default=Path("output/annotations.json"))
     parser.add_argument("--no-open", action="store_true")
+    parser.add_argument("--managed", action="store_true", help="stop on parent stdin EOF")
     args = parser.parse_args()
     with Viewer(args.port, args.raw, args.dataset, args.labels, args.exports, args.auto) as server:
         url = "http://" + server.host + "/"
@@ -258,6 +260,14 @@ def main():
         if not args.no_open:
             webbrowser.open(url)
         try:
+            if args.managed:
+                def watch_parent():
+                    try:
+                        sys.stdin.read()
+                    finally:
+                        server.shutdown()
+
+                Thread(target=watch_parent, daemon=True).start()
             server.serve_forever()
         except KeyboardInterrupt:
             pass

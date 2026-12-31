@@ -83,6 +83,18 @@ class ViewerTest(unittest.TestCase):
             [t, t-.001, *a, t-.0015, 0] for t, a in zip(self.times, self.target)])
         write(self.ep / "quality.json", dict(valid=True, duration_sec=.41, training_rows=7, errors=[]))
 
+    def test_managed_service_exits_on_parent_eof(self):
+        import subprocess
+        import sys
+
+        self.prepare()
+        result = subprocess.run(
+            [sys.executable, "-m", "train.viewer", "--managed", "--port", "0", "--no-open",
+             "--raw", str(self.raw), "--labels", str(self.labels)],
+            input=b"", capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout.strip(), rb"^http://127\.0\.0\.1:[1-9]\d*/$")
+
     def prepare(self, cams=("chest", "wrist"), shift=1, segment=0):
         config = self.ep / "config.json"
         write(config, dict(cameras={c: dict(width=32, height=32, fps=20) for c in cams}))

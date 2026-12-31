@@ -367,6 +367,21 @@ class EvaluationTest(unittest.TestCase):
         with (self.out / "frames.csv").open(encoding="utf-8-sig", newline="") as f:
             self.assertEqual(next(csv.DictReader(f))["policy"], "'=a|<b>")
 
+    def test_workbench_training_stats_export(self):
+        from unittest.mock import patch
+        from train.evaluation.training import main
+
+        plan = prepare(self.ds, self.plan_path.parent, holdout=["episode_b"])
+        args = ["training", "--dataset", str(self.ds), "--plan", str(self.plan_path), "--output", str(self.out)]
+        with patch("sys.argv", args):
+            main()
+            with self.assertRaises(FileExistsError):
+                main()
+        saved = read(self.out / "stats.json")
+        self.assertEqual(saved["plan_id"], plan["plan_id"])
+        self.assertEqual(saved["training_sources"], ["episode_a"])
+        self.assertEqual(saved["stats"][ACTION]["count"], 3)
+
     def test_training_moments_ignore_holdout_and_test_only(self):
         from train.evaluation.training import open_training_split, vector_stats
 

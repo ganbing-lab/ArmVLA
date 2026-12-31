@@ -920,6 +920,7 @@ $("jobForm").onsubmit = (e) => {
 };
 
 loadCatalog().then(async () => {
+  if (location.hash === "#convert") return $("convert").click();
   const job = await get("/api/job");
   if (job.status === "running") {
     prepareForm();

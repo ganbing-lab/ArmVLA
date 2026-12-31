@@ -335,13 +335,13 @@ class VideoPreview(tk.Frame):
 
 class DatasetViewer(tk.Tk):
 
-    def __init__(self):
+    def __init__(self, dataset_dir=None):
         super().__init__()
         self.title('数据集查看器')
         self.configure(bg='#1e1e1e')
         self.geometry('1200x720')
 
-        self._dataset_dir = resolve_dataset_dir(load_config())
+        self._dataset_dir = dataset_dir or resolve_dataset_dir(load_config())
         self._episodes: List[str] = []
         self._cur_ep_dir: Optional[str] = None
         self._cur_meta: Optional[dict] = None
@@ -652,5 +652,9 @@ class DatasetViewer(tk.Tk):
 # ---------------------------------------------------------------------------
 
 if __name__ == '__main__':
-    app = DatasetViewer()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="管理 RAW 录制")
+    parser.add_argument("--raw")
+    app = DatasetViewer(parser.parse_args().raw)
     app.mainloop()

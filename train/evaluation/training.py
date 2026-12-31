@@ -46,3 +46,25 @@ def open_training_split(dataset, plan_path):
                             video_backend="pyav", token=False)
     require(subset.episodes == ids and len(subset) == stats[ACTION]["count"], "训练子集长度或片段不符")
     return subset, stats
+
+
+def main():
+    """Export training-only vector statistics for the workbench."""
+    import argparse
+    from pathlib import Path
+    from .data import destination, encode
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("dataset", "plan", "output"):
+        parser.add_argument("--" + key, type=Path, required=True)
+    args = parser.parse_args()
+    plan = load_plan(args.plan)
+    with destination(args.output, args.dataset, args.plan.parent) as root:
+        stats = vector_stats(Dataset(args.dataset), plan)
+        result = dict(plan_id=plan["plan_id"], training_sources=plan["training_sources"], stats=stats)
+        (root / "stats.json").write_text(encode(result), encoding="utf8")
+    print(f"训练集 {stats[ACTION]['count']} 帧 · {args.output / 'stats.json'}")
+
+
+if __name__ == "__main__":
+    main()
