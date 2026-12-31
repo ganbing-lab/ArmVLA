@@ -1,10 +1,12 @@
 """SymArm desktop entry point. Keep device and optional ML dependencies in their own processes."""
 from dataclasses import dataclass
 from datetime import datetime
+from importlib.util import find_spec
 import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
+import shutil
 import subprocess
 import sys
 from threading import Thread
@@ -20,7 +22,7 @@ VIEWER = ROOT / "train/viewer/.venv" / PYTHON
 TRAIN = ROOT / "train/.venv" / PYTHON
 DEVICES = {"执行臂滑块": "servo_slider_test", "操控臂监视器": "controller_arm_monitor", "示教采集": "app"}
 TASKS = {**{name: name for name in DEVICES}, "virtual": "虚拟测试", "editor": "RAW 管理",
-         "viewer": "数据集 WebUI"}
+         "viewer": "数据集 WebUI", "upload": "服务器上传"}
 PAGES = {
     "机械臂控制": "手动调节执行臂，或查看操控臂的关节反馈。连接前请核对串口。",
     "示教采集": "预览相机、实时模仿并录制 RAW 示教。请在采集窗口中停止录制并断开设备。",
@@ -48,6 +50,13 @@ def command(action, values, output):
             raise ValueError("请先填写输入路径")
         return str(ROOT / value)
 
+    if action == "upload":
+        if find_spec("paramiko"):
+            return [sys.executable, "-m", "collect.ui.upload"]
+        uv = shutil.which("uv")
+        if not uv:
+            raise ValueError("请先安装 uv 并执行 uv sync --extra upload")
+        return [uv, "run", "--locked", "--extra", "upload", "python", "-m", "collect.ui.upload"]
     if action in DEVICES:
         return [sys.executable, "-m", "collect.ui." + DEVICES[action]]
     if action == "editor":
@@ -120,6 +129,9 @@ class Workbench(tk.Tk):
                                command=lambda n=name: self.show(n))
             button.pack(fill="x", padx=10, pady=2)
             self.tabs[name] = button
+        tk.Button(nav, text="服务器上传  ↗", command=lambda: self.start("upload"), bg=TEAL,
+                  fg="white", cursor="hand2", relief="flat", pady=9).pack(
+                      side="bottom", fill="x", padx=14, pady=20)
         body = tk.Frame(self, bg=PAPER)
         body.pack(fill="both", expand=True, padx=24, pady=20)
         self.heading = tk.Label(body, bg=PAPER, fg=INK, font=("Microsoft YaHei UI", 19, "bold"))
@@ -280,6 +292,8 @@ class Workbench(tk.Tk):
             slot = "设备"
         elif viewer:
             slot = "查看器"
+        elif action == "upload":
+            slot = "上传"
         elif action == "editor":
             slot = "编辑"
         else:
@@ -375,7 +389,7 @@ class Workbench(tk.Tk):
 
     def close(self):
         if self.jobs.keys() - {"查看器"}:
-            messagebox.showinfo("任务运行中", "请先关闭设备或编辑窗口，并等待虚拟测试完成。", parent=self)
+            messagebox.showinfo("任务运行中", "请先关闭设备、编辑或上传窗口，并等待虚拟测试完成。", parent=self)
         elif self.jobs:
             self.closing = True
             self.stop_viewer()

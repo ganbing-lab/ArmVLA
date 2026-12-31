@@ -11,6 +11,11 @@ dependencies = [
     "pillow>=10.0",
 ]
 
+[project.optional-dependencies]
+upload = [
+    "paramiko>=4,<6",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["collect"]
 
