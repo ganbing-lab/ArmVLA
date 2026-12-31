@@ -17,6 +17,7 @@ internal sealed class Bootstrap
     readonly string home;
     readonly string uv;
     readonly string python;
+    public readonly bool Source;
     readonly bool offline;
     readonly bool check;
     readonly object logLock = new object();
@@ -25,13 +26,16 @@ internal sealed class Bootstrap
     public Action<string> Download = delegate { };
     public Action<int, string, string> Progress = delegate { };
 
-    public Bootstrap(string folder, bool local, bool verify)
+    public Bootstrap(string folder, bool source, bool offlineMode, bool verify)
     {
         home = folder;
-        offline = local;
+        Source = source;
+        offline = offlineMode;
         check = verify;
         uv = Path.Combine(home, @"tools\uv.exe");
-        python = Path.Combine(home, @"python\cpython-3.11.15-windows-x86_64-none\python.exe");
+        string project = Path.Combine(Directory.GetParent(home).FullName, @".venv\Scripts\python.exe");
+        python = source && File.Exists(project) ? project :
+            Path.Combine(home, @"python\cpython-3.11.15-windows-x86_64-none\python.exe");
         LogPath = Path.Combine(home, "launcher.log");
     }
 
@@ -136,6 +140,9 @@ internal sealed class Bootstrap
                 env.Remove(key);
         env["UV_CACHE_DIR"] = Path.Combine(home, "cache");
         env["UV_PYTHON_INSTALL_DIR"] = Path.Combine(home, "python");
+        string temp = Directory.CreateDirectory(Path.Combine(home, "tmp")).FullName;
+        env["TEMP"] = env["TMP"] = env["TMPDIR"] = temp;
+        env["UV_PYTHON_BIN_DIR"] = Path.GetDirectoryName(uv);
         env["UV_HTTP_TIMEOUT"] = "45";
         env["PYTHONUTF8"] = "1";
         env["PYTHONNOUSERSITE"] = "1";
@@ -166,13 +173,14 @@ internal sealed class Bootstrap
         Log(DateTime.Now.ToString("yyyy-MM-dd") + "  SymArm" + (offline ? " offline" : "") + (check ? " check" : ""));
         Directory.CreateDirectory(Path.GetDirectoryName(uv));
         Progress(3, "正在检查运行环境", "首次启动将自动安装 Python 和依赖");
-        bool local = offline;
+        Log((Source ? "Source: " : "Portable: ") + home);
+        bool useOffline = offline;
         try { InstallUv(); }
         catch (WebException)
         {
             if (File.Exists(uv) || !File.Exists(python)) throw;
             Log("uv 暂时无法下载，尝试启动已安装的本地版本。");
-            local = true;
+            useOffline = true;
         }
         if (File.Exists(cancel)) return 0;
         if (!File.Exists(python))
@@ -183,7 +191,8 @@ internal sealed class Bootstrap
                 throw new IOException("Python 安装失败，请检查网络和剩余磁盘空间。");
         }
         if (File.Exists(cancel)) return 0;
-        var args = "-I -B -u -X utf8 -" + (local ? " --offline" : Repair ? " --repair" : "")
+        var args = "-I -S -B -u -X utf8 -" + (Source ? " --source" : "")
+            + (useOffline ? " --offline" : Repair ? " --repair" : "")
             + (check ? " --check" : "");
         int code = Run(python, args, true);
         Log("Exit " + code);

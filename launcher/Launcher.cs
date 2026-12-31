@@ -25,7 +25,7 @@ internal sealed class Launcher : Form
     public Launcher(Bootstrap bootstrap)
     {
         boot = bootstrap;
-        Text = "SymArm 启动器";
+        Text = boot.Source ? "SymArm 启动器 · 本地项目" : "SymArm 启动器 · 独立安装";
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(504, 260);
@@ -61,9 +61,9 @@ internal sealed class Launcher : Form
             if (File.Exists(boot.LogPath)) Process.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"),
                                                          "\"" + boot.LogPath + "\"");
         };
-        var folder = new LinkLabel { Text = "安装目录", AutoSize = true, LinkColor = Teal,
+        var folder = new LinkLabel { Text = boot.Source ? "项目目录" : "安装目录", AutoSize = true, LinkColor = Teal,
             VisitedLinkColor = Teal, LinkBehavior = LinkBehavior.HoverUnderline, Location = new Point(113, 210) };
-        folder.LinkClicked += delegate { Process.Start(Path.GetDirectoryName(boot.LogPath)); };
+        folder.LinkClicked += delegate { Process.Start(AppDomain.CurrentDomain.BaseDirectory); };
         action.SetBounds(384, 201, 90, 36);
         action.FlatStyle = FlatStyle.Flat;
         action.FlatAppearance.BorderSize = 0;
@@ -149,8 +149,19 @@ internal sealed class Launcher : Form
         bool check = args.Contains("--check");
         try
         {
-            string home = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"), "SymArm");
-            Directory.CreateDirectory(home);
+            // Always use the executable's own directory, even when started from a shortcut.
+            string root = AppDomain.CurrentDomain.BaseDirectory;
+            if (String.Equals(Path.GetPathRoot(root), @"C:\", StringComparison.OrdinalIgnoreCase))
+                throw new IOException("请将 SymArm.exe 或整个项目移至非 C 盘的可写目录后再启动。");
+            bool source = File.Exists(Path.Combine(root, @"collect\ui\workbench.py")) ||
+                          File.Exists(Path.Combine(root, @"launcher\update.py"));
+            if (source && (!File.Exists(Path.Combine(root, @"collect\ui\workbench.py")) ||
+                           !File.Exists(Path.Combine(root, "pyproject.toml")) ||
+                           !File.Exists(Path.Combine(root, "uv.lock"))))
+                throw new IOException("本地项目文件不完整，请检查工作台源码、pyproject.toml 和 uv.lock。");
+            string home = Path.Combine(root, ".symarm");
+            if ((Directory.CreateDirectory(home).Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("运行目录 .symarm 不能是链接。");
             FileStream gate;
             try { gate = File.Open(Path.Combine(home, "launcher.lock"), FileMode.OpenOrCreate,
                                    FileAccess.ReadWrite, FileShare.None); }
@@ -162,7 +173,7 @@ internal sealed class Launcher : Form
             }
             using (gate)
             {
-                var boot = new Bootstrap(home, args.Contains("--offline"), check) { Repair = args.Contains("--repair") };
+                var boot = new Bootstrap(home, source, args.Contains("--offline"), check) { Repair = args.Contains("--repair") };
                 if (check)
                 {
                     try { return boot.Start(); }

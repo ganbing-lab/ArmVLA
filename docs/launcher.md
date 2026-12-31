@@ -1,51 +1,53 @@
 # SymArm Windows 启动器
 
-## 双击运行
+## 本地项目
 
-把单个 `SymArm.exe` 放到桌面或其他可访问的位置，双击即可打开现有的 SymArm 工作台。支持 Windows 10/11 x64 和 .NET Framework 4.8。首次启动需要连接 GitHub 和 PyPI，无需管理员权限、Git、预装 Python 或 uv。等待进度条走完即可，不必另开命令窗口。
+在非 C 盘的项目根目录双击 [SymArm.cmd](../SymArm.cmd)。它会在首次启动或启动器源码更新时编译根目录的 `SymArm.exe`，随后打开工作台。平时也可以直接双击根目录的 EXE。
 
-启动器在当前用户的 `%LOCALAPPDATA%\SymArm` 目录安装程序。在资源管理器地址栏粘贴这个路径即可查看。
+- EXE 根据自身所在目录识别本地项目，使用这里的 `collect/ui/workbench.py`、`collect/config.yaml`、`dataset` 和 `output`。工作台代码由你通过 Git 更新，启动器不会用 GitHub 文件替换本地代码。
+- 启动时按 `uv.lock` 和查看器依赖清单检查并补装依赖。复用项目的 `.venv` 和 `train/viewer/.venv`，保留额外开发包。已有环境仍使用原来的基础 Python。缺少环境时在本项目创建，已有同名目录但环境损坏时请先检查日志。
+- 查看器安装失败不影响工作台启动。[转换环境](training.md)仍在 `train/.venv`，需要时可在 WebUI 确认安装。模型权重、外部仿真程序和设备驱动由用户另行准备。
 
-| 内容 | 相对安装目录的位置 |
-| --- | --- |
-| 工作台与硬件配置 | `app\collect\config.yaml` |
-| 默认录制目录 | `app\dataset\raw` |
-| 标注、报告和虚拟录制 | `app\output` |
-| 启动和安装日志 | `launcher.log` |
+## 单独分发
 
-这是独立安装。使用原有的录制时，在工作台「数据集」页浏览原 RAW 目录。要把新录制也保存到原目录，可在上述配置里把 `recording.output_dir` 设成原目录的绝对路径。接入设备前核对串口、舵机标定和相机配置。仅打开工作台不会连接硬件。
+只把 `SymArm.exe` 复制到非 C 盘的可写空目录，例如 `E:\SymArm`，再双击。首次联网会下载 [ArmVLA 的 master](https://github.com/ganbing-lab/ArmVLA/tree/master)，安装环境并打开工作台。以后每次启动自动检查 GitHub 的提交号，按需更新工作台和依赖。运行中不切换版本，也不会替换 EXE。仅使用可信仓库。
 
-## 安装和更新范围
+更新时先核对下载包的提交号，再切换程序并实际检查工作台窗口。验证失败会回滚，切换中断会在下次启动时恢复。已有完整安装在网络不可用时仍能启动。更新保留配置、录制、标注和独立转换环境。
 
-- 启动器从 uv 官方发布页获取固定版本，核对压缩包和 `uv.exe` 的 SHA-256。Python、缓存和依赖均保存在当前用户的安装目录内。启动器只为子进程设置环境变量。
-- 工作台用项目指定的 Python 版本（当前为 3.11）和 `uv.lock` 安装采集及上传依赖。数据集 WebUI 使用独立的 Python 3.13.9 环境。查看器下载失败时仍可使用工作台，下次联网启动会重试。
-- [转换环境](training.md)保留在 `app\train\.venv`，需要时可在 WebUI 确认安装。外部仿真程序、模型权重和设备驱动不随启动器安装。
-- 每次打开都查询 [ArmVLA 的 master](https://github.com/ganbing-lab/ArmVLA/tree/master)。有新提交时按提交号下载，核对压缩包中的版本，更新程序文件并按需重建环境。工作台运行期间不切换版本。只有推送到 GitHub 的提交才会分发给用户，请确保信任该仓库。这个过程不替换桌面的 EXE。
-- 更新保留已有的 `collect/config.yaml`、`dataset`、`output` 和独立转换环境。其他由启动器管理的代码和虚拟环境可能被替换。更新后会实际检查工作台窗口，失败时回滚。切换中断后，再次打开会先恢复。
-- 已完整安装的工作台在检查更新失败时可继续打开。首次安装失败时，点击「查看日志」检查失败步骤，排除网络或磁盘问题后点击「修复重试」。
+## 文件放在哪里
 
-## 维护和检查
+两种模式都以 EXE 所在目录为准。**不要放在 C 盘**，包括位于 C 盘的桌面或下载文件夹。可在桌面创建指向其他盘 EXE 的快捷方式。目录不可写时不会回退到用户的 AppData。安装时会校验官方 uv 压缩包和程序的 SHA-256，下载的基础 Python、uv、缓存、安装临时文件和日志都在 EXE 旁的 `.symarm` 中。
 
-从仓库根目录打开 PowerShell，使用 Windows 自带的 C# 编译器构建。构建时把更新程序嵌入 EXE。分发时只需提供 `output\launcher\SymArm.exe`。构建产物不提交到 Git。
+| 相对 EXE 的路径 | 本地项目 | 单独分发 |
+| --- | --- | --- |
+| 工作台源码和配置所在目录 | `collect\` | `.symarm\app\collect\` |
+| 默认录制目录 | `dataset\raw` | `.symarm\app\dataset\raw` |
+| 标注、报告和虚拟录制 | `output` | `.symarm\app\output` |
+| 工作台环境 | `.venv` | `.symarm\app\.venv` |
+| 启动日志 | `.symarm\launcher.log` | `.symarm\launcher.log` |
+
+使用已有录制时可在工作台「数据集」页浏览原 RAW 目录。接入设备前核对串口、舵机标定和相机配置。仅打开工作台不会连接硬件。
+
+不要直接删除或移动安装目录，独立安装的录制也在其中，虚拟环境还可能引用绝对路径。换目录时先备份配置、录制、标注和导出结果，再在新位置安装。旧版 `%LOCALAPPDATA%\SymArm` 中的文件不会自动迁移或删除。
+
+## 构建和检查
+
+支持 Windows 10/11 x64 和 .NET Framework 4.8。首次下载需要访问 GitHub 和 PyPI，无需管理员权限、预装 Git、Python 或 uv。根目录入口使用 Windows PowerShell 和系统自带的 C# 编译器。也可在项目根目录手动构建，两处产物相同，均不提交到 Git。
 
 ```powershell
 .\launcher\build.ps1
-uv run --no-sync python -m unittest discover -s launcher -v
+.\.venv\Scripts\python.exe -m unittest discover -s launcher -v
 ```
-
-下列参数可按需使用。常规启动无需参数。
 
 | 参数 | 效果 |
 | --- | --- |
-| `--offline` | 跳过联网检查，直接使用已安装的工作台 |
-| `--repair` | 联网重新准备程序和两个受管环境，保留用户配置和数据 |
-| `--check` | 执行安装或更新并检查工作台和查看器，然后退出。可与上述任一参数组合 |
+| `--offline` | 跳过联网检查和安装，使用已有环境 |
+| `--repair` | 本地重装清单中的依赖，独立安装重新准备程序和两个受管环境 |
+| `--check` | 执行准备流程并检查工作台和查看器，然后退出。可与上述任一参数组合 |
 
-例如，以下命令验证已安装版本能否离线运行。退出码 0 表示检查通过，2 表示已有启动器或工作台在运行，其他非零值请查看日志。
+例如，以下命令验证本地项目能否离线运行。将路径改为 `.\output\launcher\SymArm.exe` 可检查该目录的独立安装。退出码 0 表示检查通过，2 表示该目录已有启动器或工作台在运行，其他非零值请查看启动日志。
 
 ```powershell
-$check = Start-Process .\output\launcher\SymArm.exe -ArgumentList '--check','--offline' -Wait -PassThru
+$check = Start-Process .\SymArm.exe -ArgumentList '--check','--offline' -Wait -PassThru
 $check.ExitCode
 ```
-
-移动或删除 EXE 不影响已有数据。若要移除安装目录，先关闭工作台并另行备份配置、录制、标注和导出结果。

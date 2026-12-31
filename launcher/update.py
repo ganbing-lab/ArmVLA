@@ -1,4 +1,4 @@
-"""Bundled by build.ps1. Runs with a private, standard-library-only Python 3.11."""
+"""Embedded updater and local launcher, using only the Python standard library."""
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from urllib.request import Request, urlopen
@@ -174,12 +175,100 @@ def probe(app):
 def probe_viewer(app):
     run(app, app / VIEWER / PYTHON, "-B", "-c", "import av,numpy,pyarrow,PIL,train.viewer.__main__")
 
-class Installer:
-    def __init__(self, home):
+
+class WorkbenchLaunch:
+    def __init__(self, home, app):
         self.home = home
-        self.tx = Changes(home)
-        self.app, self.new = self.tx.app, self.tx.new
+        self.app = app
         self.uv = home / "tools/uv.exe"
+        self.warning = ""
+
+    def cancelled(self):
+        if (self.home / "cancel").exists():
+            raise SystemExit(0)
+
+    def start(self, check):
+        self.cancelled()
+        status(97, "正在打开工作台" if not check else "正在检查工作台",
+               self.warning or f"已就绪  ·  {self.version}")
+        if check:
+            probe(self.app)
+            probe_viewer(self.app)
+            return int(bool(self.warning))
+        if self.warning:
+            time.sleep(2)
+            self.cancelled()
+        with subprocess.Popen([self.app / ".venv" / PYTHON, "-B", "-m", "collect.ui.workbench"],
+                              cwd=self.app, stdin=subprocess.DEVNULL) as panel:
+            status(100, "工作台已启动", self.version)
+            return panel.wait()
+
+
+class LocalProject(WorkbenchLaunch):
+    """Only manage dependencies. Never apply the GitHub installer's file transactions here."""
+
+    def __init__(self, home):
+        super().__init__(home, home.parent)
+        self.version = str(self.app)
+
+    def uv_run(self, *args):
+        self.cancelled()
+        run(self.app, self.uv, "--no-config", "--no-progress", *args)
+
+    def dependencies(self, folder, version, requirements, repair):
+        env = target(self.app, folder)
+        python = env / PYTHON
+        if not env.exists():
+            self.uv_run("python", "install", "--no-bin", "--no-registry", version)
+            self.uv_run("venv", "--managed-python", "--python", version, env)
+        elif not (env / "pyvenv.cfg").is_file() or not python.is_file():
+            raise ValueError(f"已有目录不是可用的虚拟环境，请检查 {env}")
+        # Install only the pinned packages. Never clear a developer's venv or remove extra packages.
+        flags = ["--reinstall"] if repair else []
+        if folder == ".venv":
+            flags.append("--require-hashes")
+        self.uv_run("pip", "install", "--no-build", "--python", python, *flags, "-r", requirements)
+
+    def prepare(self, offline, repair=False):
+        status(36, "正在检查本地项目", self.version)
+        missing = sorted(name for name in REQUIRED if not (self.app / name).is_file())
+        if missing:
+            raise ValueError("本地项目缺少文件 " + ", ".join(missing))
+        if offline:
+            if not (self.app / ".venv" / PYTHON).is_file():
+                raise RuntimeError("本地工作台环境尚未安装，请先联网启动")
+            return
+        version = project_python(self.app)
+        status(52, "正在检查本地工作台环境", self.version)
+        with tempfile.TemporaryDirectory(dir=self.home) as folder:
+            lock = Path(folder) / "requirements.txt"
+            self.uv_run("export", "--locked", "--offline", "--no-dev", "--no-emit-project",
+                        "--extra", "upload", "--quiet", "--output-file", lock)
+            self.dependencies(".venv", version, lock, repair)
+        status(69, "正在检查本地数据集查看器", self.version)
+        try:
+            self.dependencies(VIEWER, "3.13.9", self.app / REQUIREMENTS, repair)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            traceback.print_exc(file=sys.stdout)
+            self.warning = "查看器环境未就绪，请查看日志"
+
+
+def project_python(app):
+    version = (app / ".python-version").read_text(encoding="utf8").strip()
+    if not re.fullmatch(r"3\.\d+(?:\.\d+)?", version):
+        raise ValueError("项目 Python 版本格式不正确")
+    return version
+
+
+class Installer(WorkbenchLaunch):
+    @property
+    def version(self):
+        return self.revision[:8]
+
+    def __init__(self, home):
+        self.tx = Changes(home)
+        super().__init__(home, self.tx.app)
+        self.new = self.tx.new
         self.state = self.app / STATE
         self.current = {}
         if self.state.exists():
@@ -193,11 +282,6 @@ class Installer:
                 print("安装记录损坏，准备重新安装")
         self.files = self.current.get("files", {})
         self.revision = self.current.get("sha", "")
-        self.warning = ""
-
-    def cancelled(self):
-        if (self.home / "cancel").exists():
-            raise SystemExit(0)
 
     def uv_run(self, *args):
         self.cancelled()
@@ -241,9 +325,7 @@ class Installer:
             if path.is_dir() or (self.current and name not in self.files and path.exists()):
                 raise FileExistsError(f"本地已有同名文件或文件夹 {path}")
         if repair or CORE.intersection(names):
-            version = (self.new / ".python-version").read_text(encoding="utf8").strip()
-            if not re.fullmatch(r"3\.\d+(?:\.\d+)?", version):
-                raise ValueError("项目 Python 版本格式不正确")
+            version = project_python(self.new)
             status(52, "正在安装工作台依赖", f"Python {version}  ·  采集、控制和服务器上传")
             if version != "3.11":
                 self.uv_run("python", "install", "--no-bin", "--no-registry", version)
@@ -302,25 +384,10 @@ class Installer:
             if self.tx.pending.exists() and not self.tx.plan.exists():
                 shutil.rmtree(self.tx.pending, ignore_errors=True)
 
-    def start(self, check):
-        self.cancelled()
-        status(97, "正在打开工作台" if not check else "正在检查工作台",
-               self.warning or f"已就绪  ·  {self.revision[:8]}")
-        if check:
-            probe(self.app)
-            probe_viewer(self.app)
-            return int(bool(self.warning))
-        if self.warning:
-            time.sleep(2)
-            self.cancelled()
-        with subprocess.Popen([self.app / ".venv" / PYTHON, "-B", "-m", "collect.ui.workbench"],
-                              cwd=self.app, stdin=subprocess.DEVNULL) as panel:
-            status(100, "工作台已启动", self.revision[:8])
-            return panel.wait()
-
 
 def main():
-    installer = Installer(Path.cwd().resolve())
+    home = Path.cwd().resolve()
+    installer = LocalProject(home) if "--source" in sys.argv else Installer(home)
     installer.prepare("--offline" in sys.argv, "--repair" in sys.argv)
     return installer.start("--check" in sys.argv)
 
