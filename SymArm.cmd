@@ -1,7 +1,8 @@
 @echo off
-cd /d "%~dp0"
-if exist "launcher\build.ps1" (
-    powershell.exe -NoProfile -NonInteractive -File "launcher\build.ps1" -IfNeeded
+setlocal
+cd /d "%~dp0" || exit /b 1
+if exist "launcher\build.cmd" (
+    call "launcher\build.cmd"
     if errorlevel 1 (
         pause
         exit /b 1

@@ -96,6 +96,14 @@ class Workbench(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("SymArm 灵臂共生  |  工作台")
+        if os.name == "nt":
+            # Tk can read an icon directly from a Windows executable.
+            launcher = Path(os.environ.get("SYMARM_LAUNCHER", ROOT / "SymArm.exe"))
+            if launcher.is_file():
+                try:
+                    self.iconbitmap(str(launcher))
+                except tk.TclError:
+                    pass  # Keep the default icon when running from an older build.
         self.geometry("1000x720")
         self.minsize(870, 660)
         self.configure(bg=PAPER)

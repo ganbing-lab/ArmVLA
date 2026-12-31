@@ -1,0 +1,58 @@
+<Canvas xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="256" Height="256">
+  <Canvas.Resources>
+    <LinearGradientBrush x:Key="Tile" StartPoint="0.2,0" EndPoint="0.75,1">
+      <GradientStop Color="#214964" Offset="0"/>
+      <GradientStop Color="#102B43" Offset="0.47"/>
+      <GradientStop Color="#091A2C" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="Rim" StartPoint="0.3,0" EndPoint="0.65,1">
+      <GradientStop Color="#708FA6" Offset="0"/>
+      <GradientStop Color="#24465D" Offset="0.42"/>
+      <GradientStop Color="#0A1827" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="Enamel" StartPoint="0.2,0.1" EndPoint="0.85,1">
+      <GradientStop Color="#FFFFFF" Offset="0"/>
+      <GradientStop Color="#D8F0FA" Offset="0.67"/>
+      <GradientStop Color="#8EBCD6" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="Mint" StartPoint="0.25,0" EndPoint="0.75,1">
+      <GradientStop Color="#89FFF0" Offset="0"/>
+      <GradientStop Color="#37E8D2" Offset="0.55"/>
+      <GradientStop Color="#05B2AD" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="Gold" StartPoint="0.3,0" EndPoint="0.6,1">
+      <GradientStop Color="#FFEB9E" Offset="0"/>
+      <GradientStop Color="#FFAC44" Offset="1"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="Ink" Color="#102A40"/>
+  </Canvas.Resources>
+
+  <Path Fill="{StaticResource Tile}" Stroke="{StaticResource Rim}" StrokeThickness="2"
+        Data="M80,7 H176 Q249,7 249,80 V176 Q249,249 176,249 H80 Q7,249 7,176 V80 Q7,7 80,7Z"/>
+
+  <!-- Wrist and gripper -->
+  <Path Fill="{StaticResource Mint}"
+        Data="M175,120 H193 V125 L218,139 Q222,142 222,147 V160 Q222,164 219,168
+              L211,179 Q206,185 199,180 Q193,175 198,168 L206,158 V150
+              L184,137 L162,150 V158 L170,168 Q175,175 169,180 Q162,185 157,179
+              L149,168 Q146,164 146,160 V147 Q146,142 150,139 L175,125 Z"/>
+  <Path Fill="#0B2C43" Data="M164,111 H204 V121 A25,25 0 0 1 164,121Z"/>
+  <Path Fill="{StaticResource Enamel}" Data="M114,36 Q123,35.5 131,40.6 L196.9,88.2 A22,22 0 0 1 174.3,125.8 L101.3,90 Z"/>
+  <Ellipse Fill="{StaticResource Ink}" Canvas.Left="172" Canvas.Top="94" Width="24" Height="24"/>
+  <Ellipse Tag="Detail" Fill="{StaticResource Mint}" Canvas.Left="178" Canvas.Top="100" Width="12" Height="12"/>
+
+  <!-- Upper arm and pivots -->
+  <Path Fill="{StaticResource Mint}" Data="M44,157 L87.25,52.8 A29,29 0 0 1 141.57,73 L108,176Z"/>
+  <Path Fill="#40127181" Data="M125,61 L141.57,73 L108,176 L96,151Z"/>
+  <Ellipse Fill="{StaticResource Ink}" Canvas.Left="96" Canvas.Top="46" Width="36" Height="36"/>
+  <Ellipse Fill="{StaticResource Enamel}" Canvas.Left="104" Canvas.Top="54" Width="20" Height="20"/>
+  <Path Fill="{StaticResource Ink}" Data="M38,190 V168 A40,40 0 0 1 118,168 V190Z"/>
+  <Path Fill="{StaticResource Enamel}" Data="M46,189 V168 A32,32 0 0 1 110,168 V189Z"/>
+  <Ellipse Width="32" Height="32" Canvas.Left="62" Canvas.Top="152" Fill="{StaticResource Ink}"/>
+  <Ellipse Tag="Detail" Width="14" Height="14" Canvas.Left="71" Canvas.Top="161" Fill="{StaticResource Mint}"/>
+  <Path Fill="{StaticResource Mint}" Data="M34,210 Q34,196 48,196 H108 Q122,196 122,210 V213 Q122,217 118,217 H38 Q34,217 34,213Z"/>
+
+  <Path Fill="{StaticResource Gold}" Data="M180,169 Q184,165 188,169 L201,182 Q205,186 201,190 L188,203 Q184,207 180,203 L167,190 Q163,186 167,182Z"/>
+</Canvas>

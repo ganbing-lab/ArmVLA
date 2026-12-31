@@ -32,12 +32,14 @@
 
 ## 构建和检查
 
-支持 Windows 10/11 x64 和 .NET Framework 4.8。首次下载需要访问 GitHub 和 PyPI，无需管理员权限、预装 Git、Python 或 uv。根目录入口使用 Windows PowerShell 和系统自带的 C# 编译器。也可在项目根目录手动构建，两处产物相同，均不提交到 Git。
+支持 Windows 10/11 x64 和 .NET Framework 4.8。首次下载需要访问 GitHub 和 PyPI，无需管理员权限、预装 Git、Python 或 uv。根目录入口直接调用 .NET Framework 自带的 MSBuild 和 C# 编译器，无需运行 PowerShell 脚本或更改执行策略。也可在项目根目录手动构建，两处产物相同，均不提交到 Git。
 
 ```powershell
-.\launcher\build.ps1
+.\launcher\build.cmd
 .\.venv\Scripts\python.exe -m unittest discover -s launcher -v
 ```
+
+图标原稿是 [SymArm.xaml](../launcher/SymArm.xaml)。构建时会在 `output\icons` 生成透明圆角的 `SymArm.png` 预览和包含 16 到 256 像素共十个尺寸的 `SymArm.ico`，并把图标嵌入 EXE。分发时仍只需复制 `SymArm.exe`。
 
 | 参数 | 效果 |
 | --- | --- |

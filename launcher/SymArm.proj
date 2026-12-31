@@ -1,0 +1,25 @@
+<Project DefaultTargets="Build" ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Out>..\output\launcher</Out>
+    <Assets>..\output\icons</Assets>
+    <Wpf>$(MSBuildToolsPath)\WPF</Wpf>
+  </PropertyGroup>
+  <Target Name="Artwork" Inputs="IconBuilder.cs;SymArm.xaml;SymArm.proj"
+          Outputs="$(Assets)\SymArm.ico;$(Assets)\SymArm.png;$(Assets)\SymArm.mark.png">
+    <MakeDir Directories="$(Assets)" />
+    <Csc Sources="IconBuilder.cs" OutputAssembly="$(Assets)\IconBuilder.exe" TargetType="exe"
+         References="System.dll;System.Core.dll;System.Xaml.dll;$(Wpf)\WindowsBase.dll;$(Wpf)\PresentationCore.dll;$(Wpf)\PresentationFramework.dll"
+         NoLogo="true" Optimize="true" TreatWarningsAsErrors="true" />
+    <Exec Command="&quot;$(Assets)\IconBuilder.exe&quot; SymArm.xaml &quot;$(Assets)\SymArm.ico&quot;" />
+  </Target>
+  <Target Name="Build" DependsOnTargets="Artwork" Inputs="Launcher.cs;Bootstrap.cs;update.py;SymArm.proj;$(Assets)\SymArm.ico;$(Assets)\SymArm.mark.png"
+          Outputs="$(Out)\SymArm.exe;..\SymArm.exe">
+    <MakeDir Directories="$(Out)" />
+    <Csc Sources="Bootstrap.cs;Launcher.cs" OutputAssembly="$(Out)\SymArm.exe"
+         TargetType="winexe" Platform="x64" CodePage="65001"
+         References="System.dll;System.Core.dll;System.Drawing.dll;System.Windows.Forms.dll;System.IO.Compression.dll"
+         Resources="update.py;$(Assets)\SymArm.mark.png" Win32Icon="$(Assets)\SymArm.ico"
+         NoLogo="true" Optimize="true" TreatWarningsAsErrors="true" />
+    <Copy SourceFiles="$(Out)\SymArm.exe" DestinationFiles="..\SymArm.exe" />
+  </Target>
+</Project>

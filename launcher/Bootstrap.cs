@@ -144,6 +144,7 @@ internal sealed class Bootstrap
         env["TEMP"] = env["TMP"] = env["TMPDIR"] = temp;
         env["UV_PYTHON_BIN_DIR"] = Path.GetDirectoryName(uv);
         env["UV_HTTP_TIMEOUT"] = "45";
+        if (script) env["SYMARM_LAUNCHER"] = Assembly.GetExecutingAssembly().Location;
         env["PYTHONUTF8"] = "1";
         env["PYTHONNOUSERSITE"] = "1";
         env["PYTHONDONTWRITEBYTECODE"] = "1";

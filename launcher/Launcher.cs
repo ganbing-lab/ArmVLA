@@ -1,7 +1,6 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -25,6 +24,7 @@ internal sealed class Launcher : Form
     public Launcher(Bootstrap bootstrap)
     {
         boot = bootstrap;
+        Icon = System.Drawing.Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
         Text = boot.Source ? "SymArm 启动器 · 本地项目" : "SymArm 启动器 · 独立安装";
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -36,7 +36,10 @@ internal sealed class Launcher : Form
         ForeColor = Ink;
         Font = new Font("Microsoft YaHei UI", 10);
         var band = new Panel { Dock = DockStyle.Top, Height = 76, BackColor = Ink };
-        band.Paint += DrawMark;
+        var mark = new Bitmap(typeof(Launcher), "SymArm.mark.png");
+        band.Controls.Add(new PictureBox { Image = mark, SizeMode = PictureBoxSizeMode.Zoom,
+            Location = new Point(23, 16), Size = new Size(44, 44) });
+        band.Disposed += delegate { mark.Dispose(); };
         band.Controls.Add(new Label { Text = "SymArm", Font = new Font("Segoe UI", 21, FontStyle.Bold),
             ForeColor = Color.White, AutoSize = true, Location = new Point(78, 15) });
         band.Controls.Add(new Label { Text = "灵臂共生   /   工作台", Font = Font, AutoSize = true,
@@ -90,24 +93,6 @@ internal sealed class Launcher : Form
             detail.Text = "当前安装步骤结束后将自动关闭";
             boot.Cancel();
         };
-    }
-
-    static void DrawMark(object sender, PaintEventArgs e)
-    {
-        var g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        var points = new[] { new Point(30, 51), new Point(46, 23), new Point(62, 37) };
-        using (var stroke = new Pen(Color.FromArgb(108, 225, 208), 4))
-        using (var inner = new SolidBrush(Ink))
-        {
-            g.DrawLines(stroke, points);
-            foreach (var point in points)
-            {
-                var bounds = new Rectangle(point.X - 5, point.Y - 5, 10, 10);
-                g.FillEllipse(inner, bounds);
-                g.DrawEllipse(stroke, bounds);
-            }
-        }
     }
 
     void ShowStep(int n, string text, string note)
