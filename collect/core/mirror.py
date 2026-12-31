@@ -1,7 +1,7 @@
 """
 操控臂 → 执行臂实时镜像控制
 - 以 50Hz 轮询操控臂关节角度，映射后写入执行臂
-- 同时回读执行臂实际位置（录制数据与界面显示都用这个值）
+- 同时回读执行臂实际位置、速度、电流和负载
 - 支持对指定关节做角度钳位（如操控臂11/12为180度但只用中间90度）
 - 线程安全，可随时暂停/恢复
 
@@ -48,6 +48,7 @@ class MirrorController:
         read_feedback: bool = True,
         on_error: Optional[Callable[[Exception], None]] = None,
         gripper_control: Optional[dict] = None,
+        *, clock: Optional[Callable[[], float]] = None,
     ):
         self.executor_arm   = executor_arm
         self.controller_arm = controller_arm
@@ -64,6 +65,7 @@ class MirrorController:
         self._gripper_actual_enc = None
         self._feedback_issue = ''
 
+        self._clock = clock if clock is not None else lambda: sample_clock()
         self.samples = SampleChannel()
         self.fault = None
         self._running   = False
@@ -78,6 +80,7 @@ class MirrorController:
         # 执行臂实际位置（编码器回读）
         self._last_actual_rad: Optional[List[float]] = None
         self._last_actual_ts: float = 0.0
+        self._last_telemetry = None
         self._last_gripper_knob_enc: Optional[int] = None
         self._gripper_target_enc: Optional[float] = None
 
@@ -125,6 +128,17 @@ class MirrorController:
         return 'encoder' if self.read_feedback else 'command'
 
     @property
+    def last_readout(self):
+        """UI snapshot of the same cycle, one row per joint. Debug mode has angles only."""
+        with self._lock:
+            if not self.read_feedback:
+                return tuple((angle,) for angle in (self._last_command_rad or ()))
+            if self._last_telemetry is None:
+                return ()
+            return tuple((angle, *values) for angle, values in
+                         zip(self._last_actual_rad, self._last_telemetry, strict=True))
+
+    @property
     def last_sample(self) -> Optional[Tuple[float, List[float]]]:
         """原子读取录制用的 (采样时刻 perf_counter, 关节角度)。"""
         with self._lock:
@@ -146,8 +160,9 @@ class MirrorController:
             return
         if self._thread and self._thread.is_alive():
             raise RuntimeError("上次镜像尚未停止")
-        self._last_actual_rad = self._last_command_rad = None
-        self.started_at = sample_clock()
+        with self._lock:
+            self._last_actual_rad = self._last_command_rad = self._last_telemetry = None
+        self.started_at = self._clock()
         self._gripper_actual_enc = None
         self._last_gripper_knob_enc = None
         self._gripper_target_enc = None
@@ -213,11 +228,11 @@ class MirrorController:
             deadline = time.perf_counter() + self.interval
         # Keep raw encoder counts so circular knob wrap can be treated as a delta.
         ctrl_enc = self.controller_arm.read_positions_enc()
-        controller_time = sample_clock()
+        controller_time = self._clock()
         if self._running and controller_time - (self.last_sample or (self.started_at,))[0] > max(0.25, 3 * self.interval):
             raise TimeoutError("关节反馈过期")
         sent = False
-        actual = None
+        actual = telemetry = None
         ctrl_rad = self.controller_arm.cal.enc_dict_to_rad(ctrl_enc)
         if all(ctrl_rad.get(i) is not None for i in self.controller_arm.ids):
             self._update_gripper_target(ctrl_enc)
@@ -232,14 +247,16 @@ class MirrorController:
         # 两臂共用串口，回读最多使用本周期剩余时间，且不会等待完整的串口超时。
         remaining = deadline - time.perf_counter()
         if self.read_feedback and remaining > 0:
-            actual = self.executor_arm.read_as_list(timeout=remaining)
-            if actual is not None:
+            feedback = self.executor_arm.read_feedback(timeout=remaining)
+            if feedback is not None:
+                actual, telemetry = feedback
                 if self._close_lead is not None:
                     sid = int(self.gripper_control['executor_servo_id'])
                     self._gripper_actual_enc = self.executor_arm.last_positions_enc[sid]
-                ts = sample_clock()
+                ts = self._clock()
                 with self._lock:
                     self._last_actual_rad = actual
+                    self._last_telemetry = telemetry
                     self._last_actual_ts = ts
 
         if sent and self.read_feedback and actual is None:
@@ -252,6 +269,7 @@ class MirrorController:
             tuple(actual if self.read_feedback else self._last_command_rad),
             self._last_command_ts, tuple(self._last_command_rad),
             controller_time, tuple(ctrl_rad[i] for i in self.controller_arm.ids),
+            telemetry=telemetry,
         ))
         return True
 
@@ -325,5 +343,5 @@ class MirrorController:
         target = applied if applied is not None else exec_target
         with self._lock:
             self._last_command_rad = [target[i] for i in self.executor_arm.ids]
-            self._last_command_ts = sample_clock()
+            self._last_command_ts = self._clock()
         return True

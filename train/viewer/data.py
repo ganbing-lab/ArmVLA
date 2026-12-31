@@ -12,6 +12,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from train.convert.mapping import read_mapping
+from train.observations import vector_columns
+from collect.telemetry import load_telemetry
 from collect.camera_schema import episode_cameras
 from collect.services.validation import inspect_streams
 from collect.timestamps import (joint_names, load_commands, load_frame_timestamps,
@@ -46,6 +48,9 @@ class Clip:
     task: str = ""
     outcome: str = "unknown"
     segment: int = 0
+    display_name: str = ""
+    test_only: bool = False
+    recording_id: str | None = None
     series: dict = field(default_factory=dict)
     errors: list = field(default_factory=list)
     media: dict = field(default_factory=dict)
@@ -58,6 +63,7 @@ class Clip:
 
     def summary(self):
         return dict(source=self.source, task=self.task, segment=self.segment,
+                    display_name=self.display_name or self.source, test_only=self.test_only,
                     count=len(self.series.get("time", [])), errors=self.errors, estimates=self.estimates)
 
 
@@ -66,6 +72,8 @@ class Export:
         self.root = root
         self.mapping = read_mapping(root)
         self.info = read(local(root, "meta/info.json"))
+        self.units = self.mapping.get("telemetry_units")
+        self.columns = vector_columns(self.units, self.info["features"])
         self.records = self.mapping["episodes"]
         self.fps = self.info["fps"]
         require(self.info["codebase_version"] == "v3.0" and self.fps == self.mapping["fps"]
@@ -112,7 +120,8 @@ class Export:
         path = self.path(ep, "data")
         if path not in self.data:
             table = pq.ParquetFile(path).read()
-            for col in ("observation.state", "action"):
+            vector_columns(self.units, table.column_names)
+            for col in self.columns.values():
                 feature = self.info["features"][col]
                 require(feature["dtype"] == "float32" and feature["shape"] == [7]
                         and table.schema.field(col).type == pa.list_(pa.float32(), 7),
@@ -127,7 +136,7 @@ class Export:
                     f"第 {n} 帧索引或时间戳异常")
         clip.check(all(self.tasks[r["task_index"]] == clip.task for r in data)
                    and record["task"] == clip.task, "任务文本不匹配")
-        for typ, column in (("state", "observation.state"), ("action", "action")):
+        for typ, column in self.columns.items():
             values = np.asarray([r[column] for r in data])
             raw = np.asarray(series[typ], dtype=np.float32)
             require(values.shape == raw.shape and np.isfinite(values).all(), f"{column} 数值无效")
@@ -165,6 +174,11 @@ def prepare_source(raw, export, base):
     meta = read(local(path, "meta.json"))
     require(isinstance(meta["language"], str), "无效任务文本")
     base.task = meta["language"]
+    base.recording_id = meta.get("recording_id")
+    require(base.recording_id is None or (isinstance(base.recording_id, str) and base.recording_id.strip()),
+            "录制标识无效")
+    base.display_name = meta.get("display_name", name)
+    base.test_only = meta.get("test_only", False)
     success = meta.get("success")
     require(success is None or isinstance(success, bool), "任务结果字段无效")
     base.outcome = {True: "success", False: "failure", None: "unknown"}[success]
@@ -186,6 +200,8 @@ def prepare_source(raw, export, base):
     local(path, "motion.csv")
     joints, states = load_joint_table(path)
     commands, targets = load_commands(path, joints)
+    names = joint_names(config)
+    telemetry = load_telemetry(path, meta, names, joints, quality)
     require(len(joints) == meta["num_frames"] > 0, "关节行数异常")
     times = {c: load_frame_timestamps(local(path, c + "_frames.csv"), strict=True) for c in cameras}
     require(math.isfinite(quality["duration_sec"]) and quality["duration_sec"] > 0,
@@ -231,6 +247,9 @@ def prepare_source(raw, export, base):
 
     def populate(clip, i, record):
         if export:
+            require(record.get("recording_id") == clip.recording_id, "录制标识与导出来源不一致")
+            require(record.get("test_only") is clip.test_only
+                    and record.get("display_name") == clip.display_name, "条目名称或测试用途标识不一致")
             clip.check(record.get("outcome") == clip.outcome, "导出时任务结果不符")
             clip.check(record["config_sha256"] == sha, "导出时配置摘要不符")
             selected = segments[clip.segment]
@@ -240,7 +259,7 @@ def prepare_source(raw, export, base):
         else:
             selected = [(t, j, j, {c: nearest_index(t, times[c]) for c in cameras})
                         for j, t in enumerate(joints)]
-        series = dict(names=joint_names(config), gap_limit=limit, cameras=cameras, streams=report["streams"],
+        series = dict(names=names, gap_limit=limit, cameras=cameras, streams=report["streams"],
                       time=[t-selected[0][0] for t, *_ in selected],
                       grid=[t for t, *_ in selected], fps=fps,
                       state=[states[j] for _, j, _, _ in selected],
@@ -248,6 +267,8 @@ def prepare_source(raw, export, base):
                       feedback=[joints[j] for _, j, _, _ in selected],
                       command=[commands[k] for _, _, k, _ in selected],
                       camera_time={}, shape={}, frames={})
+        for key, values in telemetry.items():
+            series[key] = [values[j] for _, j, _, _ in selected]
         for c in cameras:
             indices = [r[3][c] for r in selected]
             clip.media["raw", c] = videos[c], indices
@@ -285,6 +306,7 @@ def load(raw, dataset=None):
         for i in indices:
             record = records[i]
             clip = clips[i] = Clip(name, task=base.task, outcome=base.outcome,
+                                   display_name=base.display_name, test_only=base.test_only, recording_id=base.recording_id,
                                     segment=record.get("segment", 0), errors=base.errors.copy(), estimates=base.estimates)
             if populate:
                 try:

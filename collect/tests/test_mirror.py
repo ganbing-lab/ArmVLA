@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from collect.core.mirror import MirrorController
+from collect.services.session import JointTelemetry
 
 
 class FakeArm:
@@ -33,13 +34,13 @@ class FakeArm:
             return {i: None for i in self.ids}
         return dict(self.rad)
 
-    def read_as_list(self, *, timeout):
+    def read_feedback(self, *, timeout):
         self.read_count += 1
         self.feedback_timeouts.append(timeout)
         self.last_positions_enc = self.enc.copy()
         if self.fail:
             return None
-        return [self.rad[i] for i in self.ids]
+        return [self.rad[i] for i in self.ids], tuple(JointTelemetry(i, 6.5, -5) for i in self.ids)
 
     def write_positions_rad(self, rad_dict, speed=500):
         self.written.append(dict(rad_dict))
@@ -239,8 +240,8 @@ class TestFeedback(unittest.TestCase):
     def test_feedback_after_eight_ms_is_accepted_if_it_fits_the_cycle(self):
         mirror, _, executor = make_mirror()
         with patch('collect.core.mirror.time.perf_counter', return_value=10.002):
-            with patch.object(executor, 'read_as_list', side_effect=lambda *, timeout: (
-                [0.3, 0.4] if timeout >= 0.012 else None
+            with patch.object(executor, 'read_feedback', side_effect=lambda *, timeout: (
+                ([0.3, 0.4], (JointTelemetry(0, 0, 0),) * 2) if timeout >= 0.012 else None
             )):
                 mirror._tick(deadline=10.020)
         self.assertEqual(mirror.last_actual_rad, [0.3, 0.4])

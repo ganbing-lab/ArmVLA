@@ -35,6 +35,7 @@ class ServoSliderTest(tk.Tk):
         self.current_positions: dict[int, float] = {}
         self._connected = False
         self._torque_enabled = False
+        self._torque_unknown = False
         self._updating = False
         self._bounds_applied = False
         self._bounds: Optional[tuple[float, float]] = None
@@ -117,7 +118,7 @@ class ServoSliderTest(tk.Tk):
         )
 
     def _apply_bounds(self):
-        if self._torque_enabled:
+        if self._torque_enabled or self._torque_unknown:
             self._status.set('请先关闭扭矩，再修改滑块范围。')
             return
         try:
@@ -166,7 +167,7 @@ class ServoSliderTest(tk.Tk):
         bus = None
         try:
             # 使用项目配置中的波特率、超时、校准和执行臂 ID，仅覆盖界面选中的串口。
-            bus, arm, _controller, _mirror_map, _clamp = load_from_config(CONFIG_PATH, port=port)
+            bus, arm, _controller, _mirror_map, _clamp = load_from_config(CONFIG_PATH, port=port, config=self.cfg)
             positions = arm.read_positions_rad()
             missing = [sid for sid in arm.ids if positions.get(sid) is None]
             if missing:
@@ -184,13 +185,7 @@ class ServoSliderTest(tk.Tk):
         self.bus, self.arm = bus, arm
         self.current_positions = {sid: positions[sid] for sid in arm.ids}
         self._connected = True
-        self._updating = True
-        try:
-            for sid, angle in self.current_positions.items():
-                self._values[sid].set(angle)
-                self._labels[sid].set(f'{math.degrees(angle):+.1f}°')
-        finally:
-            self._updating = False
+        self._apply_positions()
         if self._bounds_applied and self._bounds is not None:
             lo, hi = self._bounds
             if any(not lo <= angle <= hi for angle in self.current_positions.values()):
@@ -200,7 +195,16 @@ class ServoSliderTest(tk.Tk):
         self._disconnect_button.configure(state='normal')
         self._apply_bounds_button.configure(state='normal')
         self._update_controls()
-        self._status.set(f'已连接 {port}；扭矩保持关闭。设置并应用范围后，再单独使能扭矩。')
+        self._status.set(f'已连接 {port}；仅读取了位置，未核实扭矩状态。应用范围后再使能。')
+
+    def _apply_positions(self):
+        self._updating = True
+        try:
+            for sid, angle in self.current_positions.items():
+                self._values[sid].set(angle)
+                self._labels[sid].set(f'{math.degrees(angle):+.1f}°')
+        finally:
+            self._updating = False
 
     def _update_controls(self):
         within_bounds = (
@@ -209,38 +213,58 @@ class ServoSliderTest(tk.Tk):
                     for angle in self.current_positions.values())
         )
         ready = self._connected and self._bounds_applied and within_bounds and not self._torque_enabled
-        self._torque_button.configure(state='normal' if ready or self._torque_enabled else 'disabled')
+        self._torque_button.configure(
+            text='重试关闭扭矩' if self._torque_unknown else ('关闭扭矩' if self._torque_enabled else '使能扭矩'),
+            state='normal' if ready or self._torque_enabled or self._torque_unknown else 'disabled',
+        )
         for scale in self._scales.values():
             scale.configure(state='normal' if self._torque_enabled else 'disabled')
 
     def _toggle_torque(self):
         if self.arm is None or not self._bounds_applied:
             return
-        if not self._torque_enabled:
+        if not self._torque_enabled and not self._torque_unknown:
+            try:
+                positions = self.arm.read_positions_rad()
+                lo, hi = self._bounds
+                if any(positions.get(sid) is None or not lo <= positions[sid] <= hi for sid in self.arm.ids):
+                    raise ValueError('当前位置未知或超出滑块范围，请重新检查')
+            except Exception as error:
+                self._status.set(f'使能前复核失败：{error}')
+                return
+            self.current_positions = positions
+            self._apply_positions()
             try:
                 self.arm.enable_torque()
             except Exception as error:
+                details = f'使能扭矩失败：{error}'
                 try:
                     self.arm.disable_torque()
-                except Exception:
-                    pass
-                self._status.set(f'使能扭矩失败：{error}')
-                messagebox.showerror('使能失败', str(error), parent=self)
+                except Exception as cleanup:
+                    self._torque_unknown = True
+                    details += f'；回滚失败，扭矩状态未知，请重试关闭：{cleanup}'
+                self._update_controls()
+                self._status.set(details)
+                messagebox.showerror('使能失败', details, parent=self)
                 return
             self._torque_enabled = True
             self._update_controls()
-            self._status.set('扭矩已使能；拖动滑块控制对应舵机。')
+            self._status.set('已发送扭矩使能指令；拖动滑块控制对应舵机。')
             return
 
         self._cancel_pending_writes()
+        self._torque_enabled = False
         try:
             self.arm.disable_torque()
         except Exception as error:
-            self._status.set(f'关闭扭矩失败：{error}')
-            messagebox.showerror('关闭扭矩失败', str(error), parent=self)
-        finally:
-            self._torque_enabled = False
+            self._torque_unknown = True
             self._update_controls()
+            self._status.set(f'关闭扭矩失败，状态未知，请重试：{error}')
+            messagebox.showerror('关闭扭矩失败', str(error), parent=self)
+            return
+        self._torque_unknown = False
+        self._update_controls()
+        self._status.set('已发送关闭扭矩指令。')
 
     def _on_slider(self, servo_id: int, raw_value: str):
         angle = float(raw_value)
@@ -274,10 +298,17 @@ class ServoSliderTest(tk.Tk):
     def _disconnect(self):
         self._cancel_pending_writes()
         errors = []
-        if self._torque_enabled and self.arm is not None:
+        if (self._torque_enabled or self._torque_unknown) and self.arm is not None:
             try:
                 self.arm.disable_torque()
             except Exception as error:
+                self._torque_enabled = False
+                self._torque_unknown = True
+                self._update_controls()
+                self._status.set(f'关闭扭矩失败，状态未知，请重试：{error}')
+                if not messagebox.askyesno('关闭扭矩失败', f'{error}。扭矩状态未知，仍要关闭串口吗？',
+                                           default='no', parent=self):
+                    return
                 errors.append(f'关闭扭矩失败：{error}')
         if self.bus is not None:
             try:
@@ -286,7 +317,7 @@ class ServoSliderTest(tk.Tk):
                 errors.append(f'关闭串口失败：{error}')
         self.bus = self.arm = None
         self._connected = False
-        self._torque_enabled = False
+        self._torque_enabled = self._torque_unknown = False
         self._bounds_applied = False
         self.current_positions.clear()
         self._connect_button.configure(state='normal')
@@ -302,7 +333,8 @@ class ServoSliderTest(tk.Tk):
 
     def _on_close(self):
         self._disconnect()
-        self.destroy()
+        if not self._connected:
+            self.destroy()
 
 
 if __name__ == '__main__':

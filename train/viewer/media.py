@@ -1,4 +1,5 @@
 """Read MP4 headers when opening a catalog. Index and decode only requested videos."""
+from collections import OrderedDict
 from io import BytesIO
 from threading import Lock
 
@@ -6,8 +7,31 @@ import av
 from PIL import Image
 
 
+class DecoderCache:
+    """Limit decoders retained between requests for one catalog, not concurrent requests."""
+
+    def __init__(self, capacity=8):
+        self.capacity = capacity
+        self.lock = Lock()
+        self.recent = OrderedDict()
+
+    def used(self, video):
+        # Called after releasing the video's lock. An eviction may have to wait
+        # for another request, so never evict while holding the cache lock.
+        with self.lock:
+            if video.container is None:
+                return
+            self.recent[video] = None
+            self.recent.move_to_end(video)
+            if len(self.recent) <= self.capacity:
+                return
+            oldest, _ = self.recent.popitem(last=False)
+        oldest.close()
+
+
 class Video:
-    def __init__(self, path, *, fps=None):
+    def __init__(self, path, *, fps=None, cache=None):
+        self.cache = cache
         self.path = path
         self.lock = Lock()
         self.container = None
@@ -59,6 +83,13 @@ class Video:
             raise ValueError("视频帧损坏、尺寸或时间戳异常")
 
     def preview(self, index):
+        try:
+            return self._preview(index)
+        finally:
+            if self.cache is not None:
+                self.cache.used(self)
+
+    def _preview(self, index):
         with self.lock:
             if not 0 <= index < self.count:
                 raise ValueError("视频帧索引越界")
@@ -110,11 +141,12 @@ class Video:
         with self.lock:
             if self.container:
                 self.container.close()
-                self.container = None
+                self.container = self.stream = self.iterator = self.image = None
                 self.index = -1
 
 
 def inspect_videos(clips, shared=None):
+    cache = DecoderCache()
     videos = dict(shared or {})
     for clip in clips:
         if not clip.series:
@@ -122,7 +154,7 @@ def inspect_videos(clips, shared=None):
         for (kind, camera), (path, indices) in clip.media.items():
             if path not in videos:
                 try:
-                    videos[path] = Video(path, fps=clip.series["fps"] if kind == "lr" else None)
+                    videos[path] = Video(path, fps=clip.series["fps"] if kind == "lr" else None, cache=cache)
                 except (ValueError, OSError, IndexError, av.FFmpegError) as exc:
                     videos[path] = str(exc)
             video = videos[path]

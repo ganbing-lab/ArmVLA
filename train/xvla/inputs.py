@@ -4,25 +4,39 @@ import json
 import torch
 
 from train.convert.mapping import read_mapping
-from train.convert.raw import STATE, image_key
+from train.convert.raw import image_key
 from train.convert.validate import check_local_shards, require
+from train.observations import STATE, vector_columns
 
 
-def open_export(root, cameras):
+def open_export(root, cameras, *, mapping=None):
     info = json.loads((root / "meta/info.json").read_text(encoding="utf-8"))
     require(info["codebase_version"] == "v3.0", "需要 LeRobot v3.0 数据集")
     features = info["features"]
     state = features[STATE]
     require(state["shape"] == [7] and state["dtype"] == "float32", "需要原始单臂七维状态")
-    require(len(set(cameras)) == 2, "全局和腕部相机不能相同")
+    require(len(cameras) == len(set(cameras)) == 2, "需要两路不同的全局和腕部相机")
     for name in cameras:
         key = image_key(name)
         feature = features.get(key, {})
         require(feature.get("dtype") == "video" and feature["shape"][-1] == 3
                 and not feature.get("info", {}).get("is_depth_map"), f"缺少 RGB 视频 {key}")
 
-    mapping = read_mapping(root)
-    reader = check_local_shards(root, mapping["episodes"], None)
+    if mapping is None:
+        mapping = read_mapping(root)
+    units = mapping.get("telemetry_units")
+    # Pre-telemetry exports remain usable for the compute benchmark only.
+    if "telemetry_units" not in mapping and all("test_only" not in r for r in mapping["episodes"]):
+        units = {}
+    stats = json.loads((root / "meta/stats.json").read_text(encoding="utf-8"))
+    columns = vector_columns(units, features, stats)
+    require(mapping["fps"] == info["fps"] and mapping["joint_names"] == state["names"],
+            "来源映射的帧率或关节顺序不匹配")
+    for key in columns.values():
+        spec = features[key]
+        require(spec["shape"] == [7] and spec["dtype"] == "float32" and spec["names"] == state["names"],
+                f"{key} 需要同序七维 float32")
+    reader = check_local_shards(root, mapping["episodes"], None, units)
     require(0 < len(reader) == info["total_frames"] == mapping["total_frames"], "数据集帧数不符")
     return reader, info
 

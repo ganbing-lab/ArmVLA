@@ -1,1 +1,1 @@
-"""Read-only X-VLA benchmarks. No robot or camera connection."""
+"""Offline X-VLA benchmarking, single-arm fine-tuning and evaluation."""

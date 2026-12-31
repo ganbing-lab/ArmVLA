@@ -10,12 +10,16 @@ from train.convert.mapping import read_mapping
 
 ROOT = Path(__file__).resolve().parents[2]
 CODE = [
-    "docs/xvla-training.md", "train/__init__.py", "collect/timestamps.py",
-    "collect/camera_schema.py", "collect/services/__init__.py", "collect/services/validation.py",
+    "docs/xvla-training.md", "train/__init__.py", "train/observations.py",
+    "collect/timestamps.py", "collect/telemetry.py", "collect/camera_schema.py",
+    "collect/services/__init__.py", "collect/services/session.py", "collect/services/validation.py",
+    "train/viewer/__init__.py", "train/viewer/data.py",
+    *("train/evaluation/" + name + ".py" for name in (
+        "__init__", "__main__", "data", "metrics", "policies", "report")),
     *("train/convert/" + name + ".py" for name in (
         "__init__", "align", "codecs", "mapping", "publish", "raw", "streaming", "to_lerobot", "validate")),
     *("train/xvla/" + name for name in (
-        "__init__.py", "fit.py", "inputs.py", "windows.py", "requirements.txt",
+        "__init__.py", "__main__.py", "benchmark.py", "fit.py", "inputs.py", "windows.py", "requirements.txt",
         "setup.sh", "run.sh", "train.sh", "resume.sh", "evaluate.sh")),
 ]
 ASSETS = {

@@ -3,11 +3,12 @@ import argparse
 import json
 import os
 import re
+import sys
 import tempfile
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from urllib.parse import urlsplit
 from uuid import uuid4
 import webbrowser
@@ -40,13 +41,19 @@ class Labels:
             require(all(r["outcome"] in OUTCOMES for r in self.records.values()), "标注值无效")
 
     def get(self, clip):
-        return self.records.get(clip.source, {"outcome": clip.outcome, "updated": None})
+        record = self.records.get(clip.source)
+        if (record and record.get("recording_id") == clip.recording_id
+                and record.get("task") == clip.task):
+            return record
+        return {"outcome": clip.outcome, "updated": None}
 
     def save(self, clip, outcome, previous):
         require(outcome in OUTCOMES and clip.series, "无法标注此轨迹")
         with self.lock:
             require(previous == self.get(clip)["updated"], "标注已更改，请刷新后再试")
             record = dict(outcome=outcome, updated=datetime.now(timezone.utc).isoformat(), task=clip.task)
+            if clip.recording_id is not None:
+                record["recording_id"] = clip.recording_id
             updated = {**self.records, clip.source: record}
             require((read(self.path) if self.path.exists() else None) == self.previous,
                     "标注文件已在外部修改，请重启查看器")
@@ -94,7 +101,8 @@ class Viewer(ThreadingHTTPServer):
         self.labels = Labels(labels, self.raw)
         self.library = Catalog(self.raw)
         self.active = self.library
-        self.jobs = Jobs(self.raw, exports, dataset or legacy, self.activate)
+        self.report = None
+        self.jobs = Jobs(self.raw, exports, dataset or legacy, self.activate, self.analyze)
         if dataset:
             self.activate(dataset)
         elif auto:
@@ -106,6 +114,15 @@ class Viewer(ThreadingHTTPServer):
                     print(f"跳过无法对照的数据集 {path} · {exc}", flush=True)
         super().__init__(("127.0.0.1", port), Handler)
         self.host = f"127.0.0.1:{self.server_port}"
+
+    def analyze(self, output, full):
+        from train.analytics.__main__ import build
+
+        labels = self.labels.path
+        build(self.raw, output, labels=labels if labels.is_file() else None,
+              full_video=full, dataset=self.active.path)
+        # Serve only the completed report for this job. No paths come from the browser.
+        self.report = (self.jobs.snapshot()["id"], (output / "index.html").read_bytes())
 
     def activate(self, path, strict=False):
         view = Catalog(self.raw, path, self.library.videos) if path else self.library
@@ -155,16 +172,22 @@ class Handler(BaseHTTPRequestHandler):
         except ConnectionError:
             self.close_connection = True
 
-    def send_data(self, data, kind="application/json", status=200):
+    def send_data(self, data, kind="application/json", status=200, *, report=False):
         if kind == "application/json":
             data = json.dumps(data, allow_nan=False, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", kind if kind.startswith("image/") else kind + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy",
-                         "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; "
-                         "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        if report:
+            # The self-contained offline report has inline JS. Give it an opaque origin and no network.
+            self.send_header("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; "
+                             "style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                             "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        else:
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; "
+                             "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
         try:
             self.end_headers()
@@ -186,6 +209,9 @@ class Handler(BaseHTTPRequestHandler):
             if key == "api/catalog":
                 return self.send_data(dict(instance=view.instance, name=view.name, paired=bool(view.path),
                                            labels=str(s.labels.path), clips=s.summaries(view)))
+            report = s.report
+            if report and key == "api/report/" + report[0]:
+                return self.send_data(report[1], "text/html", report=True)
             if key == "api/job":
                 return self.send_data(s.jobs.snapshot())
             require(key.startswith(f"api/{view.instance}/"), "服务或数据集已更新，请刷新页面")
@@ -245,6 +271,7 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--labels", type=Path, default=Path("output/annotations.json"))
     parser.add_argument("--no-open", action="store_true")
+    parser.add_argument("--managed", action="store_true", help="stop on parent stdin EOF")
     args = parser.parse_args()
     with Viewer(args.port, args.raw, args.dataset, args.labels, args.exports, args.auto) as server:
         url = "http://" + server.host + "/"
@@ -252,6 +279,14 @@ def main():
         if not args.no_open:
             webbrowser.open(url)
         try:
+            if args.managed:
+                def watch_parent():
+                    try:
+                        sys.stdin.read()
+                    finally:
+                        server.shutdown()
+
+                Thread(target=watch_parent, daemon=True).start()
             server.serve_forever()
         except KeyboardInterrupt:
             pass

@@ -1,4 +1,4 @@
-"""GUI callback regressions without creating windows or opening hardware."""
+"""GUI regressions without showing windows or opening hardware."""
 
 import unittest
 import time
@@ -43,6 +43,10 @@ class TestCameraDeviceSelection(unittest.TestCase):
         self.app._btn_record = Mock()
         self.app._preview_labels = {'chest': Mock(), 'wrist': Mock()}
         self.app._preview_images = {'chest': None, 'wrist': None}
+        for label in self.app._preview_labels.values():
+            label.winfo_ismapped.return_value = True
+            label.winfo_width.return_value = 400
+            label.winfo_height.return_value = 300
         self.app._set_status = Mock()
 
     @patch('collect.ui.app.cameras_from_config')
@@ -226,6 +230,52 @@ class TestCameraDeviceSelection(unittest.TestCase):
         self.app._preview_labels['wrist'].config.assert_called_once_with(
             image='wrist-photo', text='',
         )
+
+    @patch('collect.ui.app.cv2.resize')
+    @patch('collect.ui.app.cv2.cvtColor')
+    @patch('collect.ui.app.ImageTk.PhotoImage')
+    @patch('collect.ui.app.Image.fromarray')
+    def test_previews_fit_narrow_and_short_cells(self, _image, _photo, _color, resize):
+        self.app._cameras = Mock()
+        self.app._cameras.devices = {name: Mock() for name in ('chest', 'wrist')}
+        self.app._preview_labels['chest'].winfo_width.return_value = 224
+        self.app._preview_labels['wrist'].winfo_height.return_value = 150
+        for cam, shape in zip(self.app._cameras.devices.values(), [(720, 1280, 3), (480, 640, 3)]):
+            cam.grab.return_value = Mock(image=Mock(shape=shape), timestamp=time.perf_counter())
+        self.app._update_preview()
+        self.assertEqual([c.args[1] for c in resize.call_args_list], [(224, 126), (200, 150)])
+        self.app._preview_labels['wrist'].winfo_ismapped.return_value = False
+        self.app._update_preview()
+        self.app._cameras.devices['wrist'].grab.assert_called_once()
+        self.assertEqual(self.app._cameras.devices['chest'].grab.call_count, 2)
+
+
+class TestCameraPages(unittest.TestCase):
+    def test_device_controls_and_previews_change_pages_together(self):
+        import tkinter as tk
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            if 'display' in str(error).lower():
+                self.skipTest(str(error))
+            raise
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        app = object.__new__(App)
+        app._camera_tabs = []
+        names = [f'camera_{i}' for i in range(9)]
+        for _ in range(2):
+            pages = list(app._camera_pages(tk.Frame(root), names))
+            self.assertEqual([group for _, group in pages], [names[:4], names[4:8], names[8:]])
+        settings, previews = app._camera_tabs
+        root.update()
+        settings.select(2)
+        root.update()
+        self.assertEqual(previews.index('current'), 2)
+        previews.select(1)
+        root.update()
+        self.assertEqual(settings.index('current'), 1)
 
 
 class TestConnectionCleanup(unittest.TestCase):
@@ -532,7 +582,57 @@ class TestConnectionCleanup(unittest.TestCase):
         self.assertFalse((ep / 'meta.json').exists())
 
 
+class TestLiveReadout(unittest.TestCase):
+    def test_same_cycle_telemetry_and_disconnected_state(self):
+        from collect.tests.test_mirror import make_mirror
+        for feedback in (True, False):
+            app = object.__new__(App)
+            app._mirror, _, _ = make_mirror(read_feedback=feedback)
+            app._connected = app._mirroring = True
+            app._joint_vars = [[Mock() for _ in range(4 if feedback else 1)] for _ in range(2)]
+            app._mirror._tick()
+            app._update_joints()
+            values = [v.set.call_args.args[0] for v in app._joint_vars[1]]
+            self.assertEqual(values, ['+0.200', '+2.000', '+6.5', '-5.0'] if feedback else ['+0.000'])
+            app._connected = False
+            app._update_joints()
+            for row in app._joint_vars:
+                for v in row:
+                    v.set.assert_called_with('-')
+
+
 class TestDatasetSelection(unittest.TestCase):
+    @patch('collect.ui.dataset_viewer.list_episodes', return_value=['demo'])
+    @patch('collect.ui.dataset_viewer.load_meta', return_value={'task': 'demo'})
+    def test_signal_selection_keeps_episode_and_edits(self, _load, _list):
+        import tkinter as tk
+
+        try:
+            viewer = DatasetViewer()
+        except tk.TclError as error:
+            if 'display' in str(error).lower():
+                self.skipTest(str(error))
+            raise
+        self.addCleanup(viewer.destroy)
+        viewer.withdraw()
+        viewer._listbox.selection_set(0)
+        with patch('collect.ui.dataset_viewer.threading.Thread'), patch.object(viewer._video_preview, 'load_episode'):
+            viewer._on_select()
+        viewer._notes_var.set('unsaved')
+        viewer._curves = {name: {'timestamp': [0, 1], 'j1': [i, i]}
+                          for i, name in enumerate(('position', 'velocity', 'current', 'load'))}
+        signal = viewer._signal
+        signal.configure(values=list(viewer._curves), state='readonly')
+        for i in (1, 2, 3, 0):
+            signal.current(i)
+            # A real dropdown selection also selects the entry text, claiming Tk PRIMARY.
+            signal.selection_range(0, 'end')
+            signal.event_generate('<<ComboboxSelected>>')
+            viewer.update()
+            self.assertEqual(viewer._listbox.curselection(), (0,))
+            self.assertEqual(viewer._notes_var.get(), 'unsaved')
+            self.assertEqual(viewer._plot._data['j1'], [i, i])
+
     @patch('collect.ui.dataset_viewer.save_meta')
     @patch('collect.ui.dataset_viewer.load_meta')
     def test_bad_selection_clears_previous_meta_and_blocks_save(self, load, save):
@@ -543,7 +643,7 @@ class TestDatasetSelection(unittest.TestCase):
         viewer._listbox.curselection.return_value = (0,)
         viewer._cur_ep_dir = viewer._cur_meta = None
         viewer._meta_readonly_vars = {'date': Mock()}
-        for attribute in ('_task_var', '_lang_var', '_notes_var', '_plot', '_video_preview',
+        for attribute in ('_task_var', '_lang_var', '_notes_var', '_plot', '_signal', '_video_preview',
                           '_save_button', '_status_var'):
             setattr(viewer, attribute, Mock())
         load.side_effect = [{'task': 'previous task'}, ValueError('bad metadata')]

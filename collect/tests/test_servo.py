@@ -55,6 +55,16 @@ def response(servo_id, position):
     return bytes(body + [FeetechBus._checksum(body)])
 
 
+def feedback_response(sid, position, speed, load, current, status=0):
+    body = bytearray([0xff, 0xff, sid, 17, status])
+    for word in (position, speed, load):
+        body.extend(word.to_bytes(2, 'little'))
+    body.extend([120, 36, 0, 0, 1, 0xaa, 0xbb])
+    body.extend(current.to_bytes(2, 'little'))
+    body.append(FeetechBus._checksum(body))
+    return bytes(body)
+
+
 class TestChecksum(unittest.TestCase):
     def test_write_byte_packet(self):
         bus = make_bus()
@@ -90,6 +100,34 @@ class TestSyncRead(unittest.TestCase):
         bus.ser.write = Mock(return_value=1)
         with self.assertRaisesRegex(OSError, '未完整写入'):
             bus.sync_write_positions({1: 1000})
+
+    def test_feedback_is_one_read_in_arm_order_with_signed_units(self):
+        first = feedback_response(1, 2200, 0x8100, 0x0400 | 350, 0x8003)
+        second = feedback_response(2, 1900, 128, 10, 300)
+        bad = bytearray(first)
+        bad[-1] ^= 1
+        bus = make_bus([response(1, 999) + bad + second[:7], second[7:] + first])
+        bus._simulation = Mock()
+        cal = ServoCalibration({
+            1: dict(zero_pos=2000, range_enc=1024, range_rad=2),
+            2: dict(zero_pos=2000, range_enc=1024, range_rad=4, reverse=True),
+        })
+        arm = ArmServos(bus, [1, 2], cal)
+        angles, telemetry = arm.read_feedback()
+        self.assertEqual(len(bus.ser.written), 1)
+        self.assertEqual(bus.ser.written[0][:-1], bytes([255, 255, 254, 6, 130, 56, 15, 1, 2]))
+        self.assertEqual(angles, [400/1024, 400/1024])
+        self.assertEqual(telemetry, ((-0.5, -19.5, -35), (-0.5, 1950, 1)))
+        self.assertEqual(arm.last_positions_enc, {1: 2200, 2: 1900})
+        bus._simulation.observe.assert_called_once_with(arm.last_positions_enc)
+
+    def test_feedback_rejects_status_short_and_missing_replies(self):
+        bus = make_bus([feedback_response(1, 2000, 1, 2, 3, status=0x20)
+                        + response(2, 2000) + feedback_response(3, 2000, 1, 2, 3)[:-1]])
+        arm = ArmServos(bus, [1, 2, 3], Mock())
+        self.assertIsNone(arm.read_feedback(timeout=0.01))
+        self.assertIn('ID 1 状态 0x20', arm.last_read_issue)
+        self.assertEqual(arm.last_positions_enc, {1: None, 2: None, 3: None})
 
     def test_parses_two_replies(self):
         bus = make_bus([response(1, 2048) + response(2, 1000)])

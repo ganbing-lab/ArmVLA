@@ -16,6 +16,42 @@ states:
             start: 6
             end: 7          # gripper，1维
 
+  - observation.state.arm.velocity:
+      origin_keys:
+        - observation.velocity:
+            start: 0
+            end: 6
+
+  - observation.state.effector.velocity:
+      origin_keys:
+        - observation.velocity:
+            start: 6
+            end: 7
+
+  - observation.state.arm.current:
+      origin_keys:
+        - observation.current:
+            start: 0
+            end: 6
+
+  - observation.state.effector.current:
+      origin_keys:
+        - observation.current:
+            start: 6
+            end: 7
+
+  - observation.state.arm.load:
+      origin_keys:
+        - observation.load:
+            start: 0
+            end: 6
+
+  - observation.state.effector.load:
+      origin_keys:
+        - observation.load:
+            start: 6
+            end: 7
+
 actions:
   - action.arm.position:
       origin_keys:

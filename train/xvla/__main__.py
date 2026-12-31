@@ -94,7 +94,7 @@ def run(args):
                   start=args.start, warmup=args.warmup, iterations=args.iterations,
                   action_mode=config.action_mode, chunk_size=config.chunk_size,
                   action_dim=config.action_feature.shape[0], denoising_steps=config.num_denoising_steps,
-                  output_space="raw model output only; not ORCA joint commands",
+                  output_space="raw ee6d model output for benchmarking only",
                   torch=torch.__version__, lerobot=version("lerobot"), transformers=version("transformers"),
                   device=args.device, dtype=args.dtype,
                   gpu=torch.cuda.get_device_name() if cuda else None,

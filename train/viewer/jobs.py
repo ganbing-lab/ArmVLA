@@ -14,6 +14,8 @@ from uuid import uuid4
 
 from train.convert.mapping import MAPPING, has_dataset, legacy_mapping
 from train.convert.publish import publish
+from collect.telemetry import SIGNALS
+from train.observations import selected_units
 from . import PROGRESS_PREFIX
 from .data import require
 
@@ -62,11 +64,12 @@ def datasets(root):
 
 
 class Jobs:
-    def __init__(self, raw, root, explicit, activate):
+    def __init__(self, raw, root, explicit, activate, analyze):
         self.raw = raw
         self.root = root
         self.explicit = explicit
         self.activate = activate
+        self.analyze = analyze
         self.lock = Lock()
         self.state = dict(status="idle", log=[])
         self.thread = None
@@ -89,9 +92,13 @@ class Jobs:
 
     def start(self, body, sources):
         action = body["action"]
-        require(action in ("convert", "open", "validate"), "未知操作")
+        require(action in ("convert", "open", "validate", "analysis"), "未知操作")
         params = dict(action=action, raw=str(self.raw))
-        if action == "convert":
+        if action == "analysis":
+            require(type(body.get("full", False)) is bool, "逐帧选项无效")
+            path = ROOT / "output" / ("analytics-" + uuid4().hex)
+            params["full"] = body.get("full", False)
+        elif action == "convert":
             path = target(self.root, body.get("group", ""), body["name"])
             fps, ids = body["fps"], body["sources"]
             require(type(fps) is int and fps in (10, 20, 30), "请选择 10、20 或 30 Hz")
@@ -102,7 +109,7 @@ class Jobs:
                         f"轨迹不存在或质检异常 · {name}")
                 if body.get("successOnly"):
                     require(sources[name]["label"]["outcome"] == "success", f"成功标注已变化 · {name}")
-            params.update(fps=fps, sources=ids)
+            params.update(fps=fps, sources=ids, telemetry=list(selected_units(body.get("telemetry", SIGNALS))))
         else:
             key = body["key"]
             if key == "" and action == "open":
@@ -110,7 +117,7 @@ class Jobs:
             else:
                 path = self.choices().get(key)
                 require(path is not None, "未找到该数据集")
-        setup = action != "open" and needs_setup()
+        setup = action in ("convert", "validate") and needs_setup()
         require(not setup or body.get("setup") is True, "请先确认安装独立转换环境")
         with self.lock:
             require(self.state["status"] != "running", "已有任务在运行")
@@ -118,7 +125,12 @@ class Jobs:
             self.state = dict(id=uuid4().hex, status="running", stage="准备", log=[], mode="",
                               action=action, path=str(path or self.raw), done=0, total=0)
             self.thread = Thread(target=self.run, args=(params, path, setup), daemon=False)
-            self.thread.start()
+            try:
+                self.thread.start()
+            except RuntimeError as exc:
+                self.thread = None
+                self.state.update(status="failed", stage="失败", log=[str(exc)])
+                raise ValueError(f"无法启动任务线程 · {exc}") from exc
             return self.state.copy()
 
     def update(self, stage, message="", done=0, total=0, mode=""):
@@ -201,13 +213,17 @@ class Jobs:
                 self.update("载入", f"已发布 · {path}")
             elif params["action"] == "validate":
                 self.command(worker, dict(params, dataset=str(path)))
-            self.update("载入", "正在载入轨迹和视频信息")
-            self.activate(path)
+            if params["action"] == "analysis":
+                self.update("分析", "正在检查 RAW 轨迹与标注")
+                self.analyze(path, params["full"])
+            else:
+                self.update("载入", "正在载入轨迹和视频信息")
+                self.activate(path)
         except Exception as exc:
             self.update("失败", f"{type(exc).__name__} · {exc}")
             status = "failed"
         else:
-            self.update("完成", "已载入数据集")
+            self.update("完成", "已生成分析报告" if params["action"] == "analysis" else "已载入数据集")
             status = "done"
         with self.lock:
             self.state["status"] = status

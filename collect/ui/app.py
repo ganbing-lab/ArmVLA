@@ -3,7 +3,7 @@
 
 布局：
   左栏  -- 系统状态 + 连接控制
-  中栏  -- 实时关节角度显示
+  中栏  -- 实时关节位置、速度、电流、负载
   右栏  -- 相机预览（按配置顺序排列）
   底栏  -- 语言指令输入 + 录制按钮 + episode 列表
 
@@ -35,6 +35,7 @@ except ImportError:
 from collect.services.session import RecordingJob, release_devices
 from collect.config import CONFIG_PATH, load_config, resolve_dataset_dir
 from collect.ui.serial_port import port_selector
+from collect.timestamps import joint_names
 from collect.core.servo import load_from_config
 from collect.core.mirror import MirrorController
 from collect.core.camera import cameras_from_config
@@ -59,18 +60,25 @@ class App(tk.Tk):
     def _camera_label(name):
         return {'chest': '胸口', 'wrist': '腕部'}.get(name, str(name))
 
-    @staticmethod
-    def _camera_pages(parent, names):
+    def _camera_pages(self, parent, names):
         """Keep controls and views accessible on a laptop as more devices are added."""
         if len(names) <= 4:
             yield parent, names
             return
         tabs = ttk.Notebook(parent)
+        self._camera_tabs.append(tabs)
+        tabs.bind('<<NotebookTabChanged>>', self._sync_camera_page)
         tabs.pack(fill='both', expand=True)
         for start in range(0, len(names), 4):
             page = tk.Frame(tabs, bg='#1e1e1e')
             tabs.add(page, text=f'{start+1}–{min(start+4, len(names))}')
             yield page, names[start:start+4]
+
+    def _sync_camera_page(self, event):
+        index = event.widget.index('current')
+        for tabs in self._camera_tabs:
+            if tabs is not event.widget and tabs.index('current') != index:
+                tabs.select(index)
 
     def __init__(self):
         super().__init__()
@@ -106,8 +114,9 @@ class App(tk.Tk):
         self._language    = tk.StringVar()
         self._task        = tk.StringVar(value='pick_place')
 
-        self._joint_vars  = [tk.StringVar(value='-') for _ in range(7)]
-        self._joint_names = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6', '夹爪']
+        self._joint_names = joint_names(self.cfg)
+        self._joint_vars = []
+        self._camera_tabs = []
 
         self._build_ui()
         self.protocol('WM_DELETE_WINDOW', self._on_close)
@@ -123,20 +132,30 @@ class App(tk.Tk):
         topbar.pack(fill='x', side='top')
         self._status_label = tk.Label(topbar, textvariable=self._status_msg,
                  bg='#2d2d2d', fg='#aaaaaa', font=('Consolas', 10))
-        self._status_label.pack(side='left', padx=12)
         tk.Label(topbar, textvariable=self._rec_state,
                  bg='#2d2d2d', fg='#ff5555', font=('Consolas', 10, 'bold')).pack(side='right', padx=12)
 
-        # --- 主体三栏 ---
+        self._status_label.pack(side='left', padx=12)
+
+        # Reserve space for recording controls before allocating the resizable previews.
+        bar = self._build_bottom_bar()
         body = tk.Frame(self, bg='#1e1e1e')
         body.pack(fill='both', expand=True, padx=8, pady=8)
-
-        self._build_left_panel(body)
-        self._build_center_panel(body)
+        left = self._build_left_panel(body)
+        center = self._build_center_panel(body)
         self._build_right_panel(body)
 
-        # --- 底部控制栏 ---
-        self._build_bottom_bar()
+        self.update_idletasks()
+        controls_h = max(left.winfo_reqheight(), center.winfo_reqheight())
+        controls_w = left.winfo_reqwidth() + center.winfo_reqwidth()
+        columns = min(2, len(self._preview_labels))
+        # Budget for panel borders and spacing, plus half a preview per column.
+        self.minsize(max(bar.winfo_reqwidth(), controls_w + 56 + columns * (self.PREVIEW_W // 2)),
+                     topbar.winfo_reqheight() + controls_h + bar.winfo_reqheight() + 16)
+        # Leave room for window borders, title bar and taskbar on smaller screens.
+        width = min(self.winfo_reqwidth(), self.winfo_screenwidth() - 32)
+        height = min(self.winfo_reqheight(), self.winfo_screenheight() - 96)
+        self.geometry(f'{width}x{height}')
 
     def _build_left_panel(self, parent):
         frm = tk.LabelFrame(parent, text=' 连接 ', bg='#1e1e1e', fg='#cccccc',
@@ -220,21 +239,30 @@ class App(tk.Tk):
             command=self._on_toggle_camera
         )
         self._btn_camera.grid(row=7, column=0, columnspan=2, padx=8, pady=4)
+        return frm
 
     def _build_center_panel(self, parent):
-        source = '执行臂实际' if self.cfg['recording'].get('read_executor_feedback', True) else '指令目标'
-        frm = tk.LabelFrame(parent, text=f' 关节角度（{source}，rad） ', bg='#1e1e1e',
-                            fg='#cccccc', font=('Consolas', 10), bd=1, relief='solid')
+        feedback = self.cfg['recording'].get('read_executor_feedback', True)
+        title = ' 执行臂实测 ' if feedback else ' 指令目标（调试） '
+        frm = tk.LabelFrame(parent, text=title, bg='#1e1e1e', fg='#cccccc',
+                            font=('Consolas', 10), bd=1, relief='solid')
         frm.pack(side='left', fill='y', padx=(0, 6))
+        columns = ['位置\nrad']
+        if feedback:
+            columns.extend(['角速度\nrad/s', '电流\nmA', '负载\n%'])
+        for col, text in enumerate(columns, 1):
+            tk.Label(frm, text=text, bg='#1e1e1e', fg='#bbbbbb',
+                     font=('Consolas', 9)).grid(row=0, column=col, pady=4)
+        for i, name in enumerate(self._joint_names, 1):
+            tk.Label(frm, text='夹爪' if name == 'gripper' else name, bg='#1e1e1e', fg='#cccccc',
+                     font=('Consolas', 10)).grid(row=i, column=0, padx=5)
+            row = [tk.StringVar(value='-') for _ in columns]
+            self._joint_vars.append(row)
+            for col, var in enumerate(row, 1):
+                tk.Label(frm, textvariable=var, bg='#2d2d2d', fg='#70e3ca', width=9, anchor='e',
+                         font=('Consolas', 10, 'bold')).grid(row=i, column=col, padx=2, pady=4)
 
-        for i, name in enumerate(self._joint_names):
-            tk.Label(frm, text=name, bg='#1e1e1e', fg='#888888',
-                     font=('Consolas', 10), width=5, anchor='e').grid(
-                         row=i, column=0, padx=(12, 4), pady=5)
-            tk.Label(frm, textvariable=self._joint_vars[i],
-                     bg='#2d2d2d', fg='#55ff55',
-                     font=('Consolas', 12, 'bold'), width=10,
-                     relief='flat', padx=6).grid(row=i, column=1, padx=(0, 12), pady=5)
+        return frm
 
     def _build_right_panel(self, parent):
         frm = tk.LabelFrame(parent, text=' 相机预览 ', bg='#1e1e1e',
@@ -260,6 +288,8 @@ class App(tk.Tk):
                 title = tk.Label(cell, text=self._camera_label(name), bg='#1e1e1e', fg='#cccccc',
                                  font=('Consolas', 10, 'bold'), wraplength=self.PREVIEW_W)
                 title.pack(pady=(0, 4))
+                cell.bind('<Configure>', lambda e, heading=title:
+                          heading.config(wraplength=max(1, e.width - 4)))
                 self._resolution_labels[name] = title
                 preview = tk.Frame(cell, width=self.PREVIEW_W, height=self.PREVIEW_H)
                 preview.pack(fill='both', expand=True)
@@ -320,6 +350,7 @@ class App(tk.Tk):
             relief='flat', selectbackground='#3a7bd5'
         )
         self._episode_list.pack(side='right', padx=(0, 12))
+        return bar
 
     # ------------------------------------------------------------------
     # 事件处理
@@ -378,8 +409,9 @@ class App(tk.Tk):
             self._mirroring = False
             self._sync_mode_controls()
             return [str(exc)]
-        for var in self.__dict__.get('_joint_vars', []):
-            var.set('-')
+        for row in self.__dict__.get('_joint_vars', []):
+            for var in row:
+                var.set('-')
         self._mirror = self._executor = self._controller = self._bus = self._mirror_map = None
         self._connected = False
         self._mirroring = False
@@ -789,25 +821,20 @@ class App(tk.Tk):
         self.after(self.UPDATE_MS, self._tick)
 
     def _update_joints(self):
-        if not self._connected or not self._mirroring or self._mirror is None:
-            for var in self._joint_vars:
-                var.set('-')
-            return
-        sample = self._mirror.last_sample
-        angles = sample[1] if sample is not None else None
-        if angles:
-            for i, v in enumerate(angles):
-                self._joint_vars[i].set(f'{v:+.3f}')
-        else:
-            for var in self._joint_vars:
-                var.set('-')
+        sample = self._mirror.last_readout if self._connected and self._mirroring and self._mirror else ()
+        for i, row in enumerate(self._joint_vars):
+            for col, var in enumerate(row):
+                digits = 3 if col < 2 else 1
+                var.set(f'{sample[i][col]:+.{digits}f}' if sample else '-')
 
     def _update_preview(self):
         if not _HAS_PIL or self._cameras is None:
             return
         for name, camera in self._cameras.devices.items():
-            frame = camera.grab()
             label = self._preview_labels[name]
+            if not label.winfo_ismapped():  # Camera capture and recording run independently.
+                continue
+            frame = camera.grab()
             if frame is not None and time.perf_counter() - frame.timestamp > 0.5:
                 label.config(image='', text=f'{self._camera_label(name)}画面过期')
                 self._preview_images[name] = None
@@ -818,7 +845,9 @@ class App(tk.Tk):
                     self._preview_images[name] = None
                 continue
             h, w = frame.image.shape[:2]
-            scale = min(self.PREVIEW_W / w, self.PREVIEW_H / h)
+            width = min(self.PREVIEW_W, label.winfo_width())
+            height = min(self.PREVIEW_H, label.winfo_height())
+            scale = min(width / w, height / h)
             img = cv2.resize(frame.image, (max(1, round(w * scale)), max(1, round(h * scale))))
             img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
             photo = ImageTk.PhotoImage(Image.fromarray(img))

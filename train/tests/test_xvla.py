@@ -14,7 +14,8 @@ if HAS_DATASET:
     import torch
     from lerobot.configs import NormalizationMode
 
-    from train.tests.test_conversion import fixture
+    from train.tests.test_conversion import fixture, save
+    from train.convert.raw import read_json
     from train.convert.to_lerobot import convert
     from train.xvla.benchmark import measure, save_report
     from train.xvla.inputs import input_layout, observation, open_export
@@ -69,6 +70,28 @@ class TestXVLA(unittest.TestCase):
             self.assertEqual(dual["observation.state"].shape, (14,))
             self.assertTrue(torch.equal(dual["observation.images.image3"], sample["observation.images.wrist"]))
             self.assertTrue(torch.equal(dual["observation.images.image"], sample["observation.images.chest"]))
+
+    def test_position_only_legacy_and_inconsistent_telemetry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            fixture(root / "raw")
+            ds = root / "export"
+            mapping = convert(root / "raw", ds, cpu=True, telemetry=[])
+            self.assertEqual(len(open_export(ds, self.cameras)[0]), 23)
+            # Accept pre-telemetry exports for benchmarking, without weakening modern manifests.
+            del mapping["telemetry_units"]
+            save(ds / "source_map.json", mapping)
+            with self.assertRaisesRegex(ValueError, "遥测单位"):
+                open_export(ds, self.cameras)
+            del mapping["episodes"][0]["test_only"]
+            save(ds / "legacy.json", mapping)
+            (ds / "source_map.json").unlink()
+            reader, _ = open_export(ds, self.cameras)
+            self.assertEqual(tuple(reader.get_item(0)["observation.state"].shape), (7,))
+            stats = ds / "meta/stats.json"
+            save(stats, {**read_json(stats), "observation.current": {}})
+            with self.assertRaisesRegex(ValueError, "导出特征"):
+                open_export(ds, self.cameras)
 
     def test_reject_truncation_and_bad_input(self):
         self.config.max_state_dim = 7

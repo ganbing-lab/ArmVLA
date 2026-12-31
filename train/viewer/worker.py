@@ -18,12 +18,16 @@ def main():
     job = json.load(sys.stdin)
     raw, dataset = Path(job["raw"]), Path(job["dataset"])
     if job["action"] == "convert":
-        report("预检", f"核对 {len(job['sources'])} 条 RAW 轨迹 · {job['fps']} Hz", mode="CPU · 完整性检查")
+        fields = job["telemetry"]
+        report("预检", f"核对 {len(job['sources'])} 条 RAW 轨迹 · {job['fps']} Hz"
+               f" · {7*(1+len(fields))} 维观测 · {', '.join(fields) or '仅位置'}", mode="CPU · 完整性检查")
         times = {}
         start = perf_counter()
-        result = convert(raw, dataset, job["sources"], job["fps"], on_timing=times.update,
+        result = convert(raw, dataset, job["sources"], job["fps"], telemetry=fields, on_timing=times.update,
                 on_mode=lambda mode: report("转换", mode, mode=mode),
                 progress=lambda source, n, total: report("转换", f"{source} 已写入" if source else "", n, total))
+        if any(row["test_only"] for row in result["episodes"]):
+            report("快检", "包含仅用于测试流程的条目，正式训练时请排除")
         report("快检", f"预检至导出 {perf_counter()-start:.1f} 秒 · 各相机累计解码 {times['decode']:.1f} 秒"
                f" · 统计 {times['stats']:.1f} 秒 · 编码 {times['encode']:.1f} 秒 · 视频抽检 {times['check']:.1f} 秒"
                f" · 写表与回读 {times['write']:.1f} 秒", mode="CPU · 表格与源轨迹核对")
@@ -38,7 +42,7 @@ def main():
     report("完整验证", "通过 LeRobot 官方接口回读全部样本", mode="CPU · 批量回读")
     result = validate(raw, dataset, progress=lambda n, total: report("完整验证", "", n, total))
     report("完整验证", f"通过 · 完整验证 · {result['episodes']} 个片段 · {result['frames']} 帧 · {result['fps']} Hz"
-           " · 统计量与动作窗口一致", result["frames"], result["frames"])
+           f" · {result['observation_dim']} 维观测 · 统计量与动作窗口一致", result["frames"], result["frames"])
 
 
 if __name__ == "__main__":

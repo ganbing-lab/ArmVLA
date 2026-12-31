@@ -1,15 +1,15 @@
 """Complete action windows from an ArmVLA export, split by original demonstration."""
 import hashlib
-import json
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from train.convert.mapping import read_mapping
 from train.convert.validate import require
+from train.evaluation.data import Dataset
+from train.observations import ACTION, STATE
 
-from .inputs import STATE, observation, open_export
+from .inputs import observation, open_export
 
 
 def fingerprint(root, files):
@@ -24,22 +24,38 @@ def fingerprint(root, files):
     return digest.hexdigest()
 
 
-def split_windows(records, steps, holdout):
-    sources = list(dict.fromkeys(rec["source"] for rec in records))
-    if holdout is None:
-        holdout = min(1, len(sources) - 1)
-    require(0 <= holdout < len(sources), "至少保留一条训练源轨迹")
-    held = sources[len(sources)-holdout:]
+def split_windows(records, steps, holdout, *, plan=None):
+    """Keep absolute reader offsets even for excluded sources and short test clips."""
+    sources = list(dict.fromkeys(rec["source"] for rec in records if rec["test_only"] is False))
+    require(sources, "没有正式录制，测试片段不能用于训练")
+    if plan is None:
+        if holdout is None:
+            holdout = min(1, len(sources) - 1)
+        require(0 <= holdout < len(sources), "至少保留一条训练源轨迹")
+        held = sources[len(sources)-holdout:]
+        training = set(sources) - set(held)
+    else:
+        require(holdout is None, "不能同时指定 --plan 和 --holdout")
+        require(plan["mode"] == "holdout" and plan["training_sources"], "评估计划没有正式训练来源")
+        require(plan["options"]["horizon"] <= steps, f"评估计划长度不能超过 {steps} 步")
+        held = plan["evaluation_sources"]
+        training = set(plan["training_sources"])
+    evaluating = set(held)
     train, valid, frames = [], [], []
-    start = 0
+    end = 0
     for rec in records:
-        end = start + rec["frames"]
-        is_eval = rec["source"] in held
-        require(end - start >= steps, f"片段 {rec['episode_index']} 不足 {steps} 帧，请先筛选")
-        (valid if is_eval else train).extend(range(start, end - steps + 1))
-        if not is_eval:
+        start, end = end, end + rec["frames"]
+        if rec["test_only"] is not False:
+            continue
+        windows = range(start, end - steps + 1)
+        if rec["source"] in training:
+            require(windows, f"训练片段 {rec['episode_index']} 不足 {steps} 帧，请先筛选")
+            train.extend(windows)
             frames.extend(range(start, end))
-        start = end
+        elif rec["source"] in evaluating:
+            # Full replay scores the tail too. Sampled MAE only uses complete windows.
+            valid.extend(windows)
+    require(train, "没有可训练的完整动作窗口")
     return train, valid, frames, held
 
 
@@ -54,21 +70,21 @@ def normalize(values, params, inverse=False):
 
 
 class Windows:
-    def __init__(self, root, cameras, steps, holdout):
-        self.reader, info = open_export(root, cameras)
-        features = info["features"]
-        names = features[STATE]["names"]
-        require(features["action"]["shape"] == [7] and features["action"]["dtype"] == "float32"
-                and names == features["action"]["names"] and len(set(names)) == 7,
-                "需要同顺序的七维状态和绝对动作")
-        mapping = read_mapping(root)
-        require(mapping["fps"] == info["fps"] and mapping["joint_names"] == names, "来源映射不符")
-        records = mapping["episodes"]
+    def __init__(self, root, cameras, steps, holdout, *, plan=None):
+        # Use the same recording identities, shard metadata and dataset ID as train.evaluation.
+        dataset = self.dataset = Dataset(root)
+        if plan is not None:
+            dataset.verify(plan)
+        records = dataset.records
         self.steps = steps
-        self.train, self.valid, frames, held = split_windows(records, steps, holdout)
+        self.train, self.valid, frames, held = split_windows(records, steps, holdout, plan=plan)
+        self.plan = plan
+        if held and plan is None:
+            self.plan = dataset.split(horizon=steps, holdout=held)
+        self.reader, _ = open_export(dataset.root, cameras, mapping=dataset.export.mapping)
         table = self.reader.hf_dataset.data
         states = torch.tensor(table.column(STATE).to_pylist(), dtype=torch.float32)
-        self.actions = torch.tensor(table.column("action").to_pylist(), dtype=torch.float32)
+        self.actions = torch.tensor(table.column(ACTION).to_pylist(), dtype=torch.float32)
         for values in (states, self.actions):
             require(values.shape == (len(self.reader), 7) and torch.isfinite(values).all(),
                     "无效状态或动作")
@@ -85,16 +101,16 @@ class Windows:
             example = self.reader.get_item(offset)
             require(example["task"].strip() and example["task"] == rec["task"], f"片段 {i} 指令不符")
             offset += length
-        files = [f.relative_to(root) for folder in ("meta", "data", "videos")
-                 for f in (root / folder).rglob("*") if f.suffix in (".parquet", ".json", ".mp4")]
-        self.meta = dict(names=names, fps=info["fps"], holdout_sources=held, cameras=cameras,
+        self.meta = dict(names=dataset.names, fps=dataset.fps, holdout_sources=held, cameras=cameras,
                          chunk_size=steps, state=stats(states[frames]), action=stats(self.actions[frames]),
-                         data_sha256=fingerprint(root, files),
-                         source_sha256=hashlib.sha256(json.dumps(mapping, sort_keys=True).encode()).hexdigest())
+                         dataset_id=dataset.id, plan_id=self.plan["plan_id"] if self.plan else None)
+
+    def inputs(self, samples, camera_map, preprocess):
+        data = torch.utils.data.default_collate([observation(s, camera_map, False) for s in samples])
+        data[STATE] = normalize(data[STATE], self.meta["state"])
+        return preprocess(data)
 
     def batch(self, indices, camera_map, preprocess):
-        samples = [observation(self.reader.get_item(i), camera_map, False) for i in indices]
-        data = torch.utils.data.default_collate(samples)
-        data[STATE] = normalize(data[STATE], self.meta["state"])
+        data = self.inputs([self.reader.get_item(i) for i in indices], camera_map, preprocess)
         targets = torch.stack([self.actions[i:i+self.steps] for i in indices])
-        return preprocess(data), targets
+        return data, targets

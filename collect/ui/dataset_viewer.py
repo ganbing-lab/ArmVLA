@@ -5,7 +5,7 @@
   - 左侧列出所有已录制的 episode
   - 中间显示 meta 信息，可编辑语言指令和任务标签，保存
   - 右侧分两个 Tab：
-      Tab1  关节角度曲线（canvas 折线图）
+      Tab1  关节位置、速度、电流和负载曲线（canvas 折线图）
       Tab2  视频帧预览（按轨迹选择视角，可拖进度条）
   - 底部：删除选中 episode、导出选中/全部为 zip
 
@@ -13,10 +13,12 @@
     uv run python -m collect.ui.dataset_viewer
 """
 
-import csv
 import json
 import os
 import shutil
+import tempfile
+import zipfile
+from pathlib import Path
 import sys
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -27,6 +29,8 @@ import threading
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from collect.camera_schema import camera_names
+from collect.telemetry import load_telemetry
+from collect.timestamps import joint_names, load_joint_table
 from collect.config import load_config, resolve_dataset_dir
 
 try:
@@ -40,7 +44,8 @@ except ImportError:
 # 常量
 # ---------------------------------------------------------------------------
 
-JOINT_NAMES  = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6', '夹爪']
+SIGNAL_LABELS = {'position': '位置 (rad)', 'velocity': '角速度 (rad/s)',
+                 'current': '电流 (mA)', 'load': '负载 (%)'}
 JOINT_COLORS = ['#e74c3c', '#e67e22', '#f1c40f', '#2ecc71', '#3498db', '#9b59b6', '#1abc9c']
 
 # ---------------------------------------------------------------------------
@@ -69,23 +74,55 @@ def load_meta(ep_dir: str) -> dict:
 
 
 def save_meta(ep_dir: str, meta: dict):
-    path = os.path.join(ep_dir, 'meta.json')
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(meta, f, indent=2, ensure_ascii=False)
+    path = Path(ep_dir, 'meta.json')
+    content = json.dumps(meta, indent=2, ensure_ascii=False, allow_nan=False)
+    with tempfile.NamedTemporaryFile(dir=ep_dir, delete=False) as tmp:
+        pending = Path(tmp.name)
+    try:
+        pending.write_text(content, encoding='utf-8')
+        os.replace(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
-def load_joints(ep_dir: str) -> Dict[str, List[float]]:
-    """返回 {列名: [值列表]}，第一列是 timestamp"""
-    path = os.path.join(ep_dir, 'joints.csv')
-    if not os.path.exists(path):
-        return {}
-    result: Dict[str, List[float]] = {}
-    with open(path, 'r', encoding='utf-8') as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            for k, v in row.items():
-                result.setdefault(k, []).append(float(v))
-    return result
+def export_zip(dataset_dir, names, dest):
+    """Write beside the destination. A failed export must leave any old ZIP intact."""
+    root = Path(dataset_dir).resolve()
+    dest = Path(dest).absolute()
+    if dest.resolve().is_relative_to(root):
+        raise ValueError('导出文件必须保存在 RAW 数据目录之外')
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+        pending = Path(tmp.name)
+    try:
+        with zipfile.ZipFile(pending, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for name in names:
+                directory = root / name
+                if not (directory / 'meta.json').is_file():
+                    raise FileNotFoundError(directory / 'meta.json')
+                for folder, _, files in os.walk(directory, onerror=_raise_walk_error):
+                    for filename in files:
+                        path = Path(folder, filename)
+                        zf.write(path, path.relative_to(root))
+        os.replace(pending, dest)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _raise_walk_error(error):
+    raise error
+
+
+def load_curves(ep_dir, meta):
+    """Read validated samples off the Tk thread, retaining configured joint order."""
+    with open(os.path.join(ep_dir, 'config.json'), encoding='utf8') as source:
+        names = joint_names(json.load(source))
+    times, angles = load_joint_table(ep_dir)
+    signals = {'position': angles}
+    if meta.get('joint_sample_source') != 'command':
+        with open(os.path.join(ep_dir, 'quality.json'), encoding='utf8') as source:
+            signals.update(load_telemetry(ep_dir, meta, names, times, json.load(source)))
+    return {SIGNAL_LABELS[key]: {'timestamp': times, **dict(zip(names, zip(*rows), strict=True))}
+            for key, rows in signals.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -93,7 +130,7 @@ def load_joints(ep_dir: str) -> Dict[str, List[float]]:
 # ---------------------------------------------------------------------------
 
 class JointPlot(tk.Canvas):
-    PAD_L = 50
+    PAD_L = 75
     PAD_R = 12
     PAD_T = 12
     PAD_B = 32
@@ -127,18 +164,17 @@ class JointPlot(tk.Canvas):
         t_min, t_max = ts[0], ts[-1]
         t_range = max(t_max - t_min, 1e-6)
 
-        # 计算所有关节的值域
-        all_vals = []
-        for name in JOINT_NAMES:
-            key = name.lower().replace('夹', 'gripper').replace('爪', '')
-            # 匹配 CSV 列名
-            col = self._find_col(name)
-            if col:
-                all_vals.extend(self._data[col])
+        names = [name for name in self._data if name != 'timestamp']
+        all_vals = [value for name in names for value in self._data[name]]
         if not all_vals:
             return
         v_min = min(all_vals)
         v_max = max(all_vals)
+        if v_min == v_max:
+            # Keep constant signals (including zero-filled test data) off the plot border.
+            padding = max(0.5, abs(v_min) * 0.01)
+            v_min -= padding
+            v_max += padding
         v_range = max(v_max - v_min, 0.01)
 
         # 背景网格
@@ -157,11 +193,8 @@ class JointPlot(tk.Canvas):
                              fill='#555555', font=('Consolas', 8))
 
         # 折线
-        for idx, joint_name in enumerate(JOINT_NAMES):
-            col = self._find_col(joint_name)
-            if not col:
-                continue
-            vals = self._data[col]
+        for idx, name in enumerate(names):
+            vals = self._data[name]
             if len(vals) != len(ts):
                 continue
             color = JOINT_COLORS[idx]
@@ -174,24 +207,12 @@ class JointPlot(tk.Canvas):
                 self.create_line(*pts, fill=color, width=1.5, smooth=False)
 
         # 图例
-        for idx, name in enumerate(JOINT_NAMES):
-            x0 = pl + idx * (plot_w / len(JOINT_NAMES))
+        for idx, name in enumerate(names):
+            x0 = pl + idx * (plot_w / len(names))
             self.create_rectangle(x0, H - pb + 20, x0 + 10, H - pb + 28,
                                   fill=JOINT_COLORS[idx], outline='')
             self.create_text(x0 + 13, H - pb + 24, text=name,
                              fill=JOINT_COLORS[idx], font=('Consolas', 8), anchor='w')
-
-    def _find_col(self, joint_name: str) -> Optional[str]:
-        """模糊匹配 CSV 列名"""
-        mapping = {
-            'J1': 'j1', 'J2': 'j2', 'J3': 'j3',
-            'J4': 'j4', 'J5': 'j5', 'J6': 'j6', '夹爪': 'gripper'
-        }
-        target = mapping.get(joint_name, joint_name.lower())
-        for k in self._data:
-            if k.lower() == target:
-                return k
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -314,13 +335,13 @@ class VideoPreview(tk.Frame):
 
 class DatasetViewer(tk.Tk):
 
-    def __init__(self):
+    def __init__(self, dataset_dir=None):
         super().__init__()
         self.title('数据集查看器')
         self.configure(bg='#1e1e1e')
         self.geometry('1200x720')
 
-        self._dataset_dir = resolve_dataset_dir(load_config())
+        self._dataset_dir = dataset_dir or resolve_dataset_dir(load_config())
         self._episodes: List[str] = []
         self._cur_ep_dir: Optional[str] = None
         self._cur_meta: Optional[dict] = None
@@ -365,7 +386,7 @@ class DatasetViewer(tk.Tk):
 
         # 左：episode 列表
         left = tk.Frame(pane, bg='#1e1e1e')
-        pane.add(left, minsize=200, width=240)
+        pane.add(left, minsize=200, width=405)
         self._build_list_panel(left)
 
         # 右：详情
@@ -382,7 +403,8 @@ class DatasetViewer(tk.Tk):
 
         sb = tk.Scrollbar(frame, orient='vertical', bg='#2d2d2d')
         self._listbox = tk.Listbox(
-            frame, yscrollcommand=sb.set,
+            # Keep the episode selected when a combobox or text field claims Tk PRIMARY.
+            frame, yscrollcommand=sb.set, exportselection=False,
             bg='#2d2d2d', fg='#cccccc',
             selectbackground='#3a7bd5', selectforeground='white',
             font=('Consolas', 9), relief='flat',
@@ -456,6 +478,10 @@ class DatasetViewer(tk.Tk):
         # Tab1：关节曲线
         tab_joints = tk.Frame(nb, bg='#111111')
         nb.add(tab_joints, text='  关节曲线  ')
+        self._curves = {}
+        self._signal = ttk.Combobox(tab_joints, state='disabled', width=20)
+        self._signal.pack(anchor='w', padx=8, pady=4)
+        self._signal.bind('<<ComboboxSelected>>', lambda _: self._plot.set_data(self._curves[self._signal.get()]))
         self._plot = JointPlot(tab_joints)
         self._plot.pack(fill='both', expand=True, padx=4, pady=4)
 
@@ -470,10 +496,15 @@ class DatasetViewer(tk.Tk):
     # ------------------------------------------------------------------
 
     def _refresh_list(self):
+        self._clear_selection_details()
         self._episodes = list_episodes(self._dataset_dir)
         self._listbox.delete(0, 'end')
         for name in self._episodes:
-            self._listbox.insert('end', name)
+            try:
+                label = load_meta(os.path.join(self._dataset_dir, name)).get('display_name', name)
+            except (OSError, ValueError):
+                label = name
+            self._listbox.insert('end', label)
         self._count_var.set(f'{len(self._episodes)} 条')
         self._status_var.set(f'数据目录：{self._dataset_dir}')
 
@@ -484,6 +515,9 @@ class DatasetViewer(tk.Tk):
             var.set('-')
         for var in (self._task_var, self._lang_var, self._notes_var):
             var.set('')
+        self._curves = {}
+        self._signal.set('')
+        self._signal.config(values=(), state='disabled')
         self._plot.set_data({})
         self._video_preview.load_episode(None)
 
@@ -508,15 +542,25 @@ class DatasetViewer(tk.Tk):
         self._lang_var.set(meta.get('language', ''))
         self._notes_var.set(meta.get('notes', ''))
         self._save_button.config(state='normal')
-        self._status_var.set(f'已加载 {name}')
+        self._status_var.set('已加载 ' + meta.get('display_name', name))
 
         # 加载关节曲线（后台线程，避免卡 UI）
         def _load_joints():
-            joints = load_joints(ep_dir)
+            try:
+                curves = load_curves(ep_dir, meta)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                def show_error(message=str(exc)):
+                    if self._cur_meta is meta:
+                        self._status_var.set(f'读取关节数据失败 · {message}')
+                self.after(0, show_error)
+                return
 
             def show_joints():
                 if self._cur_meta is meta:
-                    self._plot.set_data(joints)
+                    self._curves = curves
+                    self._signal.config(values=list(curves), state='readonly')
+                    self._signal.current(0)
+                    self._plot.set_data(curves[self._signal.get()])
 
             self.after(0, show_joints)
 
@@ -538,6 +582,8 @@ class DatasetViewer(tk.Tk):
             'notes': self._notes_var.get().strip(),
         }
         try:
+            if self._cur_meta != load_meta(self._cur_ep_dir):
+                raise ValueError('录制信息已在外部变更，请重新选择后再编辑')
             save_meta(self._cur_ep_dir, {**self._cur_meta, **updates})
             self._cur_meta.update(updates)
             self._status_var.set('[OK] 已保存')
@@ -554,10 +600,13 @@ class DatasetViewer(tk.Tk):
             return
         ep_dir = os.path.join(self._dataset_dir, name)
         try:
+            if (self._cur_ep_dir != ep_dir or self._cur_meta is None
+                    or self._cur_meta != load_meta(ep_dir)):
+                raise ValueError('录制已变化或未载入，请刷新并核对后再删除')
+            self._video_preview.load_episode(None)
             shutil.rmtree(ep_dir)
-            self._status_var.set(f'已删除 {name}')
-            self._clear_selection_details()
             self._refresh_list()
+            self._status_var.set(f'已删除 {name}')
         except Exception as e:
             messagebox.showerror('删除失败', str(e))
 
@@ -588,20 +637,12 @@ class DatasetViewer(tk.Tk):
             return
 
         def _run():
-            import tempfile, zipfile
             self._status_var.set(f'导出中... ({len(names)} 条)')
             try:
-                with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED) as zf:
-                    for name in names:
-                        ep_dir = os.path.join(self._dataset_dir, name)
-                        for root, _, files in os.walk(ep_dir):
-                            for fn in files:
-                                full = os.path.join(root, fn)
-                                arc  = os.path.relpath(full, self._dataset_dir)
-                                zf.write(full, arc)
+                export_zip(self._dataset_dir, names, dest)
                 self.after(0, lambda: self._status_var.set(f'[OK] 已导出 {len(names)} 条 -> {dest}'))
             except Exception as e:
-                self.after(0, lambda: messagebox.showerror('导出失败', str(e)))
+                self.after(0, lambda message=str(e): messagebox.showerror('导出失败', message))
 
         threading.Thread(target=_run, daemon=True).start()
 
@@ -611,5 +652,9 @@ class DatasetViewer(tk.Tk):
 # ---------------------------------------------------------------------------
 
 if __name__ == '__main__':
-    app = DatasetViewer()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="管理 RAW 录制")
+    parser.add_argument("--raw")
+    app = DatasetViewer(parser.parse_args().raw)
     app.mainloop()

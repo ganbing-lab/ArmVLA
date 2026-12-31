@@ -41,6 +41,8 @@ Get-FileHash output/xvla-base/model.safetensors -Algorithm SHA256
 
 先按[转换与验证手册](training.md)准备完整的单臂导出目录，包括来源映射、元数据、表格和视频。下例将 `$data` 替换为实际路径。模型推理时强制 Hugging Face 离线，缺文件直接报错。
 
+测速可用正式、虚拟或历史示教。当前导出的遥测单位、特征、统计项和 Parquet 列必须一致。所有选项都从 `observation.state` 读取七维位置，速度、电流和负载不拼入模型。旧版纯位置导出若同时缺少 `telemetry_units` 和 `test_only`，仅兼容基础模型测速。训练与留出评估需要新版来源映射。
+
 ```powershell
 $data = "dataset/lerobot"
 & $py -m train.xvla --dataset $data --output output/smoke --warmup 1 --iterations 3

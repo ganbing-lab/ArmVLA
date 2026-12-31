@@ -51,6 +51,7 @@ function notify(text, good = false) {
   hideToast = setTimeout(() => ($("toast").hidden = true), 3500);
 }
 const outcomes = { unknown: "未标注", success: "成功", failure: "失败" };
+const camerasPerPage = 4;
 const cameraTitle = (c) => (c === "chest" ? "胸口" : c === "wrist" ? "腕部" : c);
 const part = (data, i) =>
   data.clips.filter((x) => x.source === data.clips[i].source).length > 1
@@ -106,10 +107,10 @@ function list() {
   stopThumbnails();
   $("clips").replaceChildren();
   clips.forEach((c, i) => {
-    if ((filter && filter !== c.label.outcome) || !(c.source + c.task).toLowerCase().includes(query)) return;
+    if ((filter && filter !== c.label.outcome) || !(c.display_name + c.task).toLowerCase().includes(query)) return;
     const btn = el("button", null, i === episode ? "active" : "");
     btn.onclick = () => select(i);
-    btn.title = c.source + part(catalog, i);
+    btn.title = c.display_name + part(catalog, i);
     const img = el("img");
     img.alt = "";
     if (c.count) {
@@ -121,12 +122,14 @@ function list() {
       el("small", "#" + c.source.split("_").at(-1) + part(catalog, i)),
       el("strong", c.task || c.source),
     );
+    btn.append(img, info);
+    if (c.test_only) btn.append(el("small", c.display_name, "testOnly"));
     const footer = el("span");
     footer.append(
       el("span", c.errors.length ? "质检异常" : c.count + " 帧", c.errors.length ? "failure" : ""),
       el("span", outcomes[c.label.outcome], "outcome " + c.label.outcome),
     );
-    btn.append(img, info, footer);
+    btn.append(footer);
     $("clips").append(btn);
   });
   if (!$("clips").children.length) $("clips").append(el("small", "没有符合条件的轨迹"));
@@ -178,7 +181,7 @@ async function select(i) {
   pos = wanted = 0;
   focus = -1;
   const c = current();
-  $("source").textContent = c.source + part(catalog, i);
+  $("source").textContent = c.display_name + part(catalog, i);
   $("task").textContent = c.task || "无法读取轨迹";
   $("qstatus").textContent = c.errors.length ? "异常" : "基础检查通过";
   $("qstatus").className = c.errors.length ? "failure" : "";
@@ -203,7 +206,18 @@ async function select(i) {
     $("clock").textContent = "读取中…";
     $("sync").textContent = data.cameras.length + " 路 · " + (data.fps ? data.fps + " Hz" : "原始周期");
     $("modes").hidden = !catalog.paired;
+    const groups = [];
+    if (data.cameras.length > camerasPerPage) {
+      for (let start = 0; start < data.cameras.length; start += camerasPerPage) {
+        const indices = data.cameras.slice(start, start + camerasPerPage).map((_, i) => start + i);
+        if (indices.length > 1) {
+          const label = "视角 " + (start + 1) + "–" + (start + indices.length);
+          groups.push(new Option(label, indices.join(",")));
+        }
+      }
+    }
     $("camera").replaceChildren(
+      ...groups,
       new Option("全部视角", ""),
       ...data.cameras.map((c, j) => new Option(cameraTitle(c), j)),
     );
@@ -224,8 +238,10 @@ function buildFeeds() {
     b.classList.toggle("active", b.dataset.mode === mode);
     b.setAttribute("aria-pressed", b.dataset.mode === mode);
   });
+  const selection = $("camera").value;
+  const selected = selection ? new Set(selection.split(",").map(Number)) : null;
   data.cameras.forEach((c, j) => {
-    if ($("camera").value !== "" && j !== Number($("camera").value)) return;
+    if (selected && !selected.has(j)) return;
     for (const kind of mode === "both" ? ["raw", "lr"] : [mode]) {
       const figure = el("figure"),
         canvas = el("canvas"),
@@ -237,8 +253,13 @@ function buildFeeds() {
       feeds.push({ j, c, kind, canvas, badge });
     }
   });
-  const columns = mode === "both" ? 2 : Math.min(3, feeds.length);
-  $("feeds").classList.toggle("compare", mode === "both" && feeds.length > 2);
+  for (const option of $("signal").options) {
+    const missing = data.fps && !data["lr_" + option.value];
+    option.disabled = mode === "lr" && missing;
+    if (option.disabled && $("signal").value === option.value) $("signal").value = "state";
+  }
+  const columns = mode === "both" && feeds.length === 4 ? 2 : Math.min(camerasPerPage, feeds.length);
+  $("feeds").classList.toggle("multiRow", feeds.length > columns);
   $("feeds").style.setProperty("--cols", columns);
   if (feeds.length === 2 && mode !== "both") {
     $("feeds").style.gridTemplateColumns = feeds
@@ -375,17 +396,33 @@ function buildPlots() {
     ...Array.from({ length: 6 }, (_, i) => el("span", fmt((i * data.time.at(-1)) / 5, 1) + "s")),
   );
 }
-function trace(plot) {
+function plotSeries() {
+  const field = $("signal").value;
+  const telemetry = field !== "state";
+  $("plots").classList.toggle("telemetry", telemetry);
+  $("primary").textContent = telemetry ? (mode === "lr" ? "LeRobot" : "RAW") : "实测位置";
+  const exported = Boolean(data["lr_" + field]);
+  if (telemetry && mode === "both" && !exported) $("primary").textContent = "RAW · 未导出";
+  $("secondary").hidden = telemetry && (mode !== "both" || !exported);
+  $("secondary").textContent = telemetry ? "LeRobot" : "目标位置";
+  const keys = telemetry ? [field] : ["state", "action"];
+  const lines = [];
+  if (mode !== "lr") lines.push(...keys.map((key) => data[key]));
+  if (mode !== "raw" && exported) lines.push(...keys.map((key) => data["lr_" + key]));
+  return {field, telemetry, lines};
+}
+function trace(plot, {field, telemetry, lines}) {
   const { j, canvas, a, b } = plot,
     ratio = window.devicePixelRatio || 1;
   const w = canvas.clientWidth,
     h = canvas.clientHeight;
-  const sets = mode === "lr" ? [data.lr_state, data.lr_action] : [data.state, data.action];
-  a.textContent = fmt(sets[0][pos][j], 3);
-  b.textContent = fmt(sets[1][pos][j], 3);
+  const digits = field === "current" || field === "load" ? 1 : 3;
+  a.textContent = fmt(lines[0][pos][j], digits);
+  b.hidden = lines.length === 1;
+  b.textContent = b.hidden ? "" : fmt(lines[1][pos][j], digits);
   const duration = data.time.at(-1) || 1;
   const x = (n) => (data.time[n] / duration) * (w - 2) + 1;
-  const key = [w, h, ratio, mode].join("/");
+  const key = [w, h, ratio, mode, field].join("/");
   if (key !== plot.key) {
     canvas.width = w * ratio;
     canvas.height = h * ratio;
@@ -404,7 +441,6 @@ function trace(plot) {
     ctx.moveTo(0, h - 0.5);
     ctx.lineTo(w, h - 0.5);
     ctx.stroke();
-    const lines = mode === "both" ? [...sets, data.lr_state, data.lr_action] : sets;
     let lo = Infinity,
       hi = -Infinity;
     for (const line of lines)
@@ -424,7 +460,7 @@ function trace(plot) {
     }
     lines.forEach((points, l) => {
       ctx.beginPath();
-      ctx.strokeStyle = ["#53dfc3", "#ffb460", "#81adff", "#ee93d5"][l];
+      ctx.strokeStyle = telemetry && l === 1 ? "#81adff" : ["#53dfc3", "#ffb460", "#81adff", "#ee93d5"][l];
       ctx.lineWidth = l > 1 ? 1 : 1.55;
       ctx.setLineDash(l > 1 ? [1, 5] : l === 1 ? [5, 3] : []);
       points.forEach((p, n) => {
@@ -452,7 +488,8 @@ function render() {
     " · 指令相对反馈 " +
     fmt((data.command[pos] - data.feedback[pos]) * 1000, 1) +
     " ms";
-  plots.forEach(trace);
+  const series = plotSeries();
+  plots.forEach((plot) => trace(plot, series));
 }
 function table(headers, rows) {
   const tbl = el("table");
@@ -474,7 +511,8 @@ function quality() {
   const nodes = [
     el("h3", c.errors.length ? "检查异常" : "基础检查通过", c.errors.length ? "failure" : "success"),
   ];
-  nodes.push(el("p", c.source + part(catalog, episode)));
+  nodes.push(el("p", c.display_name + part(catalog, episode)));
+  if (c.test_only) nodes.push(el("p", "此条目仅用于测试流程，不参与正式训练。"));
   for (const issue of c.errors) nodes.push(el("p", issue, "failure"));
   if (data) {
     nodes.push(
@@ -489,14 +527,14 @@ function quality() {
         ]),
       ),
     );
-    nodes.push(el("p", "已检查配置摘要、训练候选资格、关节范围、采样间隔、覆盖率和视频文件头。画面按需解码。"));
+    nodes.push(el("p", "已检查配置摘要、训练候选资格、关节范围、遥测与位置逐行对齐、采样间隔、覆盖率和视频文件头。画面按需解码。"));
     if (data.fps)
       nodes.push(
         el(
           "p",
           "已核对 " +
             c.count +
-            " 个网格点的任务、段边界、状态和未来一步动作。需要逐帧核对时，请使用「数据集转换」中的「完整验证」。",
+            " 个网格点的任务、段边界、已导出观测和未来一步动作。需要逐帧核对时，请使用「数据集转换」中的「完整验证」。",
         ),
       );
   }
@@ -512,6 +550,16 @@ function quality() {
     files,
   );
   modal("质量检查", ...nodes);
+}
+function telemetryTable(n) {
+  const fields = ["velocity", "current", "load"];
+  const heads = ["关节", "角速度 rad/s", "电流 mA", "负载 %"];
+  if (data.fps) heads.push("LR 角速度", "LR 电流", "LR 负载");
+  return table(heads, data.names.map((name, j) => {
+    const read = (prefix) => fields.map((field) =>
+      data[prefix + field] ? fmt(data[prefix + field][n][j], 6) : "未导出");
+    return [name, ...read(""), ...(data.fps ? read("lr_") : [])];
+  }));
 }
 function values() {
   const n = pos;
@@ -551,6 +599,8 @@ function values() {
         ? "单位 rad。最大差值按 float32 比较。并排时实线和虚线为 RAW，蓝色和粉色点线为 LeRobot。"
         : "单位 rad。指令为本控制周期实际发出的目标。",
     ),
+    el("h3", current().test_only ? "流程测试数据 · 遥测不可用于正式训练" : "同周期实测 · 负载为舵机相对值"),
+    telemetryTable(n),
     table(
       ["相机", "RAW 帧索引", "采集时间 s", "相对网格 ms"],
       data.cameras.map((c) => [
@@ -598,6 +648,7 @@ $("speed").onchange = () => {
     toggle();
   }
 };
+$("signal").onchange = render;
 $("camera").onchange = buildFeeds;
 $("search").oninput = $("filter").onchange = list;
 document.querySelectorAll("[data-mode]").forEach(
@@ -612,6 +663,7 @@ document.addEventListener("keydown", (e) => {
   if (
     !data ||
     $("modal").open ||
+    $("analysisPanel").open ||
     $("conversion").open ||
     e.altKey ||
     e.ctrlKey ||
@@ -637,9 +689,13 @@ let options, busy = false, action = "convert", pollTimer;
 const sourceBoxes = () => [...$("sourceList").querySelectorAll("input")];
 const checked = () => sourceBoxes().filter((box) => !box.disabled && box.checked).map((box) => box.value);
 
+const selectedSignals = () => [...$("signals").querySelectorAll("input:checked")].map((box) => box.value);
+
 function updateForm() {
   const selected = new Set(checked());
   const count = selected.size;
+  $("dimension").textContent = 7 * (1 + selectedSignals().length) + " 维观测";
+  $("testNotice").hidden = !options.sources.some((s) => selected.has(s.source) && s.test_only);
   const rate = $("fps").value;
   const estimates = options.sources.filter((s) => selected.has(s.source)).map((s) => s.estimates[rate]);
   const frames = estimates.reduce((n, item) => n + item.frames, 0);
@@ -666,11 +722,11 @@ function updateForm() {
     button.setAttribute("aria-pressed", button.dataset.action === action));
 }
 
-function pick(all) {
+function pick(all, includeTests = true) {
   sourceBoxes().forEach((box, i) => {
     const c = options.sources[i];
     box.disabled = c.errors.length > 0 || !c.count || ($("onlySuccess").checked && c.label.outcome !== "success");
-    box.checked = !box.disabled && all;
+    box.checked = !box.disabled && all && (includeTests || !c.test_only);
   });
   updateForm();
 }
@@ -683,7 +739,7 @@ function prepareForm() {
     box.type = "checkbox";
     box.value = c.source;
     const info = el("strong", c.task || "无任务描述");
-    info.append(el("small", c.source));
+    info.append(el("small", c.display_name, c.test_only ? "testOnly" : ""));
     row.append(box, info, el("span", c.errors.length ? "质检异常" : c.count + " 帧",
       c.errors.length ? "failure" : ""), el("span", outcomes[c.label.outcome], c.label.outcome));
     row.title = c.errors.join(" · ");
@@ -692,7 +748,7 @@ function prepareForm() {
   $("exportName").value = "armvla_" + new Date().toLocaleDateString("sv-SE").replaceAll("-", "") +
     "_" + new Date().toTimeString().slice(0, 8).replaceAll(":", "");
   $("install").checked = false;
-  pick(true);
+  pick(true, false);
 }
 
 function jobError(message) {
@@ -730,6 +786,9 @@ function showStatus(job) {
 function setBusy(value, title = "数据集转换") {
   busy = value;
   $("settings").disabled = value;
+  if (!value) $("convert").disabled = false;
+  $("runAnalysis").disabled = value;
+  $("fullVideo").disabled = value;
   const picker = $("dataset");
   picker.title = value ? "任务完成后可切换数据集" : "切换数据集";
   if (value && !picker.querySelector("[data-wait]")) {
@@ -757,29 +816,55 @@ async function refreshOptions() {
 async function loadCatalog() {
   clearRequests();
   catalog = await get("/api/catalog");
-  mode = catalog.paired ? "both" : "raw";
+  mode = catalog.paired ? "lr" : "raw";
   $("filter").value = $("search").value = "";
   await select(0);
   await refreshOptions();
   $("convert").disabled = false;
+  $("analysis").disabled = false;
+  $("reportLink").hidden = true;
+  $("analysisStatus").textContent = "";
 }
+
+function analysisStatus(job) {
+  const done = job.status === "done";
+  $("reportLink").hidden = !done;
+  if (done) $("reportLink").href = "/api/report/" + job.id;
+  $("analysisStatus").textContent = done ? "已保存 · " + job.path :
+    job.status === "failed" ? job.log.at(-1) : "正在分析，可关闭面板继续浏览…";
+}
+
+$("analysis").onclick = () => {
+  pause();
+  $("analysisScope").textContent = "分析全部 RAW 录制和已有标注。" +
+    (catalog.paired ? "同时对照当前 LeRobot 数据集 · " + catalog.name : "切换至 LeRobot 数据集可同时检查对照关系。");
+  $("analysisPanel").showModal();
+};
+$("closeAnalysis").onclick = () => $("analysisPanel").close();
+$("runAnalysis").onclick = () => submitJob({ action: "analysis", full: $("fullVideo").checked });
 
 async function monitor(job) {
   clearTimeout(pollTimer);
-  showStatus(job);
+  const analyzing = job.action === "analysis";
+  if (analyzing) analysisStatus(job);
+  else showStatus(job);
   if (job.status === "running") {
-    setBusy(true, job.stage + "中…");
+    setBusy(true, analyzing ? "数据集转换" : job.stage + "中…");
+    if (analyzing) $("convert").disabled = true;
     pollTimer = setTimeout(async () => {
       try {
         await monitor(await get("/api/job"));
       } catch (err) {
-        jobError(err.message + "，请刷新页面查看任务状态");
+        if (analyzing) $("analysisStatus").textContent = err.message + "，请刷新页面查看任务状态";
+        else jobError(err.message + "，请刷新页面查看任务状态");
         setBusy(false, "重新连接");
       }
     }, 850);
     return;
   }
-  if (job.status === "done") {
+  if (analyzing) {
+    if (!$("analysisPanel").open) notify("请在数据集分析中查看结果", job.status === "done");
+  } else if (job.status === "done") {
     await loadCatalog();
     prepareForm();
     $("conversion").close();
@@ -799,7 +884,12 @@ async function submitJob(params) {
     clearRequests();
     stopThumbnails();
   }
-  setBusy(true, "准备中…");
+  if (params.action === "analysis") {
+    $("reportLink").hidden = true;
+    $("analysisStatus").textContent = "准备中…";
+    $("convert").disabled = true;
+  }
+  setBusy(true, params.action === "analysis" ? "数据集转换" : "准备中…");
   try {
     const job = await get(api("job"), { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(params) });
@@ -808,7 +898,8 @@ async function submitJob(params) {
     setBusy(false);
     $("dataset").value = options.current;
     if (params.action === "open") list();
-    if ($("conversion").open) jobError(err.message);
+    if ($("analysisPanel").open) $("analysisStatus").textContent = err.message;
+    else if ($("conversion").open) jobError(err.message);
     else notify(err.message);
   }
 }
@@ -831,7 +922,8 @@ $("convert").onclick = async () => {
       if (job.status === "running") await monitor(job);
       else {
         setBusy(false);
-        showStatus(job);
+        if (job.action !== "analysis") showStatus(job);
+        else $("jobReport").hidden = true;
       }
     } catch (err) {
       notify(err.message);
@@ -841,7 +933,8 @@ $("convert").onclick = async () => {
   $("conversion").showModal();
 };
 $("closeJob").onclick = () => $("conversion").close();
-$("pickAll").onclick = $("onlySuccess").onchange = () => pick(true);
+$("pickAll").onclick = () => pick(true);
+$("onlySuccess").onchange = () => pick(true, false);
 $("pickNone").onclick = () => pick(false);
 $("jobForm").oninput = updateForm;
 document.querySelectorAll("[data-action]").forEach((btn) => {
@@ -856,7 +949,7 @@ $("jobForm").onsubmit = (e) => {
   if (busy || $("startJob").disabled) return;
   const params = { action, setup: $("install").checked };
   if (action === "convert") Object.assign(params, {
-    sources: checked(), successOnly: $("onlySuccess").checked, fps: Number($("fps").value),
+    sources: checked(), telemetry: selectedSignals(), successOnly: $("onlySuccess").checked, fps: Number($("fps").value),
     name: $("exportName").value.trim(), group: $("group").value.trim(),
   });
   else params.key = $("verifyTarget").value;
@@ -865,6 +958,7 @@ $("jobForm").onsubmit = (e) => {
 
 loadCatalog().then(async () => {
   const job = await get("/api/job");
+  if (job.action === "analysis") analysisStatus(job);
   if (job.status === "running") {
     prepareForm();
     await monitor(job);

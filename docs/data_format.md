@@ -9,6 +9,7 @@
 ```
 episode_YYYYMMDD_NNN/
 ├── joints.csv          # 执行臂实际关节角度时序（带采样时间戳）
+├── telemetry.csv       # 开启回读时，执行臂各关节的角速度、电流和负载
 ├── motion.csv          # 控制周期的指令、操控臂输入及时间戳
 ├── config.json         # 采集配置快照
 ├── quality.json        # 验收结果或失败原因
@@ -50,6 +51,24 @@ timestamp,j1,j2,j3,j4,j5,j6,gripper
 
 时间戳取每个样本**实际回读完成的时刻**，因此相邻行间隔在 20ms 附近轻微抖动，并不严格等间隔——这是正常的，转换时按时间戳对齐即可。
 
+### telemetry.csv
+
+开启执行臂回读时，采集程序用一次同步读请求取飞特 ST3215 12V 每台舵机的地址 56 至 70。位置和三项遥测取自同一回复。任一舵机缺少有效回复就跳过整个周期，不沿用旧值。保存前校验表头、行数、有限值及与 `joints.csv` 逐行相同的时间戳。
+
+首列为 `timestamp`（秒）。其余 21 列按 `executor_servos.joint_names` 排列，每个关节连续三列，默认从 `j1` 到 `gripper`。以下以第一个关节为例。
+
+| 列 | 单位 | 来源与方向 |
+|----|------|-----------|
+| `j1_velocity_rad_s` | rad/s | 地址 58 的实测速度（步/秒），按位置标定的 `range_rad / range_enc` 换算，应用 `reverse`，与关节角度正方向一致 |
+| `j1_current_ma` | mA | 地址 69 的电流，每计数 6.5 mA，保留舵机符号 |
+| `j1_load_pct` | % | 地址 60 的相对负载，每计数 0.1 个百分点，保留舵机方向。不能直接换算成力矩或夹持力 |
+
+[寄存器表](https://github.com/commanderfun/STS3215/blob/main/REGISTER_REFERENCE.md)和 [SMS_STS 解码实现](https://github.com/Robot-Maker-SAS/FeetechServo/blob/main/SMS_STS.cpp)中的双字节值按小端读取。速度、电流用第 15 位表示符号，负载用第 10 位（从 0 编号）。更换型号或固件时请核对单位和符号。
+
+`meta.json.telemetry_file` 指向此表。关闭回读时为 `null`，仅供调试。开启回读时 `quality.json.telemetry_count` 记录已核验的遥测行数。训练查看器和转换器要求完整遥测，文件缺失、表头或时间戳不匹配、非有限值和行数异常均会报错。
+
+`meta.json.display_name` 用于条目显示，`episode_id` 仍是与目录、标注和来源映射关联的稳定 ID。新录制使用 `telemetry_source=servo`，每次成功录制生成独立的 `recording_id`，并保留在来源映射和新标注中。旧版录制可无此字段。标为「过时的，仅用于测试流程」的条目使用 `test_only=true` 和 `telemetry_source=zero_fill`，三组补零值已写入原始 CSV，仅用于验证流程。读取时不会自动生成缺失的遥测。训练候选数表示时间对齐可行，正式训练还须排除测试片段。
+
 ### 逐帧时间戳 sidecar
 
 相机线程写 mp4 的同时，把每一帧的时间戳写进 sidecar（与 mp4 帧顺序一一对应）：
@@ -78,6 +97,10 @@ frame_index,timestamp
   "duration_sec": 8.5,
   "num_frames": 425,
   "joint_sample_source": "encoder",
+  "telemetry_file": "telemetry.csv",
+  "telemetry_source": "servo",
+  "display_name": "episode_20261128_001",
+  "test_only": false,
   "fps": 30,
   "cameras": ["chest", "wrist"],
   "frame_counts": {"chest": 255, "wrist": 254},
@@ -116,6 +139,9 @@ hit, total, ratio = coverage(cam_ts, joint_ts, tolerance=1.5 / 30)
 | 官方读取键 | 类型与语义 |
 |---|---|
 | `observation.state` | float32[7]，第 t 秒附近的 joints.csv 编码器反馈，rad |
+| `observation.velocity` | float32[7]，位置同一行的关节角速度，rad/s |
+| `observation.current` | float32[7]，位置同一行的舵机电流，mA |
+| `observation.load` | float32[7]，位置同一行的相对负载，% |
 | `action` | float32[7]，第 t + 1/fps 秒附近的 motion.csv 中七列 command_* 绝对目标，rad |
 | `observation.images.<name>` | 每路一个 RGB 特征，按名称匹配，读取为 [3,H,W]，以下两行为示例，实际尺寸由本次选档决定 |
 | `observation.images.chest` | RGB，示例 1280×720，读取为 [3,720,1280] |
@@ -124,17 +150,19 @@ hit, total, ratio = coverage(cam_ts, joint_ts, tolerance=1.5 / 30)
 | `timestamp` | float32 秒，每个输出段从 0 开始，值为 frame_index / fps |
 | `episode_index`、`frame_index`、`index` | int64，分别为输出段号、段内行号、全局行号，从 0 开始 |
 
-两组向量同序，当前为 j1、j2、j3、j4、j5、j6、gripper。列名来自快照，整批关节必须同名同序，相机名集合一致且同名视角的分辨率一致。相机按录制方向原尺寸解码为 RGB24，H.264 / yuv420p 有损编码，官方默认返回 [0,1] 浮点 CHW。保留绝对目标和真实夹爪角度，模型端负责归一化、相对动作、图像缩放和维度补齐。
+位置、动作与相机始终导出。角速度、电流和负载可以分别取消，默认全选。只有选中的观测才会写入特征表、Parquet 和统计量。`source_map.json.telemetry_units` 仅包含导出的遥测及单位，空对象表示只导出位置观测。每个片段保留源条目 `display_name` 和 `test_only`。
+
+所有观测和动作的关节同序，当前为 j1、j2、j3、j4、j5、j6、gripper。列名来自快照，整批关节必须同名同序，相机名集合一致且同名视角的分辨率一致。相机按录制方向原尺寸解码为 RGB24，H.264 / yuv420p 有损编码，官方默认返回 [0,1] 浮点 CHW。保留绝对目标和真实夹爪角度，模型端负责归一化、相对动作、图像缩放和维度补齐。
 
 ### 从 RAW 到连续片段
 
-1. 只接受 v2、encoder、训练候选且质量有效的记录。核对配置快照 SHA-256、列名、有限值、标定范围和相邻跳变。按周期时间关联两份 CSV，确保操控臂采样 ≤ 命令写完 ≤ 反馈时刻，并检查周期次序。操控臂角度和未来实测反馈都不能充当动作标签。
+1. 只接受 v2、encoder、训练候选且质量有效的记录。核对配置快照 SHA-256、列名、有限值、标定范围和相邻跳变。按周期时间关联 joints.csv、telemetry.csv 和 motion.csv，确保操控臂采样 ≤ 命令写完 ≤ 反馈时刻，并检查周期次序。操控臂角度和未来实测反馈都不能充当动作标签。
 2. 用原录制阈值重新运行 `inspect_streams`，检查覆盖率、首尾、最大间隔、平均帧率和交集。核对录制频率下的候选数，每路 MP4 都须完整解码，分辨率和帧数与快照、逐帧表及元数据一致。超出录制质量阈值的断点使该条不合格。
 3. `train.convert.align.training_rows` 和转换器共享 `training_indices`。从关节与所有视频起点的最大值开始，每步 1/fps 秒，终点不超过任一相机末帧及末条指令减一步。状态与各路图像独立匹配 t，按 command_timestamp 匹配 t + 1/fps，最近邻容差各为半步。动作必须晚于反馈。无匹配则跳过，禁止插值和外推。单独调用 training_rows 默认采用录制帧率，转换命令默认 20 Hz。
 4. 即使采集合格，重采样也可能缺行。任何不相邻网格分成不同输出 episode，保留单行段。每段重置时钟和帧号。动作块从当前行开始，边界外的填充值由 `action_is_pad` 标识，训练损失要屏蔽这些位置。
 
 ### 追溯和标注
 
-`source_map.json` 保存本体标识、关节名、图像尺寸、采样频率、每条源记录的流质量统计和输出段列表。每项记录源目录、段序号、目标 episode、帧数、快照摘要、任务、结果和首末 RAW 网格时间。可按 grid_start + frame_index / fps 还原源网格时刻，结合原始时间戳重建被选中的指令、回读和帧号。请保持 RAW 不变。新导出使用本地标识 `local/armvla`，默认本体类型为 `single_arm_7d`。如无 `source_map.json`，查看器和验证器会读取根目录中唯一符合来源映射结构的 JSON。存在多份时，需将正确的一份命名为 `source_map.json`。
+`source_map.json` 保存本体标识、关节名、遥测单位 `telemetry_units`、图像尺寸、采样频率、每条源记录的流质量统计和输出段列表。每项记录源目录、段序号、目标 episode、帧数、快照摘要、任务、结果和首末 RAW 网格时间。可按 grid_start + frame_index / fps 还原源网格时刻，结合原始时间戳重建被选中的指令、回读和帧号。请保持 RAW 不变。新导出使用本地标识 `local/armvla`，默认本体类型为 `single_arm_7d`。如无 `source_map.json`，查看器和验证器会读取根目录中唯一符合来源映射结构的 JSON。存在多份时，需将正确的一份命名为 `source_map.json`。
 
 `quality.valid` 表示采集通过，`training_candidate` 表示具备候选样本。任务是否完成单独记录。没有显式标注或值为 null 时为 `unknown`。兼容可选的布尔 `meta.success`，分别映射为 `success` 和 `failure`。三种结果都可导出，训练前另行决定筛选策略。未来可按源 ID 和 RAW 秒数另存子任务区间、人工复核和安装版本，无须重写原录制。

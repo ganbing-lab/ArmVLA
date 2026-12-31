@@ -13,7 +13,12 @@ os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 import torch
 from safetensors.torch import load_file, save_file
 
-from .inputs import input_layout, require
+from train.convert.validate import require
+from train.evaluation import policies
+from train.evaluation.data import destination
+from train.observations import STATE
+
+from .inputs import input_layout
 from .windows import Windows, fingerprint, normalize
 
 BASE_FILES = ("config.json", "model.safetensors", "policy_preprocessor.json")
@@ -30,13 +35,17 @@ def arguments(argv=None):
     parser.add_argument("--config", choices=["single_arm"], default="single_arm",
                         help="单臂七维绝对关节训练，目前仅支持 single_arm")
     parser.add_argument("--cameras", nargs=2, default=["chest", "wrist"])
-    parser.add_argument("--holdout", type=int, help="按源轨迹留出末尾 N 条，默认有两条及以上时留一条")
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument("--holdout", type=int, help="按正式源轨迹留出末尾 N 条，默认有两条及以上时留一条")
+    split.add_argument("--plan", type=Path, help="复用 train.evaluation 的正式划分计划，最长 30 步")
     parser.add_argument("--tune", choices=("prompts", "action", "full"), default="action")
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--steps", type=int, default=100, help="含已完成步数的目标总步数")
     parser.add_argument("--save-every", type=int, default=1000)
-    parser.add_argument("--eval-samples", type=int, default=8)
+    evaluation = parser.add_mutually_exclusive_group()
+    evaluation.add_argument("--eval-samples", type=int, default=8)
+    evaluation.add_argument("--predictions", type=Path, help="evaluate 时逐帧导出预测及计划至新目录，供统一评分")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
     if min(args.steps, args.batch_size, args.save_every, args.eval_samples) < 1 or not 0 < args.lr < 1:
@@ -45,6 +54,10 @@ def arguments(argv=None):
         args.checkpoint = args.output / "checkpoints/last"
     if args.mode in ("train", "check") and args.checkpoint:
         parser.error("使用 resume 或 evaluate 加载训练结果")
+    if args.mode in ("resume", "evaluate") and (args.plan or args.holdout is not None):
+        parser.error("续训和评估沿用检查点中的划分，不能重新指定 --plan 或 --holdout")
+    if args.predictions and args.mode != "evaluate":
+        parser.error("--predictions 仅用于 evaluate")
     return args
 
 
@@ -119,9 +132,17 @@ def save(run, step, params, metadata, optimizer, sampler):
     plot_loss(run, step)
 
 
+def predict_absolute(policy, batch, data):
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=batch[STATE].is_cuda):
+        prediction = policy.predict_action_chunk(batch).float().cpu()
+    require(prediction.shape == (1, data.steps, 7) and torch.isfinite(prediction).all(),
+            "预测必须是完整的七维动作块")
+    return normalize(prediction, data.meta["action"], inverse=True)
+
+
 @torch.inference_mode()
 def evaluate(policy, processor, layout, data, count):
-    require(data.valid, "没有留出集，无法评估")
+    require(data.valid, "没有完整的留出窗口，短片段可用 --predictions 逐帧评估")
     policy.eval()
     errors = []
     indices = torch.linspace(0, len(data.valid)-1, min(len(data.valid), count)).long().tolist()
@@ -129,14 +150,39 @@ def evaluate(policy, processor, layout, data, count):
         torch.manual_seed(42)
         for n in indices:
             batch, target = data.batch([data.valid[n]], layout, processor)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                prediction = policy.predict_action_chunk(batch).float().cpu()
-            require(prediction.shape == target.shape and torch.isfinite(prediction).all(),
-                    "预测必须是完整的七维动作块")
-            absolute = normalize(prediction, data.meta["action"], inverse=True)
+            absolute = predict_absolute(policy, batch, data)
             errors.append((absolute - target).abs().mean((0, 1)))
     mae = torch.stack(errors).mean(0)
     return dict(zip(data.meta["names"], mae.tolist(), strict=True))
+
+
+@torch.inference_mode()
+def replay(policy, processor, layout, data, checkpoint, output):
+    """Replay only current RGB and position. The shared scorer masks out-of-episode targets."""
+    require(data.plan, "没有留出集，无法逐帧评估")
+    horizon = data.plan["options"]["horizon"]
+    policy.eval()
+    device = next(policy.parameters()).device
+
+    def factory():
+        policy.reset()
+
+        def step(frame):
+            sample = {STATE: torch.from_numpy(frame[STATE]), "task": frame["task"]}
+            for key in layout.values():
+                sample[key] = torch.from_numpy(frame[key]).permute(2, 0, 1).float().div_(255)
+            batch = data.inputs([sample], layout, processor)
+            return predict_absolute(policy, batch, data)[0, :horizon].numpy()
+
+        return step
+
+    with destination(output, data.dataset.root, checkpoint) as root:
+        (root / "plan.json").write_text(json.dumps(data.plan, ensure_ascii=False, indent=2), encoding="utf8")
+        policies.run(data.dataset, data.plan, root / "predictions.jsonl", factory, images=True,
+                     synchronize=torch.cuda.synchronize if device.type == "cuda" else None,
+                     name="X-VLA", checkpoint=fingerprint(checkpoint, ("recipe.json", "adapter.safetensors")),
+                     processor="xvla-single-arm-position-v1", device=str(device),
+                     training_sources=data.plan["training_sources"])
 
 
 def run(args):
@@ -148,6 +194,7 @@ def run(args):
     start = 0
     if checkpoint:
         saved = json.loads((checkpoint / "recipe.json").read_text(encoding="utf-8"))
+        require("dataset_id" in saved["data"], "旧检查点缺少可验证的正式数据划分，请用新导出重新训练")
         start = saved["step"]
         options = saved["options"]
         if args.mode == "resume":
@@ -155,10 +202,11 @@ def run(args):
             require(args.steps > start, f"--steps 要大于已完成的 {start} 步")
     else:
         options = {k: vars(args)[k] for k in ("cameras", "holdout", "batch_size", "lr", "seed", "tune")}
+        options["plan"] = policies.load_plan(args.plan) if args.plan else None
         if args.mode == "train":
             require(not run_dir.exists() and not any(run_dir.is_relative_to(p) for p in (root, base, tokenizer)),
                     "请使用新的独立输出目录，续训使用 resume")
-    data = Windows(root, options["cameras"], 30, options["holdout"])
+    data = Windows(root, options["cameras"], 30, options["holdout"], plan=options["plan"])
     metadata = dict(options=options, data=data.meta, base=fingerprint(base, BASE_FILES),
                     tokenizer=fingerprint(tokenizer, TOKEN_FILES))
     if checkpoint:
@@ -175,6 +223,8 @@ def run(args):
           f"tune={options['tune']}, batch={options['batch_size']}", flush=True)
     if args.mode == "check":
         return
+    if args.mode == "evaluate":
+        require(data.plan, "没有留出集，无法评估")
     require(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "训练和离线评估需要支持 BF16 的 CUDA GPU")
     torch.manual_seed(options["seed"])
     sampler = torch.Generator().manual_seed(options["seed"])
@@ -189,7 +239,11 @@ def run(args):
                 param.copy_(weights[name])
         del weights
     if args.mode == "evaluate":
-        print("held-out MAE", evaluate(policy, processor, layout, data, args.eval_samples))
+        if args.predictions:
+            replay(policy, processor, layout, data, checkpoint, args.predictions)
+            print(f"已导出 {data.plan['evaluation_frames']} 帧预测 · {args.predictions}")
+        else:
+            print("held-out MAE", evaluate(policy, processor, layout, data, args.eval_samples))
         return
     groups = [{"params": [p for k, p in params.items() if k.startswith("model.vlm.") == vlm],
                "lr": options["lr"] * (0.1 if vlm else 1)} for vlm in (False, True)]

@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 
 from .mapping import read_mapping
-from .raw import ACTION, STATE, finish_frames, image_key, inspect_batch, manifest, selected_frames
+from train.observations import ACTION, observation_keys, pack_observation, vector_columns
+from .raw import finish_frames, image_key, inspect_batch, manifest, selected_frames
 from .to_lerobot import REPO, features
 
 
@@ -34,7 +35,7 @@ def references(sources):
 
 
 def check_stats(ds, vectors, cameras):
-    for key in (STATE, ACTION, *(image_key(c) for c in cameras)):
+    for key in (*vectors, *(image_key(c) for c in cameras)):
         stats = ds.meta.stats[key]
         require(stats["count"].item() > 0, f"{key}: empty stats")
         shape = (7,) if key in vectors else (3, 1, 1)
@@ -54,9 +55,10 @@ def check_stats(ds, vectors, cameras):
             require(stats["min"].min() >= 0 and stats["max"].max() <= 1, f"{key}: RGB range")
 
 
-def check_local_shards(root, records, windows):
+def check_local_shards(root, records, windows, units):
     """Check the same local reader used by LeRobot before its Hub fallback can run."""
     from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
+    import pyarrow.parquet as pq
     from .streaming import BatchVideoReader
 
     for name in ("meta/info.json", "meta/tasks.parquet", "meta/stats.json"):
@@ -78,6 +80,9 @@ def check_local_shards(root, records, windows):
     for name in reader.get_episodes_file_paths():
         path = (root / name).resolve()
         require(path.is_relative_to(root) and path.is_file(), f"missing or external shard: {name}")
+        if path.suffix == ".parquet":
+            schema = pq.read_schema(path)
+            vector_columns(units, schema.names)
     require(reader.try_load(), "local dataset is incomplete")
     return reader
 
@@ -93,9 +98,11 @@ def validate(raw, dataset, progress=None):
     ids = list(dict.fromkeys(record["source"] for record in report["episodes"]))
     # references() validates every RAW frame, including the tail, in the comparison pass.
     sources = inspect_batch(Path(raw), ids, fps, check_video=False)
-    require(report == manifest(sources, fps, report["robot_type"]), "RAW mapping mismatch")
+    units = report.get("telemetry_units")
+    columns = vector_columns(units)
+    require(report == manifest(sources, fps, report["robot_type"], units), "RAW mapping mismatch")
     windows = {ACTION: [-1 / fps, 0, 1 / fps]}
-    reader = check_local_shards(root, report["episodes"], windows)
+    reader = check_local_shards(root, report["episodes"], windows, units)
     ds = LeRobotDataset(repo_id=REPO, root=root, video_backend="pyav", token=False, delta_timestamps=windows)
     ds.reader = reader
     require(ds.meta.info.codebase_version == "v3.0" and ds.fps == fps, "version/fps mismatch")
@@ -107,7 +114,10 @@ def validate(raw, dataset, progress=None):
     cameras = sources[0].shapes
     require({k for k in ds.features if k.startswith("observation.images.")} ==
             {image_key(c) for c in cameras}, "camera features mismatch")
-    for key, spec in features(sources[0]).items():
+    vector_columns(units, ds.features, ds.meta.stats)
+    keys = observation_keys(ds.features)
+    for key, spec in features(sources[0], units).items():
+        require(key in ds.features, f"missing feature: {key}")
         actual = ds.features[key]
         require(actual["dtype"] == spec["dtype"] and tuple(actual["shape"]) == spec["shape"]
                 and list(actual["names"]) == spec["names"], f"feature mismatch: {key}")
@@ -118,12 +128,14 @@ def validate(raw, dataset, progress=None):
     batch_size = max(1, min(12, 12_000_000 // pixels))
     loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0)
     expected = references(sources)
-    vectors = {STATE: [], ACTION: []}
+    vectors = {key: [] for key in columns.values()}
     errors = dict.fromkeys(cameras, 0.0)
     delays = []
     count = 0
     for batch in loader:
-        require(batch[STATE].dtype == batch[ACTION].dtype == torch.float32, "expected float32")
+        require(all(batch[key].dtype == torch.float32 for key in vectors), "expected float32")
+        inputs = pack_observation(batch, keys=keys)
+        require(inputs.shape == (len(batch["task"]), 7 * len(keys)), "training input shape")
         for j, task in enumerate(batch["task"]):
             ep, language, rows, i, rgb = next(expected)
             row = rows[i]
@@ -136,10 +148,10 @@ def validate(raw, dataset, progress=None):
             require(delay > 0 and abs(row["action_timestamp"] - row["timestamp"] - 1 / fps)
                     <= 0.5 / fps, f"{where}: command timing")
             delays.append(delay)
-            vectors[STATE].append(row["state"])
-            vectors[ACTION].append(row["action"])
             window = [rows[k]["action"] for k in (max(i - 1, 0), i, min(i + 1, len(rows) - 1))]
-            for key, values in ((STATE, row["state"]), (ACTION, window)):
+            for field, key in columns.items():
+                vectors[key].append(row[field])
+                values = window if key == ACTION else row[field]
                 np.testing.assert_array_equal(batch[key][j].numpy(), np.asarray(values, np.float32),
                                               err_msg=f"{where}: {key}")
             require(batch["action_is_pad"][j].tolist() == [i == 0, False, i == len(rows) - 1],
@@ -161,7 +173,8 @@ def validate(raw, dataset, progress=None):
     return dict(episodes=ds.num_episodes, frames=count, fps=fps, tasks=tasks,
                 shapes=report["shapes"], max_rgb_mae=errors, batch_size=loader.batch_size,
                 action_delay_ms=[1000 * min(delays), 1000 * max(delays)],
-                stats="passed", windows="passed")
+                stats="passed", windows="passed", observation_keys=list(keys), observation_dim=7 * len(keys),
+                test_only_sources=[s.display_name for s in sources if s.test_only])
 
 
 def main():

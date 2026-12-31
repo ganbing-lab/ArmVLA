@@ -10,14 +10,18 @@ Episode 录制器
 """
 
 import csv
+from contextlib import ExitStack
 import math
 from queue import Empty
 from ..services.diagnostics import provenance, save_json
+from ..services.session import JointTelemetry
+from .. import telemetry
 from ..services.validation import inspect_streams
 import os
 import threading
 import time
 from datetime import datetime
+from uuid import uuid4
 from typing import Optional
 
 from ..timestamps import (joint_names, load_commands, load_frame_timestamps,
@@ -45,8 +49,10 @@ class EpisodeRecorder:
         fps: int = 30,
         operator: str = 'operator',
         config=None,
+        *, clock=None,
     ):
         self.config = config or {}
+        self._clock = clock if clock is not None else lambda: time.perf_counter()
         policy = self.config.get('recording', {})
         for key in ('max_step_rad', 'max_gap_sec', 'min_fps_ratio', 'min_overlap_ratio'):
             value = policy.get(key, 1)
@@ -94,7 +100,7 @@ class EpisodeRecorder:
         """当前录制时长（秒），未录制时返回 0"""
         if not self._recording:
             return 0.0
-        return time.perf_counter() - self._start_time
+        return self._clock() - self._start_time
 
     @property
     def frame_count(self) -> int:
@@ -152,25 +158,25 @@ class EpisodeRecorder:
         self._last_row_ts = 0.0
         self._sample_error = None
         self._report = {}
-        self._motion = None
+        self._motion = self._telemetry = None
+        self._tables = ExitStack()
         self._queue = None
 
         self._csv_file = None
         opening_video = False
         try:
             # 先创建关节 CSV，所有相机使用同一个起始时刻。
-            self._csv_file = open(os.path.join(ep_dir, 'joints.csv'), 'w', newline='', encoding='utf-8')
-            self._csv_writer = csv.writer(self._csv_file)
-            self._csv_writer.writerow(['timestamp', *self.names])
+            self._csv_file, self._csv_writer = self._open_table('joints.csv', ['timestamp', *self.names])
             self.version = provenance(ep_dir, self.config)
             if self.channel:
-                self._motion = open(os.path.join(ep_dir, 'motion.csv'), 'w', newline='', encoding='utf8')
-                self._motion_writer = csv.writer(self._motion)
-                self._motion_writer.writerow([
+                self._motion, self._motion_writer = self._open_table('motion.csv', [
                     'timestamp', 'command_timestamp', *['command_' + n for n in self.names],
                     'controller_timestamp', *[f'controller_{i}' for i in self.mirror.controller_arm.ids]])
+                if self.mirror.read_feedback:
+                    self._telemetry, self._telemetry_writer = self._open_table(
+                        telemetry.FILENAME, telemetry.header(self.names))
                 self._queue = self.channel.attach()
-            self._start_time = time.perf_counter()
+            self._start_time = self._clock()
             self._csv_file.flush()
             # 开始视频录制（同时写 *_frames.csv 时间戳）
             opening_video = True
@@ -223,13 +229,15 @@ class EpisodeRecorder:
             secondary.append(detail)
             exc.add_note(detail)
 
+    def _open_table(self, filename, header):
+        path = os.path.join(self._episode_dir, filename)
+        table = self._tables.enter_context(open(path, 'w', newline='', encoding='utf-8'))
+        writer = csv.writer(table)
+        writer.writerow(header)
+        return table, writer
+
     def _close_tables(self):
-        try:
-            if self._csv_file is not None:
-                self._csv_file.close()
-        finally:
-            if self._motion is not None:
-                self._motion.close()
+        self._tables.close()
 
     def freeze(self):
         """Stop accepting samples; finalization can run on another thread."""
@@ -301,8 +309,13 @@ class EpisodeRecorder:
             **self.version,
             'schema_version': 2 if self.channel else 1,
             'motion_file': 'motion.csv' if self.channel else None,
+            'telemetry_file': telemetry.FILENAME if self._telemetry is not None else None,
             'training_candidate': bool(self.config and self._report.get('training_rows')),
             'episode_id': os.path.basename(self._episode_dir),
+            'recording_id': uuid4().hex,
+            'display_name': os.path.basename(self._episode_dir),
+            'test_only': self._telemetry is None,
+            'telemetry_source': 'servo' if self._telemetry is not None else None,
             'task':       self._task,
             'language':   self._language,
             'date':       datetime.now().strftime('%Y-%m-%d'),
@@ -316,6 +329,10 @@ class EpisodeRecorder:
             'timestamp_files': timestamp_files,
             'notes':      '',
         }
+        # Mark simulated recordings before the only successful publication point.
+        if self.config.get('virtual_hardware'):
+            meta.update(test_only=True, telemetry_source='simulated',
+                        display_name=meta['episode_id'] + '【虚拟硬件，仅用于测试流程】')
         save_json(self._episode_dir, 'meta.json', meta)
 
     def _validate_joint_coverage(self, frame_counts, timestamp_files):
@@ -333,6 +350,9 @@ class EpisodeRecorder:
         self._report = inspect_streams(joint_ts, streams, getattr(self, '_duration', joint_ts[-1]),
                                        self.fps, self.config.get('recording', {}),
                                        self.config.get('cameras', {}))
+        if self._telemetry is not None:
+            self._report['telemetry_count'] = sum(
+                1 for _ in telemetry.iter_telemetry(self._episode_dir, self.names, joint_ts))
         if self.channel and self.mirror.read_feedback:
             self._report['training_rows'] = sum(
                 1 for _ in training_indices(joint_ts, commands, streams, self.fps))
@@ -357,6 +377,12 @@ class EpisodeRecorder:
                         or not cycle.controller_time <= cycle.command_time <= cycle.timestamp):
                     raise ValueError('不完整的控制周期')
                 rel = cycle.timestamp - self._start_time
+                if self._telemetry is not None:
+                    if (not cycle.telemetry or len(cycle.telemetry) != len(self.names)
+                            or any(not isinstance(j, JointTelemetry) or not all(map(math.isfinite, j))
+                                   for j in cycle.telemetry)):
+                        raise ValueError('执行臂遥测缺失或无效')
+                    self._telemetry_writer.writerow([rel, *(v for j in cycle.telemetry for v in j)])
                 self._motion_writer.writerow([rel, cycle.command_time - self._start_time,
                                               *cycle.command, cycle.controller_time - self._start_time,
                                               *cycle.controller])
@@ -366,6 +392,8 @@ class EpisodeRecorder:
                 if self._frame_count % 50 == 0:
                     self._csv_file.flush()
                     self._motion.flush()
+                    if self._telemetry is not None:
+                        self._telemetry.flush()
         except Exception as exc:
             self._sample_error = exc
 
