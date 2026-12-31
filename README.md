@@ -187,7 +187,7 @@ wrist_frames.csv    frame_index,timestamp     # 与 wrist.mp4 帧顺序一一对
 
 ## 快速开始
 
-**Windows x64 一键启动**　将项目放在非 C 盘，双击 [SymArm.cmd](SymArm.cmd) 自动生成根目录的 `SymArm.exe`，安装或复用本地虚拟环境并打开本地工作台。仅将 EXE 复制到非 C 盘的空文件夹时，它会从 GitHub 下载并自动更新工作台。两种模式的运行文件都保存在 EXE 所在目录下，详见[启动器说明](docs/launcher.md)。
+**Windows x64 绿色启动**　在项目根目录双击 [SymArm.cmd](SymArm.cmd)，自动生成带图标的 `SymArm.exe` 并打开本地工作台。单独使用时，把 EXE 放入任意盘的可写空文件夹即可从 GitHub 下载工作台并自动更新。安装位置跟随 EXE，支持 C 盘。详见[启动器说明](docs/launcher.md)。
 
 **从源码运行**　以下命令均从仓库根目录运行。
 

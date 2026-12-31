@@ -90,7 +90,7 @@ class Installation(unittest.TestCase):
     def fake_run(self, cwd, *args):
         if "venv" in args:
             python = cwd / args[-1] / up.PYTHON
-            python.parent.mkdir(parents=True)
+            python.parent.mkdir(parents=True, exist_ok="--allow-existing" in args)
             python.write_text(self.sha)
 
     def test_first_install_and_noop(self):
@@ -104,6 +104,24 @@ class Installation(unittest.TestCase):
         self.get.reset_mock()
         up.Installer(self.home).prepare(offline=True)
         self.get.assert_not_called()
+
+    def test_portable_move_repairs_both_venvs_before_offline_launch(self):
+        for name, version in ((".venv", "3.11.15"), (up.VIEWER, "3.13.9")):
+            runtime = f"cpython-{version}-windows-x86_64-none"
+            old = self.home / "old/.symarm/python" / runtime
+            (self.app / name / "pyvenv.cfg").write_text(f"home = {old}\nuv = 0.12.0\n", encoding="utf8")
+            new = self.home / "python" / runtime
+            new.mkdir(parents=True)
+            (new / "python.exe").touch()
+        up.Installer(self.home).prepare(offline=True)
+        self.get.assert_not_called()
+        self.assertEqual([call.args[-1] for call in self.run.call_args_list],
+                         [self.app / ".venv", self.app / up.VIEWER])
+        for call in self.run.call_args_list:
+            self.assertIn("--offline", call.args)
+            self.assertIn("--allow-existing", call.args)
+            self.assertTrue(call.args[-2].is_relative_to(self.home / "python"))
+        self.assertEqual((self.app / up.CONFIG).read_bytes(), b"contents")
 
     def test_update_preserves_user_files_and_reuses_environments(self):
         keep = (up.CONFIG, "dataset/test", "output/test", "train/.venv/test", "collect/local.py")

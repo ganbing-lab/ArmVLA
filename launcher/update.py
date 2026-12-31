@@ -187,6 +187,52 @@ class WorkbenchLaunch:
         if (self.home / "cancel").exists():
             raise SystemExit(0)
 
+    def runtime(self, version):
+        # uv's unversioned patch aliases on Windows are absolute junctions. Use the
+        # actual interpreter beside this EXE, even if a copy still exists elsewhere.
+        matches = {}
+        for path in (self.home / "python").glob("cpython-*-windows-x86_64-none"):
+            release = path.name.removeprefix("cpython-").removesuffix("-windows-x86_64-none")
+            if not re.fullmatch(r"3\.\d+\.\d+", release) or version not in (release, release.rsplit(".", 1)[0]):
+                continue
+            exe = path / "python.exe"
+            if exe.resolve() == exe and exe.is_file():
+                matches[int(release.split(".")[-1])] = exe
+        return matches[max(matches)] if matches else None
+
+    def relocate(self, folder):
+        # uv's Windows launcher may embed an absolute path as well as pyvenv.cfg.
+        # Leave developer environments and their activation scripts alone.
+        env = self.app / folder
+        cfg = env / "pyvenv.cfg"
+        if not cfg.is_file() or cfg.resolve() != cfg:
+            return
+        lines = cfg.read_text(encoding="utf8", errors="replace").splitlines()
+        settings = dict(line.split(" = ", 1) for line in lines if " = " in line)
+        old = Path(settings.get("home", ""))
+        match = re.fullmatch(r"cpython-(3\.\d+(?:\.\d+)?)-windows-x86_64-none", old.name)
+        if (not match or "uv" not in settings or old.parent.parts[-2:] != (".symarm", "python")
+                or old.parent == self.home / "python"):
+            return
+        runtime = self.runtime(match[1])
+        if not runtime:
+            raise FileNotFoundError(f"未找到随目录移动的 Python {match[1]}，请检查 {self.home / 'python'}")
+        for path in (env / "Scripts", env / "Lib/site-packages"):
+            if path.resolve() != path:
+                raise ValueError(f"虚拟环境路径包含链接 {path}")
+        self.cancelled()
+        status(41, "正在适配新目录", str(env))
+        run(self.home, self.uv, "--no-config", "--no-progress", "venv", "--offline", "--no-project",
+            "--allow-existing", "--relocatable", "--python", runtime, env)
+
+    def relocate_environments(self):
+        self.relocate(".venv")
+        try:
+            self.relocate(VIEWER)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            traceback.print_exc(file=sys.stdout)
+            self.warning = "查看器路径更新失败，请检查运行目录"
+
     def start(self, check):
         self.cancelled()
         status(97, "正在打开工作台" if not check else "正在检查工作台",
@@ -220,7 +266,7 @@ class LocalProject(WorkbenchLaunch):
         python = env / PYTHON
         if not env.exists():
             self.uv_run("python", "install", "--no-bin", "--no-registry", version)
-            self.uv_run("venv", "--managed-python", "--python", version, env)
+            self.uv_run("venv", "--relocatable", "--managed-python", "--python", self.runtime(version) or version, env)
         elif not (env / "pyvenv.cfg").is_file() or not python.is_file():
             raise ValueError(f"已有目录不是可用的虚拟环境，请检查 {env}")
         # Install only the pinned packages. Never clear a developer's venv or remove extra packages.
@@ -234,6 +280,7 @@ class LocalProject(WorkbenchLaunch):
         missing = sorted(name for name in REQUIRED if not (self.app / name).is_file())
         if missing:
             raise ValueError("本地项目缺少文件 " + ", ".join(missing))
+        self.relocate_environments()
         if offline:
             if not (self.app / ".venv" / PYTHON).is_file():
                 raise RuntimeError("本地工作台环境尚未安装，请先联网启动")
@@ -288,12 +335,13 @@ class Installer(WorkbenchLaunch):
         run(self.new, self.uv, "--no-config", "--no-progress", *args)
 
     def environment(self, name, version):
-        self.uv_run("venv", "--relocatable", "--managed-python", "--python", version, name)
+        python = self.runtime(version) or version
+        self.uv_run("venv", "--relocatable", "--managed-python", "--python", python, name)
         if name == VIEWER:
             self.uv_run("pip", "install", "--no-build", "--python", f"{VIEWER}/{PYTHON}",
                         "-r", REQUIREMENTS)
         else:
-            self.uv_run("sync", "--managed-python", "--python", version, "--locked",
+            self.uv_run("sync", "--managed-python", "--python", python, "--locked",
                         "--extra", "upload", "--no-build", "--no-install-project")
 
     def intact(self):
@@ -354,6 +402,8 @@ class Installer(WorkbenchLaunch):
 
     def prepare(self, offline, repair=False):
         healthy = self.intact()
+        if healthy and (offline or not repair):
+            self.relocate_environments()
         if offline:
             if not healthy:
                 raise RuntimeError("本地版本不完整，请联网安装")

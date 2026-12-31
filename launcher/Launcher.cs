@@ -136,8 +136,6 @@ internal sealed class Launcher : Form
         {
             // Always use the executable's own directory, even when started from a shortcut.
             string root = AppDomain.CurrentDomain.BaseDirectory;
-            if (String.Equals(Path.GetPathRoot(root), @"C:\", StringComparison.OrdinalIgnoreCase))
-                throw new IOException("请将 SymArm.exe 或整个项目移至非 C 盘的可写目录后再启动。");
             bool source = File.Exists(Path.Combine(root, @"collect\ui\workbench.py")) ||
                           File.Exists(Path.Combine(root, @"launcher\update.py"));
             if (source && (!File.Exists(Path.Combine(root, @"collect\ui\workbench.py")) ||

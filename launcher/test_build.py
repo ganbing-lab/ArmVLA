@@ -42,6 +42,21 @@ class WindowsBuild(unittest.TestCase):
 
             mark = (root / "output/icons/SymArm.mark.png").read_bytes()
             self.assertTrue(b"SymArm.mark.png" in binary and mark in binary)
+            # Starting a single EXE from a shortcut must not depend on the CWD or AppData.
+            portable = root / "绿色版"
+            portable.mkdir()
+            program = portable / exe.name
+            shutil.copyfile(exe, program)
+            profile = root / "user-profile"
+            launch = subprocess.run([program, "--offline", "--check"], cwd=folder,
+                                    env=dict(os.environ, LOCALAPPDATA=str(profile), APPDATA=str(profile)),
+                                    timeout=30)
+            self.assertEqual(launch.returncode, 1)  # No Python on a first, offline launch.
+            log = (portable / ".symarm/launcher.log").read_text(encoding="utf8")
+            self.assertIn(f"Portable: {portable / '.symarm'}", log)
+            self.assertFalse((Path(folder) / ".symarm").exists())
+            self.assertFalse((profile / "SymArm").exists())
+
             stamp = exe.stat().st_mtime_ns
             build()
             self.assertEqual(exe.stat().st_mtime_ns, stamp)

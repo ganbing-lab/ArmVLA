@@ -34,8 +34,9 @@ internal sealed class Bootstrap
         check = verify;
         uv = Path.Combine(home, @"tools\uv.exe");
         string project = Path.Combine(Directory.GetParent(home).FullName, @".venv\Scripts\python.exe");
-        python = source && File.Exists(project) ? project :
-            Path.Combine(home, @"python\cpython-3.11.15-windows-x86_64-none\python.exe");
+        // A moved project's venv can still point to the previous folder.
+        string bundled = Path.Combine(home, @"python\cpython-3.11.15-windows-x86_64-none\python.exe");
+        python = source && !File.Exists(bundled) && File.Exists(project) ? project : bundled;
         LogPath = Path.Combine(home, "launcher.log");
     }
 

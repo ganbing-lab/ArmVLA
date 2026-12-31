@@ -5,5 +5,5 @@ __pycache__/
 *.log
 output/
 .vscode/
-/SymArm.exe
-/.symarm/
+SymArm.exe
+.symarm/

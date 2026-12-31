@@ -70,6 +70,34 @@ class LocalMode(unittest.TestCase):
             self.assertEqual(popen.call_args.args[0], [python, "-B", "-m", "collect.ui.workbench"])
             self.assertEqual(popen.call_args.kwargs["cwd"], self.root)
 
+    def test_moving_project_does_not_rewrite_external_or_current_venvs(self):
+        for folder, parent in ((".venv", self.root / "shared/uv"), (up.VIEWER, self.home)):
+            self.existing(folder)
+            runtime = parent / "python/cpython-3.11.15-windows-x86_64-none"
+            (self.root / folder / "pyvenv.cfg").write_text(f"home = {runtime}\nuv = 0.12.0\n", encoding="utf8")
+        self.local.prepare(True)
+        self.run.assert_not_called()
+
+    def test_moved_project_rebinds_only_to_its_own_python_offline(self):
+        self.existing(".venv")
+        old = self.root.parent / "上个目录/.symarm/python/cpython-3.11-windows-x86_64-none"
+        old.mkdir(parents=True)
+        (old / "python.exe").touch()  # The old copy still exists.
+        cfg = self.root / ".venv/pyvenv.cfg"
+        cfg.write_text(f"home = {old}\nuv = 0.12.0\n", encoding="utf8")
+        for version in ("3.11.9", "3.11.15", "3.13.9"):
+            python = self.home / f"python/cpython-{version}-windows-x86_64-none/python.exe"
+            python.parent.mkdir(parents=True)
+            python.touch()
+        self.local.prepare(True)
+        self.run.assert_called_once()
+        args = self.run.call_args.args
+        self.assertIn("--offline", args)
+        self.assertIn("--allow-existing", args)
+        self.assertNotIn("--clear", args)
+        self.assertEqual(args[-2], self.home / "python/cpython-3.11.15-windows-x86_64-none/python.exe")
+        self.assertEqual(args[-1], self.root / ".venv")
+
     def test_offline_fails_if_missing(self):
         with self.assertRaises(RuntimeError):
             self.local.prepare(True)
