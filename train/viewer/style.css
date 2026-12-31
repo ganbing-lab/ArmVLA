@@ -1121,3 +1121,41 @@ th:first-child {
     padding: 8px 4px;
   }
 }
+
+#analysisPanel {
+  width: min(520px, 92vw);
+}
+#analysisPanel .bar {
+  justify-content: space-between;
+}
+.analysisBody {
+  display: grid;
+  justify-items: start;
+  gap: 16px;
+  padding: 20px;
+  overflow-wrap: anywhere;
+}
+.analysisBody p {
+  margin: 0;
+}
+#analysisStatus {
+  color: var(--muted);
+}
+#reportLink, #analysis {
+  color: var(--accent);
+}
+@media (max-width: 1000px) {
+  header {
+    gap: 6px;
+    padding-right: 8px;
+  }
+  #keys, #qstatus, #analysis i, #convert i {
+    display: none;
+  }
+  #analysis {
+    margin-left: auto;
+  }
+  #convert {
+    margin-left: 0;
+  }
+}

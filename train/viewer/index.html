@@ -21,6 +21,7 @@
       </div>
       <div class="crumb"><i data-icon="database"></i><select id="dataset" aria-label="切换数据集" disabled></select></div>
       <button id="keys" class="quiet" title="快捷键"><i data-icon="keys"></i><span>快捷键</span></button>
+      <button id="analysis" disabled><i data-icon="wave"></i>数据集分析</button>
       <button id="convert" disabled><i data-icon="convert"></i><span id="jobButton">数据集转换</span></button>
       <button id="quality" disabled><i data-icon="shield"></i>质量检查<span id="qstatus"></span></button>
     </header>
@@ -113,6 +114,19 @@
         </section>
       </main>
     </div>
+    <dialog id="analysisPanel" aria-labelledby="analysisTitle">
+      <div class="bar">
+        <h2 id="analysisTitle">数据集分析</h2>
+        <button id="closeAnalysis" class="quiet" aria-label="关闭分析面板"><i data-icon="x"></i></button>
+      </div>
+      <div class="analysisBody">
+        <p id="analysisScope"></p>
+        <label><input type="checkbox" id="fullVideo" /> 逐帧解码检查视频（耗时较长）</label>
+        <button id="runAnalysis">生成分析报告</button>
+        <div id="analysisStatus" role="status"></div>
+        <a id="reportLink" target="_blank" rel="noopener" hidden>查看分析报告 ↗</a>
+      </div>
+    </dialog>
     <dialog id="conversion" aria-labelledby="jobTitle">
       <div class="bar">
         <h2 id="jobTitle"><i data-icon="convert"></i>LeRobot 数据集</h2>

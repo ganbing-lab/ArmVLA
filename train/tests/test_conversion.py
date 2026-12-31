@@ -83,6 +83,24 @@ def fixture(raw, name="episode_001", language="夹起螺丝刀", missing=(), off
 
 
 class TestPublication(unittest.TestCase):
+    def test_transient_windows_publish_lock(self):
+        from unittest.mock import Mock, patch
+
+        source = Mock()
+        error = PermissionError()
+        error.winerror = 5
+        with patch("train.convert.publish.os") as system, patch("train.convert.publish.sleep"):
+            system.name = "nt"
+            system.path.lexists.return_value = False
+            source.rename.side_effect = [error, None]
+            publish(source, "new")
+            self.assertEqual(source.rename.call_count, 2)
+            source.rename.side_effect = error
+            system.path.lexists.return_value = True
+            with self.assertRaises(PermissionError):
+                publish(source, "existing")
+            self.assertEqual(source.rename.call_count, 3)
+
     def test_publish_never_replaces_an_empty_directory(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
             source = Path(temp) / "complete"

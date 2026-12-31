@@ -101,7 +101,8 @@ class Viewer(ThreadingHTTPServer):
         self.labels = Labels(labels, self.raw)
         self.library = Catalog(self.raw)
         self.active = self.library
-        self.jobs = Jobs(self.raw, exports, dataset or legacy, self.activate)
+        self.report = None
+        self.jobs = Jobs(self.raw, exports, dataset or legacy, self.activate, self.analyze)
         if dataset:
             self.activate(dataset)
         elif auto:
@@ -113,6 +114,15 @@ class Viewer(ThreadingHTTPServer):
                     print(f"跳过无法对照的数据集 {path} · {exc}", flush=True)
         super().__init__(("127.0.0.1", port), Handler)
         self.host = f"127.0.0.1:{self.server_port}"
+
+    def analyze(self, output, full):
+        from train.analytics.__main__ import build
+
+        labels = self.labels.path
+        build(self.raw, output, labels=labels if labels.is_file() else None,
+              full_video=full, dataset=self.active.path)
+        # Serve only the completed report for this job. No paths come from the browser.
+        self.report = (self.jobs.snapshot()["id"], (output / "index.html").read_bytes())
 
     def activate(self, path, strict=False):
         view = Catalog(self.raw, path, self.library.videos) if path else self.library
@@ -162,16 +172,22 @@ class Handler(BaseHTTPRequestHandler):
         except ConnectionError:
             self.close_connection = True
 
-    def send_data(self, data, kind="application/json", status=200):
+    def send_data(self, data, kind="application/json", status=200, *, report=False):
         if kind == "application/json":
             data = json.dumps(data, allow_nan=False, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", kind if kind.startswith("image/") else kind + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy",
-                         "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; "
-                         "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        if report:
+            # The self-contained offline report has inline JS. Give it an opaque origin and no network.
+            self.send_header("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; "
+                             "style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                             "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        else:
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; "
+                             "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
         try:
             self.end_headers()
@@ -193,6 +209,9 @@ class Handler(BaseHTTPRequestHandler):
             if key == "api/catalog":
                 return self.send_data(dict(instance=view.instance, name=view.name, paired=bool(view.path),
                                            labels=str(s.labels.path), clips=s.summaries(view)))
+            report = s.report
+            if report and key == "api/report/" + report[0]:
+                return self.send_data(report[1], "text/html", report=True)
             if key == "api/job":
                 return self.send_data(s.jobs.snapshot())
             require(key.startswith(f"api/{view.instance}/"), "服务或数据集已更新，请刷新页面")

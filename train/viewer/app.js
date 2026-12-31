@@ -663,6 +663,7 @@ document.addEventListener("keydown", (e) => {
   if (
     !data ||
     $("modal").open ||
+    $("analysisPanel").open ||
     $("conversion").open ||
     e.altKey ||
     e.ctrlKey ||
@@ -785,6 +786,9 @@ function showStatus(job) {
 function setBusy(value, title = "数据集转换") {
   busy = value;
   $("settings").disabled = value;
+  if (!value) $("convert").disabled = false;
+  $("runAnalysis").disabled = value;
+  $("fullVideo").disabled = value;
   const picker = $("dataset");
   picker.title = value ? "任务完成后可切换数据集" : "切换数据集";
   if (value && !picker.querySelector("[data-wait]")) {
@@ -817,24 +821,50 @@ async function loadCatalog() {
   await select(0);
   await refreshOptions();
   $("convert").disabled = false;
+  $("analysis").disabled = false;
+  $("reportLink").hidden = true;
+  $("analysisStatus").textContent = "";
 }
+
+function analysisStatus(job) {
+  const done = job.status === "done";
+  $("reportLink").hidden = !done;
+  if (done) $("reportLink").href = "/api/report/" + job.id;
+  $("analysisStatus").textContent = done ? "已保存 · " + job.path :
+    job.status === "failed" ? job.log.at(-1) : "正在分析，可关闭面板继续浏览…";
+}
+
+$("analysis").onclick = () => {
+  pause();
+  $("analysisScope").textContent = "分析全部 RAW 录制和已有标注。" +
+    (catalog.paired ? "同时对照当前 LeRobot 数据集 · " + catalog.name : "切换至 LeRobot 数据集可同时检查对照关系。");
+  $("analysisPanel").showModal();
+};
+$("closeAnalysis").onclick = () => $("analysisPanel").close();
+$("runAnalysis").onclick = () => submitJob({ action: "analysis", full: $("fullVideo").checked });
 
 async function monitor(job) {
   clearTimeout(pollTimer);
-  showStatus(job);
+  const analyzing = job.action === "analysis";
+  if (analyzing) analysisStatus(job);
+  else showStatus(job);
   if (job.status === "running") {
-    setBusy(true, job.stage + "中…");
+    setBusy(true, analyzing ? "数据集转换" : job.stage + "中…");
+    if (analyzing) $("convert").disabled = true;
     pollTimer = setTimeout(async () => {
       try {
         await monitor(await get("/api/job"));
       } catch (err) {
-        jobError(err.message + "，请刷新页面查看任务状态");
+        if (analyzing) $("analysisStatus").textContent = err.message + "，请刷新页面查看任务状态";
+        else jobError(err.message + "，请刷新页面查看任务状态");
         setBusy(false, "重新连接");
       }
     }, 850);
     return;
   }
-  if (job.status === "done") {
+  if (analyzing) {
+    if (!$("analysisPanel").open) notify("请在数据集分析中查看结果", job.status === "done");
+  } else if (job.status === "done") {
     await loadCatalog();
     prepareForm();
     $("conversion").close();
@@ -854,7 +884,12 @@ async function submitJob(params) {
     clearRequests();
     stopThumbnails();
   }
-  setBusy(true, "准备中…");
+  if (params.action === "analysis") {
+    $("reportLink").hidden = true;
+    $("analysisStatus").textContent = "准备中…";
+    $("convert").disabled = true;
+  }
+  setBusy(true, params.action === "analysis" ? "数据集转换" : "准备中…");
   try {
     const job = await get(api("job"), { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(params) });
@@ -863,7 +898,8 @@ async function submitJob(params) {
     setBusy(false);
     $("dataset").value = options.current;
     if (params.action === "open") list();
-    if ($("conversion").open) jobError(err.message);
+    if ($("analysisPanel").open) $("analysisStatus").textContent = err.message;
+    else if ($("conversion").open) jobError(err.message);
     else notify(err.message);
   }
 }
@@ -886,7 +922,8 @@ $("convert").onclick = async () => {
       if (job.status === "running") await monitor(job);
       else {
         setBusy(false);
-        showStatus(job);
+        if (job.action !== "analysis") showStatus(job);
+        else $("jobReport").hidden = true;
       }
     } catch (err) {
       notify(err.message);
@@ -920,8 +957,8 @@ $("jobForm").onsubmit = (e) => {
 };
 
 loadCatalog().then(async () => {
-  if (location.hash === "#convert") return $("convert").click();
   const job = await get("/api/job");
+  if (job.action === "analysis") analysisStatus(job);
   if (job.status === "running") {
     prepareForm();
     await monitor(job);

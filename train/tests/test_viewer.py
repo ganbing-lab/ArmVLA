@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 
 from collect.timestamps import DEFAULT_NAMES
 from collect.telemetry import header, UNITS
+from train.convert.publish import publish
 from train.observations import VECTOR_COLUMNS
 
 try:
@@ -173,7 +174,7 @@ class ViewerTest(unittest.TestCase):
     def test_auto_discovery_and_switching(self):
         self.prepare()
         root = self.raw.parent / "exports"
-        self.ds.rename(root)
+        publish(self.ds, root)
         with Viewer(0, self.raw, None, self.labels, root, auto=True) as server:
             self.assertEqual(server.active.path, root)
             options = server.options(server.active)
@@ -193,7 +194,8 @@ class ViewerTest(unittest.TestCase):
         root = self.raw.parent / "exports"
         group = root / "pick"
         group.mkdir(parents=True)
-        path = self.ds.rename(group / "demo")
+        path = group / "demo"
+        publish(self.ds, path)
         mapping = path / "source_map.json"
         earlier = mapping.rename(path / "earlier.json")
         write(path / "notes.json", {"fps": 20, "episodes": []})
@@ -218,7 +220,7 @@ class ViewerTest(unittest.TestCase):
         self.prepare()
         root = self.raw.parent / "dataset"
         root.mkdir()
-        self.ds.rename(root / "lerobot")
+        publish(self.ds, root / "lerobot")
         with chdir(root.parent), Viewer(0, self.raw, None, self.labels, auto=True) as server:
             self.assertEqual(server.active.path, root / "lerobot")
             self.assertEqual(server.jobs.root, root / "lerobot-exports")
@@ -273,11 +275,46 @@ class ViewerTest(unittest.TestCase):
             self.assertEqual(list(destination.parent.iterdir()), [])
             self.assertIs(server.active, server.library)
 
+    def test_analytics_uses_current_export_and_viewer_labels_without_setup(self):
+        self.prepare()
+        with (patch("train.viewer.jobs.ROOT", self.raw.parent),
+              patch("train.viewer.jobs.needs_setup", return_value=True),
+              Viewer(0, self.raw, self.ds, self.labels) as server):
+            server.labels.save(server.clips[0], "success", None)
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            url = "http://" + server.host
+            instance = server.instance
+            try:
+                request = Request(url + f"/api/{instance}/job",
+                                  b'{"action":"analysis","full":true,"output":"ignored"}',
+                                  {"Content-Type": "application/json", "Origin": url})
+                with urlopen(request, timeout=5) as response:
+                    job = json.load(response)
+                server.jobs.thread.join(15)
+                state = server.jobs.snapshot()
+                self.assertEqual(state["status"], "done", state)
+                self.assertEqual(server.instance, instance)
+                root = Path(state["path"])
+                self.assertEqual(root.parent, self.raw.parent / "output")
+                summary = json.loads((root / "summary.json").read_text(encoding="utf8"))
+                self.assertTrue(summary["full_video"])
+                self.assertIn("paired", summary)
+                self.assertEqual(summary["items"][0]["outcome"], "success")
+                with urlopen(url + "/api/report/" + job["id"], timeout=5) as response:
+                    self.assertIn("sandbox allow-scripts", response.headers["Content-Security-Policy"])
+                    self.assertEqual(response.read(), (root / "index.html").read_bytes())
+                with self.assertRaises(HTTPError):
+                    urlopen(url + "/api/report/unknown", timeout=5)
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_job_api_origin_and_stale_instances(self):
         self.prepare()
         root = self.raw.parent / "exports"
         root.mkdir()
-        self.ds.rename(root / "pick")
+        publish(self.ds, root / "pick")
         with Viewer(0, self.raw, None, self.labels, root) as server:
             thread = threading.Thread(target=server.serve_forever)
             thread.start()

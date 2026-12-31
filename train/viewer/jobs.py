@@ -64,11 +64,12 @@ def datasets(root):
 
 
 class Jobs:
-    def __init__(self, raw, root, explicit, activate):
+    def __init__(self, raw, root, explicit, activate, analyze):
         self.raw = raw
         self.root = root
         self.explicit = explicit
         self.activate = activate
+        self.analyze = analyze
         self.lock = Lock()
         self.state = dict(status="idle", log=[])
         self.thread = None
@@ -91,9 +92,13 @@ class Jobs:
 
     def start(self, body, sources):
         action = body["action"]
-        require(action in ("convert", "open", "validate"), "未知操作")
+        require(action in ("convert", "open", "validate", "analysis"), "未知操作")
         params = dict(action=action, raw=str(self.raw))
-        if action == "convert":
+        if action == "analysis":
+            require(type(body.get("full", False)) is bool, "逐帧选项无效")
+            path = ROOT / "output" / ("analytics-" + uuid4().hex)
+            params["full"] = body.get("full", False)
+        elif action == "convert":
             path = target(self.root, body.get("group", ""), body["name"])
             fps, ids = body["fps"], body["sources"]
             require(type(fps) is int and fps in (10, 20, 30), "请选择 10、20 或 30 Hz")
@@ -112,7 +117,7 @@ class Jobs:
             else:
                 path = self.choices().get(key)
                 require(path is not None, "未找到该数据集")
-        setup = action != "open" and needs_setup()
+        setup = action in ("convert", "validate") and needs_setup()
         require(not setup or body.get("setup") is True, "请先确认安装独立转换环境")
         with self.lock:
             require(self.state["status"] != "running", "已有任务在运行")
@@ -208,13 +213,17 @@ class Jobs:
                 self.update("载入", f"已发布 · {path}")
             elif params["action"] == "validate":
                 self.command(worker, dict(params, dataset=str(path)))
-            self.update("载入", "正在载入轨迹和视频信息")
-            self.activate(path)
+            if params["action"] == "analysis":
+                self.update("分析", "正在检查 RAW 轨迹与标注")
+                self.analyze(path, params["full"])
+            else:
+                self.update("载入", "正在载入轨迹和视频信息")
+                self.activate(path)
         except Exception as exc:
             self.update("失败", f"{type(exc).__name__} · {exc}")
             status = "failed"
         else:
-            self.update("完成", "已载入数据集")
+            self.update("完成", "已生成分析报告" if params["action"] == "analysis" else "已载入数据集")
             status = "done"
         with self.lock:
             self.state["status"] = status
