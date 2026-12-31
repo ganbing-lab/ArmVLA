@@ -187,7 +187,9 @@ wrist_frames.csv    frame_index,timestamp     # 与 wrist.mp4 帧顺序一一对
 
 ## 快速开始
 
-以下命令均从仓库根目录运行。
+**Windows x64 一键启动**　双击 `SymArm.exe`，首次联网自动安装 Python、工作台和数据集查看器，之后每次启动检查 GitHub 更新。已有安装可离线使用。数据目录、更新范围和 EXE 构建方法见[启动器说明](docs/launcher.md)。
+
+**从源码运行**　以下命令均从仓库根目录运行。
 
 **安装依赖（uv）**
 
@@ -200,7 +202,7 @@ uv sync          # 自动创建 .venv 并安装依赖
 
 ### SymArm 灵臂共生工作台
 
-Windows 双击仓库根目录的 [SymArm.cmd](SymArm.cmd)。也可以运行 `uv run python -m collect.ui.workbench`。左侧选择功能，右侧设置参数并启动。仅打开工作台不会扫描串口、连接设备或启动本地服务。
+从源码运行时，Windows 用户可双击仓库根目录的 [SymArm.cmd](SymArm.cmd)。也可以运行 `uv run python -m collect.ui.workbench`。左侧选择功能，右侧设置参数并启动。仅打开工作台不会扫描串口、连接设备或启动本地服务。
 
 | 菜单 | 可用操作 |
 |---|---|
@@ -211,7 +213,7 @@ Windows 双击仓库根目录的 [SymArm.cmd](SymArm.cmd)。也可以运行 `uv 
 
 **独立上传窗口**　双击 [Upload.cmd](Upload.cmd)，或点工作台左下角的「服务器上传」。在「上传训练脚本」和「上传数据集」中分别选择来源、填写远端父目录和目录名。先预览清单，再确认上传。两个页签共用 SSH 连接配置，互不代传文件。首次使用、指纹核对和断点续传见[服务器上传说明](docs/upload.md)。
 
-首次使用数据集 WebUI，请先安装[查看器环境](docs/dataset_viewer.md#启动)。完整虚拟测试和网页转换使用[独立转换环境](docs/training.md#安装独立环境)，网页可在确认后安装。未安装时虚拟测试默认仅验证采集。
+从源码首次使用数据集 WebUI，请先安装[查看器环境](docs/dataset_viewer.md#启动)。完整虚拟测试和网页转换使用[独立转换环境](docs/training.md#安装独立环境)，网页可在确认后安装。未安装时虚拟测试默认仅验证采集。
 
 - **设备**　同一工作台一次只打开一个设备窗口。请在该窗口里停止录制、断开设备并关窗。请勿从其他程序同时操作同一串口。
 - **数据**　RAW 路径默认来自 `collect/config.yaml`。切换输入不改变采集保存位置。录制完成后再查看或分析。管理、分析与转换共用查看器，新增录制或更换路径后点「停止查看器」再打开。网页默认用 `output/annotations.json`，切换 RAW 库时请指定独立标注文件，分析自动读取当前标注。
