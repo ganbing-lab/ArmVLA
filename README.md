@@ -256,7 +256,7 @@ uv run python -m collect.ui.app
 
 采集界面、操控臂监视器、舵机滑块和直接创建 `FeetechBus` 的脚本，每次成功打开舵机串口都会启动一个独立 MuJoCo 窗口，无需开启相机、模仿或录制。扫描端口不会启动。`bus.close()` 断开时关闭窗口；手动关窗不影响真机，下次连接再打开。
 
-- 默认使用与项目根目录同级的 `Arm-Sim`，需要其 `model/arm.xml`、网格和已安装 `requirements-sim.txt` 的 `.venv`。其他位置请设置 `collect/config.yaml` 的 `simulation.directory`（相对于配置文件，例如 `../../Arm-Sim`）。启动失败只记录警告，不阻止串口控制。
+- 默认查找项目旁的 `Arm-Sim`。使用 Git 工作树时，若相邻目录中未找到它，还会在主仓库旁查找。仿真需要其 `model/arm.xml`、网格和已安装 `requirements-sim.txt` 的 `.venv`。其他位置请设置 `collect/config.yaml` 的 `simulation.directory`（相对于配置文件，例如 `../../Arm-Sim`）。启动失败只记录警告，不阻止串口控制。
 - 窗口只显示执行臂七个编码器按 `executor_servos.ids` 顺序标定的 J1–J6 和夹爪，不使用操控臂位置或目标指令。首帧前显示 `WAITING`；完整回读显示 `LIVE`；超过 0.25 秒没有新整帧，保留最后姿态并标记 `STALE`。
 - 优先复用已有的执行臂整组回读。连续 60 ms 没有整组读取时，在同一总线空闲时补发只读请求（写超时上限 4 ms，单次读写预算 8 ms），不写目标或扭矩。补读同时请求相邻的速度寄存器，仅以帧长区分迟到回复，不使用速度。即使 `recording.read_executor_feedback: false`，仿真仍需要实测回读，不改变录制来源。要关闭窗口和补读，把 `simulation.enabled` 设为 `false` 后重启采集程序。
 
