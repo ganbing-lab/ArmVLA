@@ -191,7 +191,7 @@ Phase 4 ── 部署闭环
 
 ### 用 Skydive 操作机械臂
 
-在 `skydive-ik` 分支的工作树根目录安装依赖后启动操作台。默认进入演练模式，自动打开独立的 Arm-Sim MuJoCo 窗口。窗口标注 `Skydive preview`，跟随虚拟编码器显示 IK、单关节和夹爪的姿态。演练按指令即时更新姿态，不模拟负载与接触。
+在 `Arm-Skydive` 目录（`skydive-control` 分支）启动操作台。用「末端控制 · IK」移动或旋转夹爪，用「关节调试」单独点动关节。默认进入演练模式，自动打开独立的 Arm-Sim MuJoCo 窗口。窗口标注 `Skydive preview`，跟随虚拟编码器显示 IK、单关节和夹爪的姿态。演练按指令即时更新姿态，不模拟负载与接触。
 
 ```powershell
 uv sync
