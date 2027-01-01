@@ -6,7 +6,7 @@ SymArm 灵臂共生是一款面向人机协作的背负式机械臂，旨在成�
 
 ## 快速开始
 
-1. 将 `SymArm.exe` 放进一个单独的可写文件夹，例如 `E:\SymArm`。C 盘也可以。需要校验文件时，参照[下载与校验](docs/launcher.md#下载与校验)。
+1. 将 `SymArm.exe` 放进一个单独的可写文件夹。需要校验文件时，参照[下载与校验](docs/launcher.md#下载与校验)。
 2. 双击 EXE。首次启动需要联网，启动器会下载工作台、安装 Python 和依赖，完成后自动打开工作台。无需预装 Git、Python 或 uv。
 3. 没有机械臂也能试用。选择「虚拟硬件测试」，勾选「仅测试采集与故障场景，跳过转换验证」，点「开始测试」。完成后到「数据集」点「最近虚拟录制」，再点「打开数据集 WebUI」回放。
 
@@ -43,7 +43,7 @@ SymArm 灵臂共生是一款面向人机协作的背负式机械臂，旨在成�
 下文中的 `collect/`、`train/`、`dataset/` 和 `output/` 都相对于工作台根目录。源码版使用仓库根目录，独立版使用 EXE 旁的 `.symarm\app\`。具体位置见[文件路径对照表](docs/launcher.md#文件放在哪里)。
 
 ```
-Arm/
+<项目根目录>/
 ├── SymArm.cmd                  # Windows 源码版入口，生成或更新 SymArm.exe
 ├── launcher/                   # 启动器源码、图标、构建脚本与更新逻辑
 ├── collect/                    # 【Windows】数据采集端
@@ -256,7 +256,7 @@ uv run python -m collect.ui.app
 
 采集界面、操控臂监视器、舵机滑块和直接创建 `FeetechBus` 的脚本，每次成功打开舵机串口都会启动一个独立 MuJoCo 窗口，无需开启相机、模仿或录制。扫描端口不会启动。`bus.close()` 断开时关闭窗口；手动关窗不影响真机，下次连接再打开。
 
-- 默认使用与 `Arm` 同级的 `Arm-Sim`，需要其 `model/arm.xml`、网格和已安装 `requirements-sim.txt` 的 `.venv`。其他位置请设置 `collect/config.yaml` 的 `simulation.directory`（绝对路径或相对于配置文件）。启动失败只记录警告，不阻止串口控制。
+- 默认使用与项目根目录同级的 `Arm-Sim`，需要其 `model/arm.xml`、网格和已安装 `requirements-sim.txt` 的 `.venv`。其他位置请设置 `collect/config.yaml` 的 `simulation.directory`（相对于配置文件，例如 `../../Arm-Sim`）。启动失败只记录警告，不阻止串口控制。
 - 窗口只显示执行臂七个编码器按 `executor_servos.ids` 顺序标定的 J1–J6 和夹爪，不使用操控臂位置或目标指令。首帧前显示 `WAITING`；完整回读显示 `LIVE`；超过 0.25 秒没有新整帧，保留最后姿态并标记 `STALE`。
 - 优先复用已有的执行臂整组回读。连续 60 ms 没有整组读取时，在同一总线空闲时补发只读请求（写超时上限 4 ms，单次读写预算 8 ms），不写目标或扭矩。补读同时请求相邻的速度寄存器，仅以帧长区分迟到回复，不使用速度。即使 `recording.read_executor_feedback: false`，仿真仍需要实测回读，不改变录制来源。要关闭窗口和补读，把 `simulation.enabled` 设为 `false` 后重启采集程序。
 

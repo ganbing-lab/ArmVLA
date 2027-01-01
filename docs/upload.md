@@ -18,8 +18,8 @@
 
 | 页签 | 本地来源示例 | 远端父目录 | 目录名 | 最终位置 |
 |---|---|---|---|---|
-| 上传训练脚本 | 包含 train.py 的训练工程 | `/home/ran/code` | `act-v1` | `/home/ran/code/act-v1` |
-| 上传数据集 | WebUI 导出的 LeRobot 目录 | `/home/ran/datasets` | `pick-v1` | `/home/ran/datasets/pick-v1` |
+| 上传训练脚本 | 包含 train.py 的训练工程 | `/srv/code` | `act-v1` | `/srv/code/act-v1` |
+| 上传数据集 | WebUI 导出的 LeRobot 目录 | `/srv/datasets` | `pick-v1` | `/srv/datasets/pick-v1` |
 
 **上传训练脚本**　可选单个 Python 或 Shell 脚本、外部代码目录，或点「本项目」打包当前工作树的训练支持代码。单个文件也会放进目标目录。代码目录保留相对路径，选择 Python、Shell、YAML、TOML、JSON、CFG、INI、requirements 文本、Dockerfile 和 Makefile。默认跳过隐藏目录、常见数据目录、虚拟环境、权重、日志、缓存和疑似密钥文件。含私钥标记的内容会阻止上传。过滤规则不能识别所有硬编码凭据，请核对清单和配置内容。项目自己的打包范围为 train 下的支持代码、配置与报告资源，以及必要的 collect 共享模块，不含完整权重训练入口。需要实际训练脚本时请选择自己的训练工程。上传不会执行脚本、安装服务器依赖或启动训练。
 

@@ -32,7 +32,7 @@ def remote_path(value):
     value = value.strip()
     if (not value.startswith("/") or value.startswith("//") or "\\" in value
             or ".." in value.split("/") or re.search(r"[\x00-\x1f\x7f]", value)):
-        raise ValueError("请填写 Linux 绝对路径，例如 /home/ran/datasets")
+        raise ValueError("请填写 Linux 绝对路径，例如 /srv/datasets")
     return str(PurePosixPath(value))
 
 
