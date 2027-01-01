@@ -11,13 +11,32 @@ import time
 import weakref
 
 
+def _workspace(checkout):
+    # A linked checkout points to its administrative directory. Git resolves
+    # gitdir relative to the checkout and commondir relative to gitdir.
+    link = checkout / '.git'
+    if link.is_file():
+        try:
+            record = link.read_text(encoding='utf-8').strip()
+            if record.startswith('gitdir: '):
+                admin = checkout / record[len('gitdir: '):]
+                common = (admin / 'commondir').read_text(encoding='utf-8').strip()
+                git = (admin / common).resolve()
+                if git.name == '.git' and git.is_dir():
+                    return git.parent.parent
+        except (OSError, ValueError, RuntimeError):
+            pass
+    return checkout.parent
+
+
 def simulation_directory(directory, config_path):
     if directory:
         return (Path(config_path).resolve().parent / directory).resolve()
     repo = Path(__file__).resolve().parents[2]
-    # 兼容 Arm/ 与 Arm-worktrees/<task>/ 两种检出布局。
-    parent = repo.parent.parent if repo.parent.name == 'Arm-worktrees' else repo.parent
-    return parent / 'Arm-Sim'
+    sibling = repo.parent / 'Arm-Sim'
+    if sibling.is_dir():
+        return sibling
+    return _workspace(repo) / 'Arm-Sim'
 
 
 class FeedbackViewer:

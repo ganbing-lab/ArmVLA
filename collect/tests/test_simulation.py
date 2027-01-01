@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
@@ -14,6 +15,39 @@ from collect.core.servo import FeetechBus, INST_SYNC_READ, REG_PRESENT_POSITION,
 from collect.core.simulation import FeedbackViewer, simulation_directory
 from collect.core.skydive import SkydiveArm
 from collect.tests.test_servo import FakeSerial, response
+
+
+def linked_checkout(base):
+    root = base / '任意目录' / 'nested tasks' / 'checkout'
+    admin = base / 'main checkout' / '.git' / 'worktrees' / 'task'
+    root.mkdir(parents=True)
+    admin.mkdir(parents=True)
+    (root / '.git').write_text('gitdir: ../../../main checkout/.git/worktrees/task\n', encoding='utf-8')
+    (admin / 'commondir').write_text('../..\n', encoding='utf-8')
+    return root
+
+
+class TestSimulationPaths(unittest.TestCase):
+    def test_renamed_worktree_and_local_override(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = linked_checkout(base)
+            (base / 'Arm-Sim').mkdir()
+            with patch('collect.core.simulation.__file__', str(root / 'collect/core/simulation.py')):
+                self.assertEqual(simulation_directory(None, None), base / 'Arm-Sim')
+                sibling = root.parent / 'Arm-Sim'
+                sibling.mkdir()
+                self.assertEqual(simulation_directory(None, None), sibling)
+                cfg = root / 'collect/config.yaml'
+                self.assertEqual(simulation_directory('../custom', cfg), root / 'custom')
+
+    def test_missing_worktree_metadata_falls_back_to_sibling(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'checkout'
+            root.mkdir()
+            (root / '.git').write_text('gitdir: missing')
+            with patch('collect.core.simulation.__file__', str(root / 'collect/core/simulation.py')):
+                self.assertEqual(simulation_directory(None, None), root.parent / 'Arm-Sim')
 
 
 def poll_response(sid, position):
