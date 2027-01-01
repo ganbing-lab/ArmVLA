@@ -10,11 +10,11 @@
 .venv/Scripts/python.exe -B -m collect.virtual --output output/virtual-demo
 ```
 
-没有训练环境时加 `--capture-only` 仅验证采集与故障场景。如果两个解释器在其他工作树，直接调用对应路径。训练环境需要使用自身的解释器路径，不要传激活脚本。
+没有训练环境时加 `--capture-only` 仅验证采集与故障场景。以下示例从项目根目录运行。如果解释器位于其他工作树，请相应调整相对路径。训练环境需要使用自身的解释器路径，不要传激活脚本。
 
 ```powershell
-$collect = 'E:/ORCA/Arm/.venv/Scripts/python.exe'
-$train = 'E:/ORCA/Arm/train/.venv/Scripts/python.exe'
+$collect = './.venv/Scripts/python.exe'
+$train = './train/.venv/Scripts/python.exe'
 & $collect -B -m collect.virtual --output output/virtual-long --seconds 30 --train-python $train
 ```
 
