@@ -12,7 +12,7 @@ skydive_ik:
 
 simulation:
   enabled: true         # 真机连接串口或打开 Skydive 演练时启动 MuJoCo；false 关闭窗口和后台补读
-  # directory: 'E:\ORCA\Arm-Sim'  # 默认查找相邻的 Arm-Sim；相对路径从本配置文件算起
+  # directory: '../../Arm-Sim'  # 默认查找相邻的 Arm-Sim；相对路径从本配置文件算起
 
 # 执行臂舵机（实际执行动作，录制数据的臂）
 executor_servos:
